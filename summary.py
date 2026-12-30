@@ -45,6 +45,7 @@ def cloud_ref(room):
     # No grants, credentials or raw identifiers enter this key; timestamps make
     # two different completed runs of the same topic distinct.
     value=[s['topic'],s['context'],[[room['rounds'][p][seat]['at'],room['rounds'][p][seat]['text']] for p in PHASES for seat in CLOUD_SEATS]]
+    if room.get("room","synthetic-v1")!="synthetic-v1": value.insert(0,room["room"])
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
 
 class Notebook:

@@ -20,6 +20,9 @@ PHASES = ("proposal", "review", "revision")
 TTL_MS = 12 * 60 * 60 * 1000
 MAX_RESPONSE = 65536
 MAX_EXPORT = 1024 * 1024
+ROOM_ID = "synthetic-v1"
+def valid_room(value):
+    return isinstance(value,str) and (value==ROOM_ID or bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",value)))
 
 
 def _read_private(path, limit):
@@ -56,10 +59,10 @@ def _read_secret(path):
     return secret
 
 
-def sanitize(payload, now_ms=None):
+def sanitize(payload, now_ms=None, expected_id=ROOM_ID):
     """Strictly select aggregate progress and seat authorization state, nothing else."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    if not isinstance(payload, dict) or payload.get("id") != "synthetic-v1":
+    if not isinstance(payload, dict) or payload.get("id") != expected_id or not valid_room(expected_id):
         raise ValueError("Unexpected room")
     phase, opened, counts, grants = (payload.get(k) for k in ("phase", "open", "counts", "grants"))
     if phase not in (*PHASES, "awaiting_human", "closed") or type(opened) is not bool:
@@ -82,17 +85,17 @@ def sanitize(payload, now_ms=None):
             seat_states[seat] = status
     if not opened:
         seat_states = dict.fromkeys(SEATS, "closed")
-    return {"source": "cloudflare", "available": True, "room": "synthetic-v1",
+    return {"source": "cloudflare", "available": True, "room": expected_id,
             "open": opened, "phase": phase, "counts": {p: counts[p] for p in PHASES},
             "total": sum(counts.values()), "seats": seat_states,
             "checked_at": datetime.fromtimestamp(now_ms / 1000, timezone.utc).isoformat()}
 
 
-def sanitize_details(payload, now_ms=None, sensitive_values=()):
+def sanitize_details(payload, now_ms=None, sensitive_values=(), expected_id=ROOM_ID):
     """Select only human-visible synthetic discussion text and timestamps.
     Counts and phase are derived from the very same export snapshot; no raw data returned.
     """
-    if not isinstance(payload, dict) or payload.get("id") != "synthetic-v1":
+    if not isinstance(payload, dict) or payload.get("id") != expected_id or not valid_room(expected_id):
         raise ValueError("Unexpected room")
     raw_rounds = payload.get("rounds")
     topic, context = payload.get("topic"), payload.get("context")
@@ -155,8 +158,13 @@ def sanitize_details(payload, now_ms=None, sensitive_values=()):
         raise ValueError("Inconsistent closed-room progress")
     if "counts" in payload and payload["counts"]!=counts:
         raise ValueError("Inconsistent aggregate")
-    snapshot=sanitize({"id":payload["id"],"phase":phase,"open":payload.get("open"),"counts":counts,"grants":grants},now_ms)
+    snapshot=sanitize({"id":payload["id"],"phase":phase,"open":payload.get("open"),"counts":counts,"grants":grants},now_ms,expected_id)
     snapshot.update({"topic":redact(topic),"context":redact(context),"rounds":details})
+    if expected_id!=ROOM_ID:
+        tasks=payload.get("tasks")
+        if not isinstance(tasks,dict) or set(tasks)!=set(SEATS) or any(not isinstance(t,str) or len(t)>1200 for t in tasks.values()):
+            raise ValueError("Invalid task directions")
+        snapshot["tasks"]={k:redact(tasks[k]) for k in SEATS}
     return snapshot
 
 

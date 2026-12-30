@@ -340,15 +340,15 @@ class MCP:
         return json_reply(content[0].get("text",""))
 
 
-def validate_submit(data):
-    require(isinstance(data,dict) and set(data)=={"roomId","phase","text"} and data["roomId"]==ROOM
+def validate_submit(data,room_id=ROOM):
+    require(isinstance(data,dict) and set(data)=={"roomId","phase","text"} and data["roomId"]==room_id
             and data["phase"] in PHASES and isinstance(data["text"],str) and 0<len(data["text"].strip()) and len(data["text"])<=6000,
             "Submit expects explicit synthetic-room JSON: roomId, phase, text")
     return data
 
 
-def packet_view(data):
-    require(data.get("roomId")==ROOM and data.get("seat")=="dot" and data.get("phase") in PHASES
+def packet_view(data,room_id=ROOM):
+    require(data.get("roomId")==room_id and data.get("seat")=="dot" and data.get("phase") in PHASES
             and type(data.get("alreadySubmitted")) is bool, "Unexpected packet seat or room")
     require(isinstance(data.get("topic"),str) and data["topic"].startswith("[SYNTHETIC]") and
             all(isinstance(data.get(k),str) and len(data[k])<=12000 for k in ("topic","context","task","policy")),
@@ -363,14 +363,20 @@ def packet_view(data):
             require(isinstance(row,dict) and row.get("seat")==seat and isinstance(row.get("text"),str)
                     and len(row["text"])<=6000,"Unexpected peer record")
             clean[p][seat]={"seat":seat,"text":row["text"]}
-    return {k:data[k] for k in ("roomId","seat","phase","alreadySubmitted","topic","context","task","policy")} | {"previousRounds":clean}
+    result={k:data[k] for k in ("roomId","seat","phase","alreadySubmitted","topic","context","task","policy")} | {"previousRounds":clean}
+    if room_id!=ROOM:
+        require(isinstance(data.get("seatTask"),str) and len(data["seatTask"])<=1200,"Invalid seat task")
+        result["seatTask"]=data["seatTask"]
+    return result
 
 
-def execute_command(command,transport,session,path,args=None):
+def execute_command(command,transport,session,path,args=None,room_id=ROOM):
+    require(room_id==ROOM or isinstance(room_id,str) and _UUID.fullmatch(room_id),"Invalid explicit room ID")
+    scope_args={} if room_id==ROOM else {"roomId":room_id}
     if command!="request_access":require(session["seat_verified"],"Run request_access and obtain operator approval first")
     mcp=MCP(transport,session);mcp.start()
     if command=="request_access":
-        result=mcp.tool(command,{})
+        result=mcp.tool(command,scope_args)
         grant=result.get("session")
         require(result.get("seat")=="dot" and isinstance(grant,str) and _UUID.fullmatch(grant) and
                 result.get("status") in ("pending","approved","revoked"),"Not the Dot seat; verify human consent")
@@ -378,8 +384,8 @@ def execute_command(command,transport,session,path,args=None):
         atomic_save(path,{**session,"seat_verified":True,"grant_id":grant})
         # The explicit request_access result is needed by the human operator; this UUID is not a bearer token.
         return {"session":grant,"seat":"dot","status":result["status"]}
-    if command=="get_packet":return packet_view(mcp.tool(command,{}))
-    args=validate_submit(args)
+    if command=="get_packet":return packet_view(mcp.tool(command,scope_args),room_id)
+    args=validate_submit(args,room_id)
     result=mcp.tool("submit",args)
     require(result.get("accepted") is True and result.get("seat")=="dot" and result.get("phase")==args["phase"]
             and result.get("nextPhase") in (*PHASES,"awaiting_human"),"Submission result not confirmed")
@@ -390,10 +396,12 @@ def main(argv=None):
     p=argparse.ArgumentParser(description="Dot MCP bridge for approved synthetic room only")
     subs=p.add_subparsers(dest="command",required=True)
     log=subs.add_parser("login");log.add_argument("--replace",action="store_true")
-    subs.add_parser("request_access");subs.add_parser("get_packet")
-    submit=subs.add_parser("submit");submit.add_argument("--synthetic",action="store_true",required=True)
+    subs.add_parser("request_access").add_argument("--room",default=ROOM);subs.add_parser("get_packet").add_argument("--room",default=ROOM)
+    submit=subs.add_parser("submit");submit.add_argument("--synthetic",action="store_true",required=True);submit.add_argument("--room",default=ROOM)
     args=p.parse_args(argv)
     try:
+        room_id=getattr(args,"room",ROOM)
+        require(room_id==ROOM or _UUID.fullmatch(room_id),"Invalid explicit room ID")
         auth,resource=load_config()
         transport=CurlTransport(auth,resource)
         # Parse explicit stdin before any network call.
@@ -401,7 +409,7 @@ def main(argv=None):
         if args.command=="submit":
             raw=sys.stdin.read(65537)
             require(len(raw)<=65536,"Input too large")
-            payload=validate_submit(json_reply(raw))
+            payload=validate_submit(json_reply(raw),room_id)
         with session_lock(SESSION_PATH):
             if args.command=="login":
                 login(transport,auth,resource,SESSION_PATH,args.replace,output=lambda s:print(s,flush=True))
@@ -410,7 +418,7 @@ def main(argv=None):
             # Never refresh an unverified seat to submit/get, or send a malformed packet.
             if args.command!="request_access":require(session["seat_verified"],"Run request_access first")
             session=refresh_if_needed(session,transport,SESSION_PATH,now)
-            print(json.dumps(execute_command(args.command,transport,session,SESSION_PATH,payload),ensure_ascii=False))
+            print(json.dumps(execute_command(args.command,transport,session,SESSION_PATH,payload,room_id),ensure_ascii=False))
             return 0
     except BridgeError as exc:
         print(str(exc),file=sys.stderr);return 1

@@ -107,3 +107,17 @@ Token 由標準 OAuth2.1/PKCE 授權伺服器產生，scopes 僅 room:read 和 r
 - 「以此追問建立下一輪本機議題」只建立新的本機提案議題，附上前一輪修訂摘要與人類追問。原議題不變，不會自動送給任何 Agent；之後依原有手動封包或逐次確認流程操作。Cloudflare 仍是人類唯讀；只有經核對的完整九份回覆可建立該雲端議題的本機筆記。
 
 測試：`python3 -m unittest test_summary -v`，涵蓋來源隔離、快照合法性、原文匯出、權限、持久化與建立本機追問議題。
+
+## 雲端多議題與逐席任務（獨立合成測試）
+
+雲端模式的「雲端議題與任務」可選歷史議題。新議題使用 UUID，原 `synthetic-v1` 和已完成 9/9、摘要鍵均不變。原先本文件的唯讀說明適用於未啟用新寫入功能的狀態。
+
+1. 填寫合成議題、共用上下文及 Dot／Claude／Grok 各自任務（選填），確認表單內容傳到本人 Cloudflare 帳戶。不得填公司、客戶、個資或憑證。建立時為未開放草稿。
+2. 從目錄明確選擇新議題，另外確認「開放席位申請」。複製各席接入指示給對應原生 Agent；這不是自動派發。
+3. 各 Agent 使用 MCP `request_access({roomId})`，操作者確認是已知客戶端後，逐席按「核准此席本議題」。核准後 Agent 使用同一 `roomId` 呼叫 `get_packet`、`submit`，只能讀本席任務與已完成前輪。舊房間授權不會自動延伸。可逐議題撤銷。
+
+既有 OAuth scope 維持不變；未指定 roomId 的 MCP 請求固定 legacy，不會依瀏覽器選擇切換。新房間的 approval handle 是本機臨時別名，瀏覽器不會收到原始 grant ID 或操作員 secret。雲端摘要仍為人類本機紀錄。
+
+**啟用條件**：已部署多議題版本的同一 MCP Worker（DO class／migration tag `v1` 不變，Auth Worker 不需重部署）；維持原唯讀 opt-in。取得明確操作者許可後，額外建立 ignored、owner-only、0600 的 `cloudflare-room/.env.cloud-operator.local`，內容與原唯讀 opt-in 的 canonical origin 完全相同。例如 `{"enabled":true,"mcp_url":"https://room.example.workers.dev/mcp"}`（只是示例，不可使用）。未設定或不相符時，UI 保持唯讀；不可透過瀏覽器設定端點或 secret。刪除這個額外 opt-in 即停用本機新增/核准，不刪除雲端記錄。
+
+Dot 使用：`python3 dot_mcp_bridge.py request_access --room <room-id>`，人類核准後 `python3 dot_mcp_bridge.py get_packet --room <room-id>`；提交時 stdin JSON 的 roomId 必須與 `submit --synthetic --room <room-id>` 一致。其他 Agent 直接使用原 MCP 工具的明確 roomId，若客戶端快取了舊工具 schema，需重新讀取工具清單或重新連接 MCP。

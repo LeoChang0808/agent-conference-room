@@ -34,7 +34,7 @@ async function tool(token,name,args={}){
  assert.ok(r.j?.result,r.raw);return r.j.result;
 }
 async function op(action,grantId,credential=admin){
- const r=await mf.dispatchFetch("http://localhost/operator",{method:"POST",headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json"},body:JSON.stringify({action,grantId})});
+ const r=await mf.dispatchFetch("http://localhost/operator",{method:"POST",headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json"},body:JSON.stringify({action,...(grantId&&typeof grantId==="object"?grantId:{grantId})})});
  return {status:r.status,body:await r.json()};
 }
 const body=r=>JSON.parse(r.content[0].text);
@@ -64,6 +64,20 @@ try {
  }
  const result=await op("export");assert.equal(result.body.phase,"awaiting_human");
  assert.equal(Object.values(result.body.rounds).flatMap(Object.values).length,9);
+ // Existing synthetic-v1 must keep its nine responses byte-for-byte through new rooms.
+ const legacy=JSON.stringify(result.body);const draft={title:"Second synthetic room",context:"Fictional test task",tasks:{dot:"Dot only",claude:"Claude only",grok:"Grok only"},synthetic:true,confirm:true};
+ assert.equal((await op("create_room",{...draft,confirm:false})).status,400);
+ const created=await op("create_room",draft);assert.equal(created.status,200);const roomId=created.body.id;assert.notEqual(roomId,"synthetic-v1");assert.equal(created.body.open,false);
+ const other=(await op("create_room",{...draft,title:"Third separate synthetic room"})).body.id;
+ const catalog=(await op("list_rooms")).body.rooms;assert.deepEqual(catalog.map(x=>x.id),["synthetic-v1",roomId,other]);assert.equal(catalog[0].counts.revision,3);
+ assert.equal((await tool("dot","request_access",{roomId})).isError,true);assert.equal((await op("open",{roomId})).status,400);assert.equal((await op("open",{roomId,confirm:true})).status,200);
+ assert.equal((await tool("dot","get_packet",{roomId})).isError,true);assert.equal((await tool("dot","get_packet",{roomId:other})).isError,true);
+ for(const token of ["dot","claude","grok"]){const request=body(await tool(token,"request_access",{roomId}));assert.equal(request.status,"pending");assert.equal((await tool(token,"get_packet",{roomId})).isError,true);assert.equal((await op("approve",{roomId,grantId:request.session})).status,400);assert.equal((await op("approve",{roomId,grantId:request.session,confirm:true})).status,200);}
+ for(const phase of ["proposal","review","revision"]){for(const token of ["dot","claude","grok"]){const packet=body(await tool(token,"get_packet",{roomId}));assert.equal(packet.roomId,roomId);assert.equal(packet.seatTask,draft.tasks[token]);assert.equal(packet.previousRounds[phase],undefined);assert.ok(!JSON.stringify(packet).includes(draft.tasks[Object.keys(draft.tasks).find(x=>x!==token)]));assert.equal((await tool(token,"submit",{roomId:other,phase,text:"not this room"})).isError,true);}
+ const attempts=await Promise.all(["dot","dot","claude","grok"].map(token=>tool(token,"submit",{roomId,phase,text:"new room "+token+phase})));assert.equal(attempts.filter(x=>!x.isError).length,3);}
+ assert.equal((await op("export",{roomId})).body.phase,"awaiting_human");assert.equal((await op("export",{roomId:other})).body.phase,"proposal");assert.equal(JSON.stringify((await op("export")).body),legacy);
+ assert.equal((await tool("dot","get_packet")).isError,true); // Omitted roomId never switches to a new room.
+ console.log("Multi-room: explicit creation/open/room approvals, seat directions, deny cross-room, new 9/9, legacy unchanged PASS");
  assert.equal((await op("close")).status,200);
  assert.equal((await tool("dot","get_packet")).isError,true);
  console.log("Real Workers SDK OAuthResourceServer + MCP transport + SQLite DO: auth challenge, metadata, wrong audience, initialize, notification, tools/list, tool calls, concurrent duplicate rejection, 9 submissions, protected operator approval, and close PASS (mock authorization service only).");

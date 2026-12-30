@@ -32,3 +32,6 @@ Anthropic 已於 2026-12-10 宣布 Claude Duet 結束研究預覽，Pro/Max/Ultr
 
 ## 已部署測試狀態的唯讀視圖
 實際 Cloudflare 合成測試房間與本機 room store 分開。選擇上方 Cloudflare 測試視圖才讀取 owner 以 0600、ignored 本機 opt-in 檔案明確設定的固定 MCP origin 的人類 operator status/export，沒有任何遠端寫入、模型呼叫或席位批准。Cloudflare 模式使用單一唯讀 export 過濾後的快照同時呈現核准狀態、三輪提交數量與各席回覆和時間，移除 grant/session/user ID、audit、token 和憑證內容，不傳出原始 export。下方本機工作區在雲端模式隱藏及停用，切回恢復本機內容。人類可同輪審閱，MCP Agent 原有同輪隔離不變。原生 App/CLI 狀態僅描述本機接入能力，不能證明遠端連線。
+
+### 雲端多議題（需另行啟用操作員寫入）
+新雲端議題需明確 roomId，原三個合成測試席位的核准不會延伸。使用者已確認上傳建立草稿、開放申請、逐席核准是分開的步驟。用各席「複製接入指示」手動送給對應原生 Agent，Agent 自行 request_access 後操作員核准；不要宣稱已自動派發或在線。既有無 roomId MCP 客戶端固定指向 synthetic-v1。未另行啟用 owner-only 的寫入 opt-in 時，依本文件原先唯讀流程操作。

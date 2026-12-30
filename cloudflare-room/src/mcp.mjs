@@ -3,26 +3,44 @@ import {McpServer} from "@modelcontextprotocol/server";
 import {createMcpHandler} from "agents/mcp/server";
 import {env,DurableObject} from "cloudflare:workers";
 import {z} from "zod";
-import {newState,execute,operator,RoomError,ROOM_ID,PHASES} from "./core.mjs";
+import {newState,createRoom,catalogEntry,validRoom,execute,operator,RoomError,ROOM_ID,PHASES} from "./core.mjs";
 
 function json(body,status=200){return Response.json(body,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});}
 export class Room extends DurableObject{
+ async state(tx,id){
+  if(!validRoom(id))throw new RoomError("Invalid room",400);
+  const key=id===ROOM_ID?"state":"room:"+id;
+  const s=await tx.get(key)||(id===ROOM_ID?newState():null);
+  if(!s)throw new RoomError("Unknown room",404);
+  return {key,s};
+ }
  async execute(action,principal,args,now){
   return this.ctx.storage.transaction(async tx=>{
-   const s=await tx.get("state")||newState();const result=execute(s,action,principal,args,now);
-   await tx.put("state",s);return result;
+   const {s,key}=await this.state(tx,args.roomId??ROOM_ID),result=execute(s,action,principal,args,now);
+   await tx.put(key,s);return result;
   });
  }
  async operate(action,args,now){
   return this.ctx.storage.transaction(async tx=>{
-   const s=await tx.get("state")||newState();const result=operator(s,action,args,now);
-   await tx.put("state",s);return result;
+   const ids=await tx.get("room-index-v2")||[];
+   if(action==="list_rooms"){
+    const rooms=[];for(const id of [ROOM_ID,...ids]){const {s}=await this.state(tx,id);rooms.push(catalogEntry(s));}
+    return {rooms};
+   }
+   if(action==="create_room"){
+    if(ids.length>=24)throw new RoomError("Test room limit reached",409);
+    const s=createRoom(args,now);await tx.put("room:"+s.id,s);await tx.put("room-index-v2",[...ids,s.id]);return catalogEntry(s);
+   }
+   const {s,key}=await this.state(tx,args.roomId??ROOM_ID),result=operator(s,action,args,now);
+   if(!["status","export"].includes(action))await tx.put(key,s);
+   return result;
   });
  }
 }
 const room=(e)=>e.ROOM.get(e.ROOM.idFromName(ROOM_ID));
 function createServer(principal){
- const server=new McpServer({name:"tri-agent-synthetic-room",version:"0.2.0"});
+ const server=new McpServer({name:"tri-agent-synthetic-room",version:"0.3.0"});
+ const roomId=z.string().refine(validRoom);
  // Only the verified OAuth scope and server-issued grant are accepted.
  const scope=principal.scopes;
  const invoke=(name,args)=>async()=>{
@@ -36,11 +54,11 @@ function createServer(principal){
   }
  };
  if(scope.includes("room:read")){
-  server.registerTool("request_access",{description:"Request operator approval for this authenticated synthetic-room session.",inputSchema:{}},invoke("request_access",{}));
-  server.registerTool("get_packet",{description:"Read only the current phase packet after operator approval.",inputSchema:{}},invoke("get_packet",{}));
+  server.registerTool("request_access",{description:"Request separate operator approval for an explicit synthetic room. Omit roomId for legacy synthetic-v1 only.",inputSchema:{roomId:roomId.optional()}},args=>invoke("request_access",args)());
+  server.registerTool("get_packet",{description:"Read only the explicitly requested, operator-approved room and current phase. Omit roomId for legacy synthetic-v1 only.",inputSchema:{roomId:roomId.optional()}},args=>invoke("get_packet",args)());
  }
  if(scope.includes("room:submit")){
-  server.registerTool("submit",{description:"Submit the authenticated seat's current-phase response. No real company/private data.",inputSchema:{roomId:z.literal(ROOM_ID),phase:z.enum(PHASES),text:z.string().min(1).max(6000)}},args=>invoke("submit",args)());
+  server.registerTool("submit",{description:"Submit the authenticated seat's current-phase response. No real company/private data.",inputSchema:{roomId:roomId,phase:z.enum(PHASES),text:z.string().min(1).max(6000)}},args=>invoke("submit",args)());
  }
  return server;
 }
@@ -62,9 +80,11 @@ async function operatorEndpoint(req,e){
  if(!secureEqual(token,e.OPERATOR_SECRET)||req.headers.get("Content-Type")!=="application/json")return json({error:"Denied"},403);
  if(req.headers.has("Origin"))return json({error:"Operator CLI only"},403);
  try{
-   const raw=await req.text();if(raw.length>2048)return json({error:"Too large"},413);
+   const raw=await req.text();if(raw.length>30000)return json({error:"Too large"},413);
    const d=JSON.parse(raw);
-   return json(await room(e).operate(d.action,{grantId:d.grantId},Date.now()));
+   const fields={status:["roomId"],export:["roomId"],open:["roomId","confirm"],close:["roomId"],approve:["roomId","grantId","confirm"],revoke:["roomId","grantId","confirm"],list_rooms:[],create_room:["title","context","tasks","confirm","synthetic"]};
+   if(!d||typeof d!=="object"||!Object.hasOwn(fields,d.action)||Object.keys(d).some(k=>k!=="action"&&!fields[d.action].includes(k)))return json({error:"Invalid operator fields"},400);
+   const {action,...args}=d;return json(await room(e).operate(action,args,Date.now()));
  }catch(e){return json({error:"Operator action rejected"},400);}
 }
 export default {fetch(req,e,ctx){

@@ -8,6 +8,7 @@ from connections import states, start_login, call_claude
 from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 import summary
+from cloud_operator import CloudOperator
 
 AGENTS = ("GPT", "Claude", "Grok")
 PHASES = ("proposal", "review", "revision")
@@ -168,10 +169,17 @@ class Store:
         if rid not in self.rooms: raise ValueError("議題不存在")
         return self.rooms[rid]
 
-def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details):
+def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details,cloud_operator=None):
     token=secrets.token_urlsafe(32)
     notebook=summary.Notebook(store.path.with_name(store.path.stem+".summaries.json"))
     cloud_snapshot={"ref":None,"data":None}
+    cloud_operator=cloud_operator or CloudOperator()
+    cloud_operator_lock=threading.RLock()
+    def cloud_detail_response(details):
+        with store.lock:
+            ref=summary.cloud_ref(details)
+            cloud_snapshot.update(ref=ref,data=details if ref else None)
+        return {**details,"summary_ref":ref}
     def summary_scope(d):
         source,ref=d.get("source"),d.get("ref")
         if not isinstance(ref,str): raise ValueError("議題未選擇")
@@ -180,7 +188,7 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
             snap=summary.snapshot(cloud_snapshot["data"],"cloud")
         else: raise ValueError("議題或雲端快照不符，請重新讀取")
         return source+":"+ref,snap
-    html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text())
+    html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
     for key in ("dot","duet","grok"):
         placeholder="__AVATAR_"+key.upper()+"__"
         for occurrence in ("seat", "connection"):
@@ -217,11 +225,7 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                 if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") or (origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}")):
                     return self.respond(403,{"error":"Origin not allowed"})
                 if self.path=="/cloud-status": return self.respond(200,cloud_status_reader())
-                details=cloud_details_reader()
-                with store.lock:
-                    ref=summary.cloud_ref(details)
-                    cloud_snapshot.update(ref=ref,data=details if ref else None)
-                return self.respond(200,{**details,"summary_ref":ref})
+                return self.respond(200,cloud_detail_response(cloud_details_reader()))
             with store.lock:
                 if self.path=="/rooms":
                     return self.respond(200,list(store.rooms.values()))
@@ -238,6 +242,16 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                 length=int(self.headers.get("Content-Length",0))
                 if not 0<length<=MAX_HTTP: raise ValueError("資料過大或無效")
                 d=json.loads(self.rfile.read(length))
+                if not isinstance(d,dict):raise ValueError("Invalid request")
+                if self.path in ("/cloud/catalog","/cloud/room","/cloud/create","/cloud/open","/cloud/assignment"):
+                    fields={"/cloud/catalog":set(),"/cloud/room":{"roomId"},"/cloud/create":{"title","context","tasks","confirm","synthetic"},"/cloud/open":{"roomId","confirm"},"/cloud/assignment":{"roomId","handle","action","confirm"}}
+                    if set(d)!=fields[self.path]:raise ValueError("Invalid operator request")
+                    with cloud_operator_lock:
+                        if self.path=="/cloud/catalog":return self.respond(200,cloud_operator.list())
+                        if self.path=="/cloud/room":return self.respond(200,cloud_detail_response(cloud_operator.details(d["roomId"])))
+                        if self.path=="/cloud/create":return self.respond(200,cloud_operator.create(d))
+                        if self.path=="/cloud/open":return self.respond(200,cloud_operator.open(d["roomId"],d["confirm"]))
+                        return self.respond(200,cloud_operator.assignment(d["roomId"],d["handle"],d["action"],d["confirm"]))
                 with store.lock:
                     if self.path in ("/summary/read","/summary/write","/summary/export","/summary/followup"):
                         key,snap=summary_scope(d)

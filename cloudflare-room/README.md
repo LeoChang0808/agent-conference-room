@@ -54,3 +54,10 @@ Operator secret 不出現在命令參數，僅送至明確指定 HTTPS host、�
 - https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/
 - https://developers.cloudflare.com/agents/model-context-protocol/guides/securing-mcp-server/
 - https://developers.cloudflare.com/agents/model-context-protocol/protocol/transport/
+
+## 多議題安全模型（v0.3 MCP 資源 Worker）
+
+- 保留既有 `state` key (`synthetic-v1`) 和 `Room` DO class。新增 `room-index-v2` 與 `room:<UUID>` storage key，建立在同一 SQLite transaction 中完成；每個房間的 rounds/grants/audit 分離。無 migration 或清資料步驟；不得更換 DO namespace / binding 或 migration tag。至多 24 個新測試房間。
+- Operator `list_rooms` 僅摘要；`create_room` 接受 title（180 chars）、context（8,000 chars）、tasks（dot/claude/grok 各 1,200 chars）、`synthetic:true,confirm:true`。新房間未開放。`open` 另需 roomId 及 `confirm:true`；`approve` 另需 roomId、正確 pending grantId 及 `confirm:true`。`revoke` 僅本房間。Operator 獨立 secret，拒絕 Origin；原 CLI 預設仍指 legacy。
+- MCP `request_access`、`get_packet` 的 optional roomId 未填永遠是 synthetic-v1，其他房間必須明確指明。`submit` 必須指定 roomId 與當前 phase。OAuth authenticated grant 不等於房間核准；同一 OAuth session 可以逐房間申請，但不能自動讀取別房間。各席只能看到本席 task；同輪盲審不變。
+- 驗證／部署：`npm test && npm run check && npm run test:integration`（全為本地／dry-run）。在正式變更核准後才使用原本已授權的 ignored `wrangler.mcp.local.jsonc` 部署 Resource Worker；不需要 Auth Worker 重部署、DO migration、登出或重簽 existing token。部署前後可由 operator read export 確認舊房間九份完整回覆及相同 phase（不要公開 export）。先驗證目錄，才啟用本機獨立 0600 `.env.cloud-operator.local`。部署及新實際任務皆未自動執行。
