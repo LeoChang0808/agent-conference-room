@@ -181,7 +181,6 @@
       moonOpacity:weather==="clear"?1-day:0,
       starOpacity:weather==="clear"?1-day:0,
       clearCloudOpacity:weather==="clear"?.35+.39*day:0,
-      clearCloudFill:mix("#687d99","#f0f8fb",day),
       cloudOpacity,cloudFill:mix("#43516b",weather==="rain"?"#9aabb5":"#dae5ed",day),
       daylight:day*(weather==="clear"?(season==="summer"?1.35:1):.26),
       city:paletteMix(CITY_NIGHT,CITY_DAY,day),cityLight:mix("#ffdc94","#c3d4d4",day),
@@ -232,7 +231,7 @@
         for(const [name,value] of [["stars",a.starOpacity],["sun",a.sunOpacity],["moon",a.moonOpacity],["clear-clouds",a.clearCloudOpacity],["clouds",a.cloudOpacity],["rain",a.weather==="rain"?.84:0],["snow",a.weather==="snow"?1:0]])setAttr(layers[name],"opacity",value.toFixed(3));
         setAttr(layers.sun,"transform",`translate(${a.sunX.toFixed(2)} ${a.sunY.toFixed(2)})`);
         setAttr(layers["sun-core"],"r",String(a.sunRadius));
-        setAttr(layers["clear-clouds"],"fill",a.clearCloudFill);
+        svg.style.setProperty("--office-cloud-day",(100*a.day).toFixed(2)+"%");
         setAttr(layers.clouds,"fill",a.cloudFill);
         for(const node of buildings)setAttr(node,"fill",a.city[Number(node.dataset.cityTone)]);
         for(const node of cityLights){setAttr(node,"fill",a.cityLight);setAttr(node,"opacity",a.cityLightOpacity.toFixed(2))}

@@ -65,6 +65,7 @@ test("controller updates at real second, avoids repeated sky writes, pauses hidd
   Object.assign(svg,{querySelector:sel=>nodes[sel],querySelectorAll:sel=>groups[sel],ownerDocument:doc});
   const api=A.createAtmosphere(svg,{dateNow:()=>date,schedule:fn=>(timer=fn,fn),unschedule:id=>{if(timer===id)timer=null}});
   assert.equal(nodes["#office-clock-second"].attrs.transform,"rotate(90.00)");
+  assert.equal(svg.styles["--office-cloud-day"],"100.00%");
   assert(nodes["#office-clock-title"].textContent.startsWith("本機時間"));
   const writes=nodes["#office-sky-top"].writes.length;
   date=local(6,15,13,30,16);timer();
@@ -74,6 +75,7 @@ test("controller updates at real second, avoids repeated sky writes, pauses hidd
   assert.equal(svg.attrs["data-office-hidden"],"true");
   date=local(0,15,23,10,0);doc.hidden=false;visibility();
   assert.equal(svg.attrs["data-office-hidden"],"false");
+  assert.equal(svg.styles["--office-cloud-day"],"0.00%");
   assert.equal(svg.attrs["data-office-season"],"winter");assert.equal(nodes["#office-clock-second"].attrs.transform,"rotate(0.00)");
   api.stop();assert.equal(timer,null);assert.equal(visibility,null);
 });
@@ -95,7 +97,7 @@ test("sparse clouds have separate daytime and nighttime tones and no precipitati
   const noon=A.atmosphereAt(local(6,15,12),.1);
   const midnight=A.atmosphereAt(local(6,15,0),.1);
   assert(noon.clearCloudOpacity>midnight.clearCloudOpacity);
-  assert.notEqual(noon.clearCloudFill,midnight.clearCloudFill);
+  assert.equal(noon.day,1);assert.equal(midnight.day,0);
   assert.equal(noon.cloudOpacity,0);
   for (const [month,roll] of [[6,.8],[6,.99],[0,.99]]) {
     const a=A.atmosphereAt(local(month,15,12),roll);

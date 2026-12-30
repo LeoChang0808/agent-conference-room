@@ -127,58 +127,112 @@ async function assertSceneControls(page){
 }
 async function assertCloudProjection(page,t,mode){
   const samples=await page.locator(".office-clear-cloud").evaluateAll(clouds=>clouds.map(cloud=>{
-    const windowPlane=cloud.closest("[clip-path]");
-    const path=cloud.querySelector("path");
-    const slope=(first,last)=>(last.y-first.y)/(last.x-first.x);
-    const windowMatrix=windowPlane.getScreenCTM();
-    const windowSlope=slope(
-      new DOMPoint(0,0).matrixTransform(windowMatrix),
-      new DOMPoint(100,0).matrixTransform(windowMatrix)
+    const clip=cloud.closest('[clip-path="url(#office-window-clip)"]');
+    const windowMatrix=clip.getScreenCTM();
+    const glass=cloud.ownerSVGElement.querySelector("#office-window-clip rect").getBBox();
+    const body=cloud.querySelector(".office-clear-cloud-body");
+    const shapeMatrix=body.getScreenCTM();
+    const bodyBounds=body.getBBox();
+    const slope=matrix=>matrix.b/matrix.a;
+    const projectedBody=windowMatrix.inverse().multiply(shapeMatrix);
+    const corners=[bodyBounds.x,bodyBounds.x+bodyBounds.width].flatMap(x=>
+      [bodyBounds.y,bodyBounds.y+bodyBounds.height].map(y=>new DOMPoint(x,y).matrixTransform(projectedBody))
     );
-    const bounds=path.getBBox();
-    const bottom=bounds.y+bounds.height;
-    const base=[];
-    for(let distance=0;distance<path.getTotalLength();distance++){
-      const point=path.getPointAtLength(distance);
-      if(Math.abs(point.y-bottom)<.001)base.push(point);
-    }
-    const left=base.reduce((a,b)=>a.x<b.x?a:b);
-    const right=base.reduce((a,b)=>a.x>b.x?a:b);
-    const shapeMatrix=path.getScreenCTM();
-    const shapeSlope=slope(left.matrixTransform(shapeMatrix),right.matrixTransform(shapeMatrix));
-    const animations=cloud.getAnimations();
-    let driftSlope=null;
-    if(animations.length){
-      const animation=animations[0];
-      const previous=animation.currentTime;
-      const {delay,duration}=animation.effect.getTiming();
-      // Sample mid-loop without crossing the loop seam or disturbing its timing.
-      animation.effect.updateTiming({delay:0});
-      const position=progress=>{
-        animation.currentTime=duration*progress;
-        const {e:x,f:y}=cloud.getScreenCTM();
-        return {x,y};
-      };
-      driftSlope=slope(position(.30),position(.76));
-      animation.effect.updateTiming({delay});
-      animation.currentTime=previous;
-    }
-    return {windowSlope,shapeSlope,driftSlope,width:right.x-left.x,height:bounds.height,animations:animations.length};
+    const bounds={
+      left:Math.min(...corners.map(point=>point.x)),right:Math.max(...corners.map(point=>point.x)),
+      top:Math.min(...corners.map(point=>point.y)),bottom:Math.max(...corners.map(point=>point.y))
+    };
+    const [animation]=cloud.getAnimations();
+    const result={windowSlope:slope(windowMatrix),shapeSlope:slope(shapeMatrix),
+      width:bodyBounds.width,height:bodyBounds.height,glassWidth:glass.width,
+      glassHeight:glass.height,bounds,animated:Boolean(animation)};
+    if(!animation)return result;
+    const previous=animation.currentTime;
+    const {delay,duration}=animation.effect.getTiming();
+    animation.effect.updateTiming({delay:0});
+    const position=progress=>{
+      animation.currentTime=duration*progress;
+      return cloud.getScreenCTM();
+    };
+    const from=position(.30),to=position(.76);
+    const cloudBounds=cloud.getBBox();
+    const beforeWrap=windowMatrix.inverse().multiply(position(.9999));
+    const afterWrap=windowMatrix.inverse().multiply(position(1.0001));
+    const exitX=new DOMPoint(cloudBounds.x,cloudBounds.y).matrixTransform(beforeWrap).x;
+    const entryX=new DOMPoint(cloudBounds.x+cloudBounds.width,cloudBounds.y).matrixTransform(afterWrap).x;
+    animation.effect.updateTiming({delay});
+    animation.currentTime=previous;
+    return {...result,driftSlope:(to.f-from.f)/(to.e-from.e),exitX,entryX};
   }));
   assert.equal(samples.length,2);
+  assert(samples[0].width>samples[1].width&&samples[0].height>samples[1].height);
   for(const sample of samples){
-    assert(sample.width>=40&&sample.height>=34,"rounded cloud retains a full-height silhouette and visible base");
-    assert(Math.abs(sample.windowSlope-.508108)<.0005);
-    assert(Math.abs(sample.shapeSlope-sample.windowSlope)<.0005);
-    if(mode==="standard"){
-      assert.equal(sample.animations,1);
-      assert(Math.abs(sample.driftSlope-sample.windowSlope)<.0005);
-    }else{
-      assert.equal(sample.animations,0);
-      assert.equal(sample.driftSlope,null);
+    assert(sample.width>=65&&sample.width<sample.glassWidth*.25);
+    assert(sample.height>=20&&sample.height<sample.glassHeight*.28);
+    assert(Math.abs(sample.windowSlope-.508108)<.00001);
+    assert(Math.abs(sample.shapeSlope-.40*sample.windowSlope)<.00001);
+    assert(sample.bounds.left>=0&&sample.bounds.right<=sample.glassWidth);
+    assert(sample.bounds.top>=0&&sample.bounds.bottom<=sample.glassHeight);
+    assert.equal(sample.animated,mode==="standard");
+    if(sample.animated){
+      assert(Math.abs(sample.driftSlope-sample.windowSlope)<.00001);
+      assert(sample.exitX>=sample.glassWidth&&sample.entryX<=0);
     }
   }
   t.diagnostic(mode+" cloud projection "+JSON.stringify(samples));
+}
+async function windowClip(page){
+  return page.locator(scene).evaluate(svg=>{
+    const matrix=svg.getScreenCTM();
+    const start=new DOMPoint(537,53).matrixTransform(matrix);
+    const end=new DOMPoint(1059,467).matrixTransform(matrix);
+    return {x:start.x+scrollX,y:start.y+scrollY,width:end.x-start.x,height:end.y-start.y};
+  });
+}
+async function freezeScene(page){
+  await page.locator(scene).evaluate(async svg=>{
+    const paused=[];
+    for(const animation of svg.getAnimations({subtree:true})){
+      if(animation.effect.getTiming().iterations===Infinity){
+        animation.pause();
+        paused.push(animation.ready);
+        animation.currentTime=0;
+      }else animation.finish();
+    }
+    await Promise.all(paused);
+  });
+}
+async function seekClouds(page,progress,delays=[0,0]){
+  await page.locator(".office-clear-cloud").evaluateAll((clouds,{progress,delays})=>{
+    clouds.forEach((cloud,i)=>{
+      const [animation]=cloud.getAnimations();
+      animation.effect.updateTiming({delay:delays[i]});
+      animation.currentTime=animation.effect.getTiming().duration*progress;
+    });
+  },{progress,delays});
+}
+async function compareWindowPixels(page,before,after,{edgesOnly=false,region}={}){
+  return page.evaluate(async ({first,second,edgesOnly,region})=>{
+    const pixels=async data=>{
+      const bytes=Uint8Array.from(atob(data),value=>value.charCodeAt(0));
+      const image=await createImageBitmap(new Blob([bytes],{type:"image/png"}));
+      const canvas=new OffscreenCanvas(image.width,image.height);
+      const ctx=canvas.getContext("2d");
+      ctx.drawImage(image,0,0);
+      return ctx.getImageData(0,0,image.width,image.height);
+    };
+    const {data:a,width,height}=await pixels(first),{data:b}=await pixels(second);
+    let changed=0,peak=0;
+    for(let i=0;i<a.length;i+=4){
+      const x=(i/4)%width,y=Math.floor(i/4/width);
+      if(edgesOnly&&x>60&&x<width-55)continue;
+      if(region&&(x<region[0]*width||x>region[2]*width||y<region[1]*height||y>region[3]*height))continue;
+      const delta=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]));
+      if(delta)changed++;
+      peak=Math.max(peak,delta);
+    }
+    return {changed,peak};
+  },{first:before.toString("base64"),second:after.toString("base64"),edgesOnly,region});
 }
 async function capture(page,name){
   if(screenshots)await page.screenshot({path:join(screenshots,name+".png")});
@@ -243,8 +297,45 @@ test("desktop: clear clouds drift independently, stay in phase across reload, an
   assert.equal(await page.locator("#office-rain").getAttribute("opacity"),"0.840");
 });
 
+test("window loop wraps outside the glass and clouds remain softly visible at night",async t=>{
+  const {page}=await openRoom(t,{viewport:{width:1440,height:1030}});
+  // Compare settled weather artwork independently of the sky crossfade.
+  await page.addStyleTag({content:".room-scene > svg *{transition:none!important}"});
+  await freezeScene(page);
+  const clip=await windowClip(page);
+  const frame=async (path)=>page.screenshot({clip,path});
+  await seekClouds(page,0,[-60500,-131000]);
+  await frame(screenshots?join(screenshots,"window-A-integrated.png"):undefined);
+  const day=await css(page,"#office-clear-cloud-near-fill stop","stop-color");
+  await seekClouds(page,.9999);
+  const beforeWrap=await frame(screenshots?join(screenshots,"window-A-wrap-before.png"):undefined);
+  await seekClouds(page,1.0001);
+  const afterWrap=await frame(screenshots?join(screenshots,"window-A-wrap-after.png"):undefined);
+  // Both clouds are outside the glass at the wrap. Compare the two edges
+  // where a premature re-entry or a late exit would show up.
+  const seam=await compareWindowPixels(page,beforeWrap,afterWrap,{edgesOnly:true});
+  assert(seam.changed<20&&seam.peak<8,"no visible flash at either window edge");
+
+  await setTime(page,weatherDate(6,0,"clear"),"clear");
+  await freezeScene(page);
+  await seekClouds(page,0,[-60500,-131000]);
+  assert.equal(await page.locator("#office-clear-clouds").getAttribute("opacity"),"0.350");
+  assert.equal(await page.locator(sun).getAttribute("opacity"),"0.000");
+  assert.equal(await page.locator("#office-moon").getAttribute("opacity"),"1.000");
+  assert.notEqual(await css(page,"#office-clear-cloud-near-fill stop","stop-color"),day);
+  const night=await frame(screenshots?join(screenshots,"window-A-night.png"):undefined);
+  await page.locator("#office-clear-clouds").evaluate(layer=>layer.setAttribute("visibility","hidden"));
+  const sky=await frame(screenshots?join(screenshots,"window-A-night-sky.png"):undefined);
+  // Sample the two cloud interiors at the fixed review phase, away from
+  // the moon, window edges and other independently rasterized objects.
+  for(const region of [[.34,.44,.50,.51],[.72,.60,.81,.64]]){
+    const {changed,peak}=await compareWindowPixels(page,night,sky,{region});
+    t.diagnostic("nighttime cloud pixels: "+changed+"; largest channel change: "+peak);
+    assert(changed>150&&peak>=10&&peak<70,"each nighttime cloud remains visible with subdued contrast");
+  }
+});
 test("mobile: lite toggle survives reload and clock, manual refresh and 30-second polling stay live",async t=>{
-  const {page,requests}=await openRoom(t,{...devices["iPhone 13"],defaultBrowserType:"chromium"});
+  const {page,requests}=await openRoom(t,{...devices["iPhone 13"],deviceScaleFactor:2});
   const lite=page.getByRole("button",{name:"精簡模式",exact:true});
   assert.equal(await lite.getAttribute("aria-pressed"),"false");
   const infiniteAnimations=()=>page.locator(scene).evaluate(svg=>
@@ -253,6 +344,11 @@ test("mobile: lite toggle survives reload and clock, manual refresh and 30-secon
   const standardCount=await infiniteAnimations();
   await assertCloudProjection(page,t,"standard");
   await capture(page,"mobile-zh-clear");
+  if(screenshots){
+    await freezeScene(page);
+    await seekClouds(page,0,[-60500,-131000]);
+    await page.locator(scene).screenshot({path:join(screenshots,"mobile-A-integrated.png")});
+  }
   await lite.focus();
   await page.keyboard.press("Space");
   assert.equal(await lite.getAttribute("aria-pressed"),"true");

@@ -118,11 +118,19 @@ class Office:
         <radialGradient id="blueGlow"><stop stop-color="#61baf4" stop-opacity=".3"/><stop offset="1" stop-color="#61baf4" stop-opacity="0"/></radialGradient>
         <filter id="softShadow" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
         <filter id="roomSoft" x="-35%" y="-35%" width="170%" height="180%"><feGaussianBlur stdDeviation="13"/></filter>
-        <linearGradient id="office-clear-cloud-shade" x2="0" y2="1">
-          <stop stop-color="#fff" stop-opacity=".23"/>
-          <stop offset=".47" stop-color="#fff" stop-opacity="0"/>
-          <stop offset="1" stop-color="#527299" stop-opacity=".45"/>
+        <linearGradient id="office-clear-cloud-near-fill" x2="0" y2="1">
+          <stop stop-color="#e5ebeb" stop-opacity=".97" style="stop-color:color-mix(in srgb,#7992af,#e5ebeb var(--office-cloud-day,100%))"/>
+          <stop offset=".37" stop-color="#cadde5" stop-opacity=".92" style="stop-color:color-mix(in srgb,#617c9b,#cadde5 var(--office-cloud-day,100%))"/>
+          <stop offset=".72" stop-color="#abc6d9" stop-opacity=".75" style="stop-color:color-mix(in srgb,#526d8e,#abc6d9 var(--office-cloud-day,100%))"/>
+          <stop offset="1" stop-color="#8bb9d2" stop-opacity=".26" style="stop-color:color-mix(in srgb,#426081,#8bb9d2 var(--office-cloud-day,100%))"/>
         </linearGradient>
+        <linearGradient id="office-clear-cloud-far-fill" x2=".08" y2="1">
+          <stop stop-color="#c0d7df" stop-opacity=".9" style="stop-color:color-mix(in srgb,#738eaa,#c0d7df var(--office-cloud-day,100%))"/>
+          <stop offset=".48" stop-color="#a4c4d7" stop-opacity=".70" style="stop-color:color-mix(in srgb,#5e7a98,#a4c4d7 var(--office-cloud-day,100%))"/>
+          <stop offset="1" stop-color="#8db7d0" stop-opacity=".18" style="stop-color:color-mix(in srgb,#486684,#8db7d0 var(--office-cloud-day,100%))"/>
+        </linearGradient>
+        <path id="office-clear-cloud-near-shape" d="M2 29C4 25 11 24 18 23C19 18 25 16 31 17C32 12 37 8 45 9C49 4 55 1 63 4C71 3 76 9 79 14C85 12 92 15 97 22C104 23 108 25 110 29C110 35 101 36 93 38C85 40 74 37 67 39C57 42 46 39 40 37C31 37 25 40 18 36C10 36 2 35 2 29Z"/>
+        <clipPath id="office-clear-cloud-near-mask"><use href="#office-clear-cloud-near-shape"/></clipPath>
         <pattern id="office-rain-pattern" width="44" height="57" patternUnits="userSpaceOnUse"><path d="M5 5l-4 12m24 9l-4 12m18 6l-4 12" stroke="#c2dce9" stroke-width="1.3" stroke-linecap="round" opacity=".67"/></pattern>
         <pattern id="office-snow-pattern" width="52" height="64" patternUnits="userSpaceOnUse"><g fill="#f3f8fc" opacity=".85"><circle cx="7" cy="9" r="1.7"/><circle cx="38" cy="21" r="2.3"/><circle cx="19" cy="37" r="1.2"/><circle cx="45" cy="52" r="1.5"/><circle cx="4" cy="59" r="1.1"/></g></pattern>
         <style>
@@ -207,15 +215,22 @@ class Office:
         self.add('</g><g id="office-sun" class="office-weather-layer" transform="translate(385 45)">')
         self.add('<g transform="matrix(1,-.508108,0,1,0,0)"><circle r="23" fill="#fbe5ac" opacity=".18"/><circle id="office-sun-core" r="12" fill="#ffe9ae" opacity=".89"/></g></g>')
         self.add('<g id="office-moon" class="office-weather-layer" opacity="0" transform="translate(360 38)"><g transform="matrix(1,-.508108,0,1,0,0)"><circle r="19" fill="#c6dcf6" opacity=".11"/><path d="M7 -11A13 13 0 1 0 11 9A12.5 12.5 0 0 1 7 -11Z" fill="#e0edf9" opacity=".95"/></g></g>')
-        # Keep both the rounded silhouettes and their local horizontal
-        # drift in the projected window plane, parallel to its rails.
-        self.add('<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb">')
-        self.add('<g transform="translate(-150 58)"><g id="office-clear-cloud-near" class="office-clear-cloud">')
-        self.add('<path id="office-clear-cloud-near-shape" d="M12 37C3 36-1 32 1 26C3 20 10 17 17 18C19 11 27 7 35 10C40 0 49-4 59-2C67-1 73 5 76 13C83 10 91 14 94 21C101 20 108 24 108 30C108 38 99 43 87 43H29C21 43 15 41 12 37Z"/>')
-        self.add('<use href="#office-clear-cloud-near-shape" fill="url(#office-clear-cloud-shade)"/></g></g>')
-        self.add('<g transform="translate(-150 31)"><g id="office-clear-cloud-far" class="office-clear-cloud" opacity=".76">')
-        self.add('<path id="office-clear-cloud-far-shape" d="M8 27C2 26-1 22 1 17C3 13 9 11 15 12C18 6 24 4 31 6C36-2 44-4 52 0C58 2 62 7 64 12C70 10 76 13 78 17C85 17 90 21 88 26C86 32 79 34 68 34H23C17 34 11 31 8 27Z"/>')
-        self.add('<use href="#office-clear-cloud-far-shape" fill="url(#office-clear-cloud-shade)"/></g></g></g>')
+        # Drift follows the full window matrix. Counter-shear only the child
+        # artwork to 40% of that slope, around the shared center at x=54.
+        cloud_shear=float(window_shear)*(.40-1)
+        cloud_shape=f"matrix(1,{cloud_shear:.6f},0,1,0,{-54*cloud_shear:.6f})"
+        self.add('<g id="office-clear-clouds" class="office-weather-layer" opacity="0">')
+        self.add(f'<g transform="translate(-150 58)"><g id="office-clear-cloud-near" class="office-clear-cloud"><g class="office-clear-cloud-art" transform="{cloud_shape}">')
+        self.add("""<use href="#office-clear-cloud-near-shape" class="office-clear-cloud-body" fill="url(#office-clear-cloud-near-fill)"/>
+        <g clip-path="url(#office-clear-cloud-near-mask)">
+          <path fill="#e7edf0" style="fill:color-mix(in srgb,#94aac2,#e7edf0 var(--office-cloud-day,100%))" opacity=".34" d="M20 24C31 21 33 14 41 15C47 15 45 10 54 9C63 6 70 12 73 18C71 17 67 17 63 20C50 17 47 26 40 24C32 23 29 26 20 24Z"/>
+          <path fill="#8baabd" style="fill:color-mix(in srgb,#456582,#8baabd var(--office-cloud-day,100%))" opacity=".27" d="M8 31C15 29 19 32 25 28C33 25 38 29 42 29C52 26 53 32 62 33C71 35 79 29 85 32C96 33 103 29 113 29L112 44H8Z"/>
+        </g></g></g></g>""")
+        self.add(f'<g transform="translate(-150 31)"><g id="office-clear-cloud-far" class="office-clear-cloud"><g class="office-clear-cloud-art" transform="{cloud_shape}">')
+        self.add("""<g opacity=".75" transform="translate(13 7)">
+        <path id="office-clear-cloud-far-shape" class="office-clear-cloud-body" fill="url(#office-clear-cloud-far-fill)" d="M2 20C3 17 9 15 13 16C16 11 21 9 27 11C30 5 37 5 43 8C47 8 51 11 53 13C59 12 62 15 64 17C70 16 76 20 76 23C73 27 65 27 60 27C52 28 45 26 38 28C28 29 22 26 17 26C10 27 2 24 2 20Z"/>
+        <path fill="#d6e3e8" style="fill:color-mix(in srgb,#839cb6,#d6e3e8 var(--office-cloud-day,100%))" opacity=".17" d="M17 18C26 17 29 9 39 11C44 10 48 16 45 18C35 16 31 21 26 20Z"/>
+        </g></g></g></g></g>""")
         self.add('<g id="office-clouds" class="office-weather-layer" opacity="0" fill="#c3d4df">')
         for x,y,scale in ((25,31,.85),(139,51,1.26),(273,20,.97),(401,58,1.12)):
             self.add(f'<path d="M-27 12C-30 4-23-3-14-3C-13-16 8-18 14-5C30-10 43 3 36 12Z" transform="translate({x} {y}) scale({scale})" opacity=".72"/>')
