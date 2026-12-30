@@ -106,10 +106,14 @@ test("configured Account Test entry with local D1 and intercepted Google outboun
     const params = new URL((await started.json()).location).searchParams;
     assert.equal(params.get("redirect_uri"), callback);
     assert.equal(params.get("scope"), "openid");
-    const result = await configured.fetch(callback + "?" + new URLSearchParams({
-      state: params.get("state"),
-      code: ["account-test-subject", params.get("nonce"), params.get("code_challenge")].join("."),
+    const callbackRequest = code => configured.fetch(callback + "?" + new URLSearchParams({
+      state: params.get("state"), code,
     }), { headers: { Cookie: browserCookie, Accept: "text/html" }, redirect: "manual" });
+    const oversized = await callbackRequest("x".repeat(4097));
+    assert.equal(oversized.headers.get("Location"), "/account?signin=failed");
+    assert.deepEqual(oversized.headers.getSetCookie(), []);
+    assert.deepEqual(outbound, []);
+    const result = await callbackRequest(["account-test-subject", params.get("nonce"), params.get("code_challenge")].join("."));
     assert.equal(result.status, 303);
     assert.equal(result.headers.get("Location"), "/account");
     assert.deepEqual(outbound, ["https://oauth2.googleapis.com/token", "https://www.googleapis.com/oauth2/v3/certs"]);
@@ -130,6 +134,16 @@ test("configured Account Test entry with local D1 and intercepted Google outboun
     assert.deepEqual(await (await view()).json(), {
       synthetic: true, officeId: "approved", roomId: "room", title: "Synthetic Test", status: "open", revision: 1,
     });
+    const deadlines = () => db.prepare("SELECT expires_at, idle_expires_at FROM account_sessions").first();
+    const before = await deadlines();
+    assert.equal((await view()).status, 200);
+    const after = await deadlines();
+    assert.equal(after.expires_at, before.expires_at);
+    t.diagnostic("Idle deadline changed by an authorized workspace read: " + (after.idle_expires_at > before.idle_expires_at));
+    await db.prepare("UPDATE account_sessions SET idle_expires_at=1").run();
+    assert.equal((await view()).status, 401);
+    await db.prepare("UPDATE account_sessions SET idle_expires_at=?").bind(after.idle_expires_at).run();
+
     const csrfCookie = result.headers.getSetCookie().find(value => value.startsWith("__Host-office-csrf-test="));
     const logout = await configured.fetch(origin + "/auth/logout", { method: "POST", headers: {
       Cookie: cookie, Origin: origin, "X-Account-CSRF": csrfCookie.split(";")[0].split("=")[1],
@@ -137,4 +151,52 @@ test("configured Account Test entry with local D1 and intercepted Google outboun
     assert.equal(logout.status, 204);
     assert.equal((await view()).status, 401);
   });
+  // Diagnostic, not assertions requiring the current lack of a rate limiter.
+  // Keep the probe bounded and entirely inside the test D1 and fake provider.
+  if (process.env.ACCOUNT_TEST_SECURITY_PROBE === "1") await t.test("bounded preflight admission measurements", async t => {
+    const path = origin + "/auth/google/start";
+    const count = async table => (await db.prepare("SELECT COUNT(*) AS n FROM " + table).first()).n;
+    const loginBefore = await count("account_google_logins");
+    const accountBefore = await count("accounts");
+    const membershipBefore = await count("account_memberships");
+    const beforeOutbound = outbound.length;
+    const starts = await Promise.all(Array.from({ length: 12 }, () => configured.fetch(path)));
+    t.diagnostic(JSON.stringify({
+      phase: "cookie-free GET", requests: starts.length,
+      accepted: starts.filter(result => result.status === 200).length,
+      newRows: await count("account_google_logins") - loginBefore,
+      outboundRequests: outbound.length - beforeOutbound,
+    }));
+    let posted = 0, completed = 0, pendingDenied = 0;
+    for (const [index, initial] of starts.entries()) {
+      if (initial.status !== 200) continue;
+      const { csrf } = await initial.json();
+      const browser = initial.headers.getSetCookie()[0]?.split(";")[0];
+      if (!browser) continue;
+      const started = await configured.fetch(path, {
+        method: "POST", headers: { Cookie: browser, Origin: origin, "X-Account-CSRF": csrf, Accept: "application/json" },
+      });
+      if (started.status !== 200) continue;
+      posted++;
+      if (index >= 6) continue;
+      const params = new URL((await started.json()).location).searchParams;
+      const result = await configured.fetch(callback + "?" + new URLSearchParams({
+        state: params.get("state"), code: ["probe-" + index, params.get("nonce"), params.get("code_challenge")].join("."),
+      }), { headers: { Cookie: browser }, redirect: "manual" });
+      const session = result.headers.getSetCookie().find(value => value.startsWith("__Host-office-account-test="));
+      if (!session || !session.split(";")[0].split("=")[1]) continue;
+      completed++;
+      const workspace = await configured.fetch(origin + "/api/workspace", { headers: { Cookie: session.split(";")[0] } });
+      if (workspace.status === 403) pendingDenied++;
+    }
+    t.diagnostic(JSON.stringify({
+      phase: "valid synthetic Google subjects", posted, completed, pendingDenied,
+      newAccounts: await count("accounts") - accountBefore,
+      newMemberships: await count("account_memberships") - membershipBefore,
+      outboundRequests: outbound.length - beforeOutbound,
+    }));
+    assert.equal(pendingDenied, completed);
+    assert.equal(await count("account_memberships"), membershipBefore);
+  });
+
 });

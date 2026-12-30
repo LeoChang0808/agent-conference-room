@@ -3,7 +3,7 @@ import { accountUi } from "./account-ui.mjs";
 import { createEmailLink } from "./account-email-link.mjs";
 import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, accountLinkStatus, cancelAccountLink, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
-import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
+import { createGoogleOidcProvider, isGoogleAuthorizationCode } from "./account-google-oidc.mjs";
 
 // Standalone Account runtime, currently enabled only by the local fixture.
 const ENVIRONMENT = "test";
@@ -200,7 +200,7 @@ async function loginCallback(request, url, db, provider) {
   const fail = () => html ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed();
   const browser = sessionToken(request, LOGIN_COOKIE);
   const state = url.searchParams.get("state"), code = url.searchParams.get("code");
-  if (!browser || !OPAQUE.test(state ?? "") || !code || url.searchParams.getAll("state").length !== 1 ||
+  if (!browser || !OPAQUE.test(state ?? "") || !isGoogleAuthorizationCode(code) || url.searchParams.getAll("state").length !== 1 ||
       url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return fail();
 
   const browserHash = await digest(browser);
@@ -396,7 +396,7 @@ async function googleLink(request, url, env, transport) {
 
   const { searchParams: query } = url;
   const state = query.get("state"), code = query.get("code");
-  if (!OPAQUE.test(state ?? "") || !code || query.getAll("state").length !== 1 ||
+  if (!OPAQUE.test(state ?? "") || !isGoogleAuthorizationCode(code) || query.getAll("state").length !== 1 ||
       query.getAll("code").length !== 1 || query.has("error")) return googleLinkFailed(request);
   const claimed = await claimGoogleLinkAuth(env.ACCOUNT_DB, { ...binding, state: await digest(state), at: Date.now() });
   if (!claimed) return googleLinkFailed(request);

@@ -11,6 +11,10 @@ const JWKS = "https://www.googleapis.com/oauth2/v3/certs";
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
+export function isGoogleAuthorizationCode(code) {
+  return typeof code === "string" && code.length <= 4096 && code.trim().length > 0;
+}
+
 function rejected() {
   return Object.assign(new Error("Google sign-in failed"), { code: "E_GOOGLE_OIDC" });
 }
@@ -114,7 +118,7 @@ export function createGoogleOidcProvider({
     async exchangeAndVerify(input) {
       try {
         const { code, verifier, nonce } = input ?? {};
-        if (typeof code !== "string" || !code.trim() || code.length > 4096 ||
+        if (!isGoogleAuthorizationCode(code) ||
             typeof verifier !== "string" || !VERIFIER.test(verifier) ||
             typeof nonce !== "string" || !OPAQUE.test(nonce)) throw rejected();
         const tokens = await requestJson(TOKEN, {
