@@ -35,12 +35,13 @@ function identityKey(result) {
 }
 
 export function createOfficeAccountFixture({
-  environment, now, idleMs, maxSessionMs, enabled = false,
+  environment, now, idleMs, maxSessionMs, proofMs, enabled = false,
 } = {}) {
   if (!["test", "production"].includes(environment) || typeof now !== "function" ||
       !Number.isSafeInteger(idleMs) || idleMs < 1 ||
-      !Number.isSafeInteger(maxSessionMs) || maxSessionMs < idleMs) {
-    throw new TypeError("Explicit environment, clock and session limits required");
+      !Number.isSafeInteger(maxSessionMs) || maxSessionMs < idleMs ||
+      !Number.isSafeInteger(proofMs) || proofMs < 1) {
+    throw new TypeError("Explicit environment, clock and session/proof limits required");
   }
 
   const proofs = new WeakMap();
@@ -48,6 +49,7 @@ export function createOfficeAccountFixture({
   const accounts = new Map();
   const memberships = new Map();
   const rooms = new Map();
+  const approvedRooms = new Map();
   const offices = new Set();
   const sessions = new Map();
   const sessionPrefix = "session-syn-" + environment + "-";
@@ -64,7 +66,7 @@ export function createOfficeAccountFixture({
     } catch {
       unavailable();
     }
-    if (!Number.isSafeInteger(at) || at < lastTime || at > Number.MAX_SAFE_INTEGER - maxSessionMs) {
+    if (!Number.isSafeInteger(at) || at < lastTime || at > Number.MAX_SAFE_INTEGER - Math.max(maxSessionMs, proofMs)) {
       unavailable();
     }
     lastTime = at;
@@ -84,10 +86,12 @@ export function createOfficeAccountFixture({
   function signIn(proof, replaceSessionId) {
     requireEnabled();
     const at = time();
-    const identity = proofs.get(proof);
-    if (!identity) unauthenticated();
+    const result = proofs.get(proof);
+    if (!result) unauthenticated();
     proofs.delete(proof);
+    if (at >= result.expiresAt) unauthenticated();
 
+    const { identity } = result;
     const existing = identities.get(identity);
     if (existing && accounts.get(existing)?.revoked !== false) unauthenticated();
     const previous = replaceSessionId === undefined ? null : activeSession(replaceSessionId, at);
@@ -110,7 +114,8 @@ export function createOfficeAccountFixture({
     const at = time();
     const { session } = activeSession(sessionId, at);
     if (typeof officeId !== "string" || typeof roomId !== "string" ||
-        !ROLES.has(memberships.get(keyOf(officeId, session.accountId)))) deny();
+        !ROLES.has(memberships.get(keyOf(officeId, session.accountId))) ||
+        approvedRooms.get(officeId) !== roomId) deny();
 
     const room = rooms.get(keyOf(officeId, roomId));
     if (!room) deny();
@@ -132,7 +137,7 @@ export function createOfficeAccountFixture({
       }
       const identity = identityKey(result);
       const proof = Object.freeze(Object.create(null));
-      proofs.set(proof, identity);
+      proofs.set(proof, { identity, expiresAt: time() + proofMs });
       return proof;
     },
     seedRoom({ officeId, roomId, title, status, revision, synthetic }) {
@@ -144,6 +149,10 @@ export function createOfficeAccountFixture({
       }
       offices.add(officeId);
       rooms.set(keyOf(officeId, roomId), { synthetic, officeId, roomId, title, status, revision });
+    },
+    approveWorkspace(officeId, roomId) {
+      if (!rooms.has(keyOf(officeId, roomId))) throw new TypeError("Unknown synthetic workspace");
+      approvedRooms.set(officeId, roomId);
     },
     setMembership(accountId, officeId, role) {
       if (accounts.get(accountId)?.revoked !== false || !offices.has(officeId) ||

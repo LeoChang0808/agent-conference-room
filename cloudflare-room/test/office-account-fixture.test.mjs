@@ -11,6 +11,7 @@ const room = {
   synthetic: true, officeId: "syn-office", roomId: "syn-room", title: "Synthetic room",
   status: "open", revision: 4,
 };
+const unapproved = { ...room, roomId: "syn-unapproved-room" };
 const other = { ...room, officeId: "syn-other-office", title: "Other synthetic room" };
 const denies = (run, code, status) => assert.throws(run, { code, status });
 
@@ -18,11 +19,13 @@ function fixture(options = {}) {
   const clock = { at: 1000 };
   const { environment = "test" } = options;
   const { setup, model } = createOfficeAccountFixture({
-    environment, now: () => clock.at, idleMs: 100, maxSessionMs: 300,
+    environment, now: () => clock.at, idleMs: 100, maxSessionMs: 300, proofMs: 25,
     enabled: true, ...options,
   });
   setup.seedRoom({ ...room, operatorSecret: "synthetic-private-field", privateNotes: ["hidden"] });
   setup.seedRoom(other);
+  setup.seedRoom(unapproved);
+  setup.approveWorkspace(room.officeId, room.roomId);
   const trust = identity => setup.trustIdentity({ synthetic: true, environment, ...identity });
   return {
     setup, model, clock, trust,
@@ -35,8 +38,9 @@ test("disabled by default and requires explicit environment, time and limits", (
   assert.throws(() => createOfficeAccountFixture(), TypeError);
   assert.throws(() => fixture({ environment: "Test" }), TypeError);
   assert.throws(() => fixture({ idleMs: 301 }), TypeError);
+  for (const proofMs of [undefined, 0, NaN]) assert.throws(() => fixture({ proofMs }), TypeError);
   const { setup, model } = createOfficeAccountFixture({
-    environment: "test", now: () => 1000, idleMs: 100, maxSessionMs: 300,
+    environment: "test", now: () => 1000, idleMs: 100, maxSessionMs: 300, proofMs: 25,
   });
   const proof = setup.trustIdentity({ ...google, environment: "test", synthetic: true });
   denies(() => model.signIn(proof), "E_FEATURE_DISABLED", 403);
@@ -88,6 +92,9 @@ test("two independent device sessions view the same allowlisted room revision", 
   assert.deepEqual(firstView, room);
   firstView.title = "Forged title";
   assert.deepEqual(read(secondDevice.sessionId), room);
+  for (const device of [firstDevice, secondDevice]) {
+    denies(() => read(device.sessionId, unapproved), "E_FORBIDDEN", 403);
+  }
   setup.seedRoom({ ...room, revision: 5 });
   for (const device of [firstDevice, secondDevice]) assert.equal(read(device.sessionId).revision, 5);
   model.signOut(firstDevice.sessionId);
@@ -105,7 +112,8 @@ test("each office role is read-only and guessing rooms or forging role cannot au
   for (const role of ["owner", "member", "viewer"]) {
     setup.setMembership(accountId, room.officeId, role);
     assert.deepEqual(read(sessionId), room);
-    denies(() => read(sessionId, other), "E_FORBIDDEN", 403);
+    denies(() => read(sessionId, unapproved), "E_FORBIDDEN", 403);
+    denies(() => model.readWorkspace(sessionId, other.officeId, room.roomId, { role: "owner" }), "E_FORBIDDEN", 403);
     denies(() => read(sessionId, { ...room, roomId: "syn-missing" }), "E_FORBIDDEN", 403);
   }
   assert.deepEqual(Object.keys(model).sort(), ["readWorkspace", "signIn", "signOut"]);
@@ -182,4 +190,18 @@ test("test and production labels isolate proofs, identities, membership and sess
   denies(() => testEnv.read(b.sessionId), "E_UNAUTHENTICATED", 401);
   denies(() => prodLabel.read(b.sessionId), "E_FORBIDDEN", 403);
   assert.deepEqual(testEnv.read(a.sessionId), room);
+});
+
+test("synthetic proof expires at the exact boundary without affecting another proof", () => {
+  const { clock, trust, model } = fixture();
+  const stale = trust(google);
+  clock.at = 1001;
+  const fresh = trust(google);
+  clock.at = 1025;
+  denies(() => model.signIn(stale), "E_UNAUTHENTICATED", 401);
+  clock.at = 1024;
+  denies(() => trust(google), "E_UNAVAILABLE", 503);
+  denies(() => model.signIn(fresh), "E_UNAVAILABLE", 503);
+  clock.at = 1025;
+  assert.ok(model.signIn(fresh).sessionId);
 });
