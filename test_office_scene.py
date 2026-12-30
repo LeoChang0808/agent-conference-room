@@ -1,0 +1,74 @@
+import struct
+import zlib
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from xml.etree import ElementTree
+from app import Store, server, read_avatar
+from office_scene import render_office, avatar_badge, AGENTS
+
+# Generate a neutral one-pixel test asset, not an embedded icon/reference.
+def chunk(name,data):
+    return struct.pack(">I",len(data))+name+data+struct.pack(">I",zlib.crc32(name+data)&0xffffffff)
+PNG=(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+
+     chunk(b"IDAT",zlib.compress(b"\0\x80\x80\x80"))+chunk(b"IEND",b""))
+
+class OfficeTests(unittest.TestCase):
+    def test_original_scene_stable_status_hook_and_avatar_fallback(self):
+        art=render_office()
+        self.assertEqual(art,render_office())
+        root=ElementTree.fromstring(art)
+        ids=[e.attrib["id"] for e in root.iter() if "id" in e.attrib]
+        self.assertEqual(len(ids),len(set(ids)))
+        for agent,key,*_ in AGENTS:
+            self.assertIn("dot-"+agent,ids)
+            self.assertIn("/avatars/"+key+".png",art)
+            badge=avatar_badge(key)
+            self.assertIn("path",badge)
+            self.assertIn("/avatars/"+key+".png",badge)
+            ElementTree.fromstring(badge)
+        self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids)
+        self.assertGreater(art.count("<polygon"),1000)
+        self.assertNotIn("data:",art)
+    def test_avatar_allowlist_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"dot.png").write_bytes(PNG)
+            self.assertEqual(read_avatar("/avatars/dot.png",root),PNG)
+            self.assertIsNone(read_avatar("/avatars/../dot.png",root))
+            self.assertIsNone(read_avatar("/avatars/grok.png",root))
+            (root/"duet.png").symlink_to(root/"dot.png")
+            self.assertIsNone(read_avatar("/avatars/duet.png",root))
+            (root/"grok.png").write_bytes(b"not png")
+            self.assertIsNone(read_avatar("/avatars/grok.png",root))
+    def test_http_avatar_and_office_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);assets=root/"avatars";assets.mkdir();(assets/"dot.png").write_bytes(PNG)
+            app=server(Store(root/"synthetic.json"),0,avatar_directory=assets)
+            thread=threading.Thread(target=app.serve_forever,daemon=True);thread.start()
+            base=f"http://127.0.0.1:{app.server_port}"
+            try:
+                with urllib.request.urlopen(base+"/") as r:
+                    html=r.read().decode()
+                    self.assertIn("ISOMETRIC OFFICE",html);self.assertIn("Cloudflare 測試",html)
+                    self.assertNotIn("__OFFICE_SCENE__",html)
+                    self.assertIn("img-src 'self'",r.headers["Content-Security-Policy"])
+                with urllib.request.urlopen(base+"/avatars/dot.png") as r:
+                    self.assertEqual(r.read(),PNG)
+                    self.assertEqual(r.headers["Content-Type"],"image/png")
+                    self.assertEqual(r.headers["Cross-Origin-Resource-Policy"],"same-origin")
+                for path,headers in (("/avatars/dot.png",{"Host":"outside.example"}),
+                    ("/avatars/dot.png",{"Origin":"https://outside.example"}),
+                    ("/avatars/dot.png",{"Sec-Fetch-Site":"same-site"}),
+                    ("/avatars/dot.png?other=1",{}),("/data/design-avatars/dot.png",{}),
+                    ("/avatars/grok.png",{})):
+                    with self.assertRaises(urllib.error.HTTPError) as e:
+                        urllib.request.urlopen(urllib.request.Request(base+path,headers=headers))
+                    self.assertIn(e.exception.code,(403,404))
+                self.assertFalse((root/"synthetic.json").exists())
+            finally:app.shutdown();app.server_close();thread.join()
+
+if __name__=="__main__":unittest.main()

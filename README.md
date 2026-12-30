@@ -1,6 +1,6 @@
-# Tri-Agent Room｜三方 AI 討論室 v0.1
+# Tri-Agent Room｜Dot × Claude Duet × Grok Bot 三方 AI 審議室
 
-本機工作台，不是三家模型本身，也不會假裝有三位 Agent 回覆。GPT、Claude、Grok 的真實回覆來自使用者手動貼回或明確授權的官方 API 呼叫。
+以獨立提案、交叉審查、修訂與人類決策為流程，讓三個實際 Agent 協作。分開兩種模式：Mac 本機工作台支援手動匯入、明確標示的開發者 API 模型測試與 Claude CLI 備案（均不是原生 Agent 連線證明）；另有獨立 Cloudflare 合成測試 MCP，需各席實際 OAuth 授權與操作員核准後使用。遠端測試已確認三原生/橋接 Agent 可取得議題並實際提交，進度須以 live status 為準，未宣稱完成整個討論週期。席位核准不代表即時在線或正在工作。
 
 ## Mac 啟動
 
@@ -17,14 +17,14 @@ python3 app.py
 ## 先用現有訂閱（手動模式，不需要 API key）
 
 1. 建立議題及去識別化共用材料，點選三位 Agent 的「產生 Prompt」。
-2. 各自到 GPT、Claude、Grok 的官方聊天視窗，貼上該封包，等待真實回覆，再貼回對應欄位。保留模型名稱（如知道）。初始提案用獨立新對話；不要先把其他模型答案送進去。
+2. 各自到 Dot、Claude Duet、Grok Bot 的既有對話，貼上該封包，等待真實回覆，再貼回對應欄位。保留模型名稱（如知道）。初始提案用獨立新對話；不要先把其他模型答案送進去。
 3. 三份提案提交後，自動進入交叉審查。新封包包含三份提案；三份審查完成後進入修訂，封包含全部過去階段的回覆。
 4. 三份修訂完成後，人類填寫決議與保留異議（不得假裝共識），核准／延後／不採納。可下載完整 Markdown 或 JSON。每案最多九份正式提交、不可覆寫，若需重開請建立新案並引用前案 ID。
 5. 手動模式仍須由人確認公司政策與資料授權；不會自動登入、控制網站、掃描本機或操作 Jira、Notion、Git。
 
 ## 可選官方 API 接入（逐次明確操作）
 
-非必要。ChatGPT/Codex、Claude/Claude Code、Grok 訂閱與 API 計費/額度並不等同，部分方案可能有 API credits，須核對對應 Console 權限與可用額度；本框架不使用帳號 cookie、登入 token、CLI 或未公開端點。模型 ID 必須由本人從對應 Console 選擇，而非猜測最新模型。
+非必要。ChatGPT/Codex、Claude/Claude Code、Grok 訂閱與 API 計費/額度並不等同，部分方案可能有 API credits，須核對對應 Console 權限與可用額度；此開發者 API 模式不使用帳號 cookie、原生登入 token、CLI 或未公開端點；Claude Code CLI 備案另行標示。模型 ID 必須由本人從對應 Console 選擇，而非猜測最新模型。
 
 在新終端機工作階段，使用安全的金鑰管理方式將指定金鑰注入對應環境變數，不要把金鑰寫進 shell 歷史、README、JSON、Git 或對話。配置：
 
@@ -38,7 +38,7 @@ python3 app.py
 
 ## 狀態與資料
 
-本機資料預設 data/rooms.json，啟動時載入，提交後原子更新。可使用 --data 路徑。單機單使用者，不是多人的公網伺服器；只監聽 127.0.0.1、檢查 Host/Origin 和本機隨機 session token。無外部 JS 或資產，資料不會因頁面開啟自動外傳。服務應只在受信任帳號中執行，資料未加密，請使用受管裝置磁碟加密並妥善管制資料與匯出。模型回覆視為不受信任資料，不執行其中指令、工具或程式碼。第一階段 prompt 不包含其他模型回答（使用者仍可查看已提交答案）。
+本機資料預設 data/rooms.json，啟動時載入，提交後原子更新。可使用 --data 路徑。單機單使用者，不是多人的公網伺服器；只監聽 127.0.0.1、檢查 Host/Origin 和本機隨機 session token。無外部 JS 或遠端圖案請求，資料不會因頁面開啟自動外傳。服務應只在受信任帳號中執行，資料未加密，請使用受管裝置磁碟加密並妥善管制資料與匯出。模型回覆視為不受信任資料，不執行其中指令、工具或程式碼。第一階段 prompt 不包含其他模型回答（使用者仍可查看已提交答案）。
 
 架構：HTML/JS 瀏覽器 → Python HTTP server → bounded 三階段狀態機 → JSON store/匯出；手動交換／可選 API adapter。各 Agent 的階段相同，共用上下文固定、不混合並行對話；審查封包只包含已完成階段，避免先到的審查影響後到。最終由人類決策。未提供多人帳密、跨裝置同步、企業 SSO、背景呼叫、全自動合議或模型工具；v0.2 新增 Claude CLI 備案；跨供應商 API 實際權限及相容性尚未 live 驗證。
 
@@ -51,7 +51,7 @@ python3 -m unittest -v
 測試包括本機 HTTP 真實入口（建立、九份提交、決策及匯出）、盲提案、越階與重複拒絕、持久化、缺金鑰及三家 adapter 假回應。無付費 API 呼叫，不需要登入或讀取任何實際金鑰。測試內容是合成資料，非真實 agent 討論結果。
 
 ## 虛擬會議室與 Agent 連線中心（v0.2）
-上方等角視覺化場景根據實際議題階段、提交和模型請求狀態更新。三席是原本的 Dot（GPT）、Claude、Grok Bot；不以一般開發者 API 冒充這些 Agent。Claude 官方 CLI 可本人登入後逐次授權呼叫；已部署獨立的 Cloudflare 合成測試 MCP；客戶端席位授權與本機議題彼此分開。詳見 `MCP-CONNECTIONS.md`。本機 OAuth 登入按鈕不會收集憑證；既有 Dot 本機橋接與手動匯入不需另一個 GPT OAuth 登入。
+上方等角視覺化場景根據實際議題階段、提交和模型請求狀態更新。三席是原本的 Dot（GPT）、Claude Duet、Grok Bot；不以一般開發者 API 冒充這些 Agent。Claude 官方 CLI 可本人登入後逐次授權呼叫；已部署獨立的 Cloudflare 合成測試 MCP；客戶端席位授權與本機議題彼此分開。詳見 `MCP-CONNECTIONS.md`。本機 OAuth 登入按鈕不會收集憑證；既有 Dot 本機橋接與手動匯入不需另一個 GPT OAuth 登入。
 
 ## Cloudflare 合成測試唯讀視圖
 
@@ -82,3 +82,13 @@ phase 必須符合本席目前輪次（proposal / review / revision）；不可�
 Token 由標準 OAuth2.1/PKCE 授權伺服器產生，scopes 僅 room:read 和 room:submit。新本機檔 cloudflare-room/.env.dot-bridge.local（0600、原子保存、ignored）含 access/refresh；access token 有效上限 15 分鐘，CLI 到期前僅對原 client/resource refresh 並原子儲存旋轉 token，保留既有 grant/session ID 和原始 12 小時期限，不新註冊或更換席位。Refresh 前複寫「結果待確認」標記，若中途中斷、失敗或未取得新 token，會拒絕自動重試。不得把 token 檔送進對話、Git 或傳給其他 Agent。若使用者明確要求重新授權，執行 login --replace，完成後仍須重新 request_access、操作員分別核對新 grant，並依既有流程撤銷舊席位。Bridge 不自行批准或撤銷。
 
 本機驗證：python3 -m unittest test_dot_mcp_bridge -v（mock OAuth/DCR、真實本機 loopback callback、wrong state/Host 拒絕、origin 驗證、refresh rotation/ambiguous 拒絕、憑證不出 argv/stdout 等）；未執行真實使用者登入或遠端 tool。
+
+## 深色等角辦公室與可選本機原生頭像
+
+上方原創程式化辦公室包括暖木地板、全景藍色窗景、三個工作站、會議桌、咖啡區與休憩區。場景中三席與 Agent 連線中心可使用本人有權使用的原生 PNG；public repo 不包含私人圖案或參考圖。若希望在自己 Mac 使用原圖，將本人持有且授權的 PNG 置於忽略版控的本機目錄（檔名固定）：
+
+    data/design-avatars/dot.png     # 本人的 Dot 圖案
+    data/design-avatars/duet.png    # Claude Duet 圖案
+    data/design-avatars/grok.png    # Grok Bot 圖案
+
+每檔 PNG 限 2 MiB，資料夾須屬於目前本機帳號且不可被其他帳號寫入。服務只在 localhost 提供三個固定、同源頭像路由，不對外公開 data 目錄；未提供 PNG 時以程式化可辨識圖樣代替，無外部下載。場景示意席位不等於活躍狀態；Cloudflare 即時聚合資料與本機紀錄仍分開。
