@@ -51,4 +51,10 @@ python3 -m unittest -v
 測試包括本機 HTTP 真實入口（建立、九份提交、決策及匯出）、盲提案、越階與重複拒絕、持久化、缺金鑰及三家 adapter 假回應。無付費 API 呼叫，不需要登入或讀取任何實際金鑰。測試內容是合成資料，非真實 agent 討論結果。
 
 ## 虛擬會議室與 Agent 連線中心（v0.2）
-上方等角視覺化場景根據實際議題階段、提交和模型請求狀態更新。三席是原本的 Dot（GPT）、Claude、Grok Bot；不以一般開發者 API 冒充這些 Agent。Claude 官方 CLI 可本人登入後逐次授權呼叫；Grok Bot 的 MCP OAuth 2.1 遠端整合仍需部署核准的 HTTPS 服務。詳見 `MCP-CONNECTIONS.md`。本機 OAuth 登入按鈕不會收集憑證；既有 Dot 本機橋接與手動匯入不需另一個 GPT OAuth 登入。
+上方等角視覺化場景根據實際議題階段、提交和模型請求狀態更新。三席是原本的 Dot（GPT）、Claude、Grok Bot；不以一般開發者 API 冒充這些 Agent。Claude 官方 CLI 可本人登入後逐次授權呼叫；已部署獨立的 Cloudflare 合成測試 MCP；客戶端席位授權與本機議題彼此分開。詳見 `MCP-CONNECTIONS.md`。本機 OAuth 登入按鈕不會收集憑證；既有 Dot 本機橋接與手動匯入不需另一個 GPT OAuth 登入。
+
+## Cloudflare 合成測試唯讀視圖
+
+上方切換「Cloudflare 測試」後，才會呼叫固定測試 origin 的 operator status；30 秒更新一次（頁面可見時），也可手動讀取或切回本機。本機議題工作區始終獨立，不向遠端傳送。
+
+測試機需要兩個已忽略版控的本機檔案，皆僅 owner、0600：cloudflare-room/.env.cloud-status.local 明確設定 enabled=true 與 mcp_url（完整 canonical HTTPS，形如 https://room.example.workers.dev/mcp，須為本人已核准的目標），以及既有 cloudflare-room/.env.operator.local。缺少任一、權限不當、非 HTTPS、非 workers.dev 正規網址、非 /mcp 或含 query/fragment/port 都會拒絕，且不發送網路請求。不從 HTTP 或環境參數設定目的地；伺服器透過 curl stdin 傳送 bearer，僅 POST 固定 action=status。不得將憑證交給瀏覽器或 Agent，也不讀 export 或回覆。UI 僅顯示合成房間識別、階段、三輪聚合數量、席位核准/待核准/未申請/撤銷/過期，以及最後查詢時間；核准並不代表 Agent 在線、工作中或各席已提交。讀取失敗清除已知狀態，顯示未確認。沒有設定時不會發送網路請求。

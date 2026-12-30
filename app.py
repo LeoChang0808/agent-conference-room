@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from connections import states, start_login, call_claude
+from cloud_status import read_status
 
 AGENTS = ("GPT", "Claude", "Grok")
 PHASES = ("proposal", "review", "revision")
@@ -140,7 +141,7 @@ class Store:
         if rid not in self.rooms: raise ValueError("議題不存在")
         return self.rooms[rid]
 
-def server(store,port=8765):
+def server(store,port=8765,cloud_status_reader=read_status):
     token=secrets.token_urlsafe(32)
     html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token)
     class Handler(BaseHTTPRequestHandler):
@@ -158,6 +159,11 @@ def server(store,port=8765):
             if not self.check_host(): return self.respond(403,{"error":"Local host only"})
             if self.path=="/": return self.respond(200,html,"text/html; charset=utf-8")
             if self.headers.get("X-Room-Token")!=token: return self.respond(403,{"error":"請重新整理頁面"})
+            if self.path=="/cloud-status":
+                origin=self.headers.get("Origin")
+                if origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}"):
+                    return self.respond(403,{"error":"Origin not allowed"})
+                return self.respond(200,cloud_status_reader())
             with store.lock:
                 if self.path=="/rooms":
                     return self.respond(200,list(store.rooms.values()))

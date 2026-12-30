@@ -7,12 +7,12 @@
 - 連線中心：Dot 由目前對話操作本機討論室。Claude、Grok Bot 可按鈕開啟 Mac 原生 App 由本人登入；不讀取、儲存、轉送原生 App 憑證。
 - 安全區分：可開啟 App、原生登入、OAuth/MCP 授權、成功提交回覆是不同狀態。
 
-## 目標連接（尚未部署）
+## 遠端測試連接與界線（2026-12-30）
 Grok Bot 官方支援 remote Streamable HTTP MCP 與 OAuth 2.1 + PKCE，從 Bot 雲端呼叫，不能直接連入 Mac 的 127.0.0.1。
 Claude Platform OAuth 支援 OIDC 登入與獨立的 linked billing；消費方案／原生 Claude 登入不等同第三方推理授權。可評估 Claude 的自訂連接器 MCP。
 ChatGPT 開源應用的 Sign in with ChatGPT 可向符合資格方案取得推理許可，但不授權存取或呼叫已存在的 Dot 對話，故此房間不以通用 GPT 代替 Dot。
 
-待選定核准的 HTTPS host 與 identity provider 後，再以標準 MCP OAuth 2.1 client 授權流程公開最小權限（讀取當前已核准議題封包、提交該 Agent 當前階段回覆）。不同 Agent 各自同意授權、不同 client/connection、各自可撤銷；安全保存 refresh token，HTTPS、PKCE、state、短期 token、資源校驗與稽核。不得把本機 UI 或資料庫直接公開；不用 browser cookies 或私有 token。未驗證成功的 Agent 標示未配對。
+已建立獨立 Cloudflare 合成測試 HTTPS 端點，以標準 MCP OAuth 2.1 client 授權流程公開最小權限（讀取當前已核准議題封包、提交該 Agent 當前階段回覆）。不同 Agent 各自同意授權、不同 client/connection、各自可撤銷；安全保存 refresh token，HTTPS、PKCE、state、短期 token、資源校驗與稽核。不得把本機 UI 或資料庫直接公開；不用 browser cookies 或私有 token。未驗證成功的 Agent 標示未配對。
 
 確認資料治理、使用者批准與最小合成測試後才可啟用，不能因開啟原生 App 宣稱成功串接。
 
@@ -23,9 +23,12 @@ ChatGPT 開源應用的 Sign in with ChatGPT 可向符合資格方案取得推�
 - https://developers.openai.com/siwc/token-sharing-open-source
 
 ## Claude CLI Bridge（已實作）
-Leo 指定 Claude 使用官方 Claude Code CLI。連線中心以實際 `claude auth status` 判斷本人是否已登入，按鈕只啟動原生 `claude auth login --claudeai`，使用者自行完成登入。若確認使用者自己的 OAuth 訂閱登入，可逐次明確確認後以原版 CLI 非互動模式提交同輪封包；隔離工作目錄、停用工具及 MCP、排除 API key 環境變數，不取用或轉存 Claude 的 token。不在產品內重做 Claude.ai OAuth。未登入或回覆失敗不得合成或冒充；Grok Bot MCP 仍需受核准的 HTTPS endpoint。
+Leo 指定 Claude 使用官方 Claude Code CLI。連線中心以實際 `claude auth status` 判斷本人是否已登入，按鈕只啟動原生 `claude auth login --claudeai`，使用者自行完成登入。若確認使用者自己的 OAuth 訂閱登入，可逐次明確確認後以原版 CLI 非互動模式提交同輪封包；隔離工作目錄、停用工具及 MCP、排除 API key 環境變數，不取用或轉存 Claude 的 token。不在產品內重做 Claude.ai OAuth。未登入或回覆失敗不得合成或冒充；Grok Bot MCP 的實際席位授權仍須獨立完成；已有獨立的合成測試 HTTPS endpoint。
 
 ## 2026-12-30 更新：Claude Duet 為優先
-Anthropic 已於 2026-12-10 宣布 Claude Duet 結束研究預覽，Pro/Max/Ultra/Team 在支援地區可使用，與 Claude 共用方案用量。Duet 是獨立的雲端主動式 Agent，且承接 Claude 帳號的 connectors；官方文件沒有證明此自訂 room connector 在 Leo 的帳號已可用。優先以 Dot / Claude Duet / Grok Bot 三席設計，Claude Code CLI 作為明確標示的備案。不可將 CLI 回覆標記為 Duet。Duet 和 Grok Bot 遠端連線需先核准安全 HTTPS MCP 站點，並由各 Agent 各自授權，不能公開現有 localhost。
+Anthropic 已於 2026-12-10 宣布 Claude Duet 結束研究預覽，Pro/Max/Ultra/Team 在支援地區可使用，與 Claude 共用方案用量。Duet 是獨立的雲端主動式 Agent，且承接 Claude 帳號的 connectors；官方文件沒有證明此自訂 room connector 在 Leo 的帳號已可用。優先以 Dot / Claude Duet / Grok Bot 三席設計，Claude Code CLI 作為明確標示的備案。不可將 CLI 回覆標記為 Duet。Duet 和 Grok Bot 使用獨立的合成測試 HTTPS MCP 站點，須由各 Agent 各自授權，不能公開現有 localhost。
 - https://claude.com/resources/articles/claude-duet
 - https://support.claude.com/en/articles/17631495-get-started-with-claude-duet
+
+## 已部署測試狀態的唯讀視圖
+實際 Cloudflare 合成測試房間與本機 room store 分開。選擇上方 Cloudflare 測試視圖才讀取 owner 以 0600、ignored 本機 opt-in 檔案明確設定的固定 MCP origin operator status，沒有任何遠端寫入、模型呼叫、席位批准或匯出。核准狀態和三輪提交數量分開顯示；status 不提供各席的提交身份，因此不推斷已提交席位。原生 App/CLI 狀態僅描述本機接入能力，不能證明遠端連線。
