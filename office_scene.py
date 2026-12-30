@@ -123,12 +123,30 @@ class Office:
         <style>
         #office-sky-top,#office-sky-middle,#office-sky-bottom{transition:stop-color 2s ease}
         .office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building{transition:opacity 1.8s ease,fill 1.8s ease}
-        #office-rain-motion,#office-snow-motion{animation-play-state:paused}
-        [data-office-weather="rain"] #office-rain-motion{animation:officeRain .8s linear infinite}
-        [data-office-weather="snow"] #office-snow-motion{animation:officeSnow 6.5s linear infinite}
+        #office-clear-clouds{display:none}
+        [data-office-weather="clear"] #office-clear-clouds{display:inline}
+        #office-clear-cloud-near{transform:translate(327px,0)}
+        #office-clear-cloud-far{transform:translate(519px,0)}
+        @media(prefers-reduced-motion:no-preference){
+          [data-office-weather="clear"]:not([data-office-reduced="true"]) .office-clear-cloud{
+            animation:officeCloudDrift var(--drift-duration) linear var(--drift-delay) infinite
+          }
+          [data-office-weather="rain"]:not([data-office-reduced="true"]) #office-rain-motion{animation:officeRain .8s linear infinite}
+          [data-office-weather="snow"]:not([data-office-reduced="true"]) #office-snow-motion{animation:officeSnow 6.5s linear infinite}
+        }
+        [data-office-hidden="true"] :is(.office-clear-cloud,#office-rain-motion,#office-snow-motion){animation-play-state:paused!important}
+        [data-office-reduced="true"] :is(#office-sky-top,#office-sky-middle,#office-sky-bottom,.office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building){transition:none}
+        [data-office-reduced="true"] [filter="url(#softShadow)"],
+        [data-office-reduced="true"] [filter="url(#roomSoft)"]{filter:none}
+        @keyframes officeCloudDrift{
+          0%{transform:translate(0,0)}
+          23%{transform:translate(141px,var(--drift-rise))}
+          51%{transform:translate(375px,0)}
+          74%{transform:translate(495px,var(--drift-dip))}
+          100%{transform:translate(662px,0)}
+        }
         @keyframes officeRain{to{transform:translate(-44px,57px)}}
         @keyframes officeSnow{to{transform:translate(52px,64px)}}
-        @media(prefers-reduced-motion:reduce){#office-sky-top,#office-sky-middle,#office-sky-bottom,.office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building{transition:none!important}#office-rain-motion,#office-snow-motion{animation:none!important}}
         </style>
         </defs>
         <rect width="1160" height="810" fill="url(#bgOffice)"/>
@@ -183,6 +201,13 @@ class Office:
         self.add('</g><g id="office-sun" class="office-weather-layer" transform="translate(385 45)">')
         self.add('<g transform="matrix(1,-.508108,0,1,0,0)"><circle r="23" fill="#fbe5ac" opacity=".18"/><circle id="office-sun-core" r="12" fill="#ffe9ae" opacity=".89"/></g></g>')
         self.add('<g id="office-moon" class="office-weather-layer" opacity="0" transform="translate(360 38)"><g transform="matrix(1,-.508108,0,1,0,0)"><circle r="19" fill="#c6dcf6" opacity=".11"/><path d="M7 -11A13 13 0 1 0 11 9A12.5 12.5 0 0 1 7 -11Z" fill="#e0edf9" opacity=".95"/></g></g>')
+        # Two translucent silhouettes in the sky plane. Both ends of each
+        # drift are beyond the glass so the loop never jumps within the clip.
+        self.add('<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb">')
+        self.add('<g transform="translate(-150 56)"><g id="office-clear-cloud-near" class="office-clear-cloud" style="--drift-rise:-6px;--drift-dip:3px">')
+        self.add('<path transform="skewY(-17)" d="M2 12C12 10 15 3 30 4C39-8 51-7 61 0C73-8 85-2 90 5C105 4 112 9 119 13C101 16 76 17 56 16C34 16 18 18 2 12Z"/></g></g>')
+        self.add('<g transform="translate(-150 36)"><g id="office-clear-cloud-far" class="office-clear-cloud" style="--drift-rise:3px;--drift-dip:-4px" opacity=".7">')
+        self.add('<path transform="skewY(-17)" d="M0 8C10 5 17 6 24 2C36-6 45-4 52 0C69-4 73 3 86 5C93 6 97 8 100 10C82 14 67 12 53 13C32 14 16 12 0 8Z"/></g></g></g>')
         self.add('<g id="office-clouds" class="office-weather-layer" opacity="0" fill="#c3d4df">')
         for x,y,scale in ((25,31,.85),(139,51,1.26),(273,20,.97),(401,58,1.12)):
             self.add(f'<path d="M-27 12C-30 4-23-3-14-3C-13-16 8-18 14-5C30-10 43 3 36 12Z" transform="translate({x} {y}) scale({scale})" opacity=".72"/>')

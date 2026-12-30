@@ -52,11 +52,11 @@ test("rain and snow hide sun, attenuate daylight and snow caps differ from sunny
   assert.notDeepEqual(rain.sky,snow.sky);
 });
 function node(dataset={}){
-  const attrs={},writes=[];
-  return {dataset,attrs,writes,getAttribute:k=>attrs[k],setAttribute(k,v){attrs[k]=v;writes.push([k,v])}};
+  const attrs={},writes=[],styles={};
+  return {dataset,attrs,writes,styles,style:{setProperty:(key,value)=>{styles[key]=value}},getAttribute:k=>attrs[k],setAttribute(k,v){attrs[k]=v;writes.push([k,v])}};
 }
 test("controller updates at real second, avoids repeated sky writes, pauses hidden tab and stops",()=>{
-  const ids=["clock","sky-top","sky-middle","sky-bottom","stars","sun","sun-core","moon","clouds","rain","snow","clock-title","clock-hour","clock-minute","clock-second"];
+  const ids=["clock","sky-top","sky-middle","sky-bottom","stars","sun","sun-core","moon","clear-clouds","clear-cloud-near","clear-cloud-far","clouds","rain","snow","clock-title","clock-hour","clock-minute","clock-second"];
   const nodes=Object.fromEntries(ids.map(id=>["#office-"+id,node()]));
   const groups={".office-city-building":[node({cityTone:"0"})],".office-city-light":[node()],".office-daylight":[node({daylight:".1"})],".office-snow-cap":[node()]};
   const svg=node();
@@ -71,7 +71,35 @@ test("controller updates at real second, avoids repeated sky writes, pauses hidd
   assert.equal(nodes["#office-clock-second"].attrs.transform,"rotate(96.00)");
   assert.equal(nodes["#office-sky-top"].writes.length,writes);
   doc.hidden=true;visibility();assert.equal(timer,null);
+  assert.equal(svg.attrs["data-office-hidden"],"true");
   date=local(0,15,23,10,0);doc.hidden=false;visibility();
+  assert.equal(svg.attrs["data-office-hidden"],"false");
   assert.equal(svg.attrs["data-office-season"],"winter");assert.equal(nodes["#office-clock-second"].attrs.transform,"rotate(0.00)");
   api.stop();assert.equal(timer,null);assert.equal(visibility,null);
+});
+
+test("sun crosses the seasonal window arc from sunrise to sunset",()=>{
+  for (const [month,rise,set] of [[0,7,17],[6,5.5,19.5]]) {
+    const at=hour=>A.atmosphereAt(local(month,15,Math.floor(hour),(hour%1)*60),.1);
+    const morning=at(rise),noon=at((rise+set)/2),evening=at(set);
+    assert.equal(morning.sunX,30);
+    assert.equal(noon.sunX,245);
+    assert.equal(evening.sunX,460);
+    assert.equal(morning.sunY,104);
+    assert.equal(noon.sunY,33);
+    assert(Math.abs(evening.sunY-104)<.001);
+  }
+});
+
+test("sparse clouds have separate daytime and nighttime tones and no precipitation overlap",()=>{
+  const noon=A.atmosphereAt(local(6,15,12),.1);
+  const midnight=A.atmosphereAt(local(6,15,0),.1);
+  assert(noon.clearCloudOpacity>midnight.clearCloudOpacity);
+  assert.notEqual(noon.clearCloudFill,midnight.clearCloudFill);
+  assert.equal(noon.cloudOpacity,0);
+  for (const [month,roll] of [[6,.8],[6,.99],[0,.99]]) {
+    const a=A.atmosphereAt(local(month,15,12),roll);
+    assert.equal(a.clearCloudOpacity,0);
+    assert(a.cloudOpacity>0);
+  }
 });

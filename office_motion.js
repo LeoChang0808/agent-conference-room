@@ -180,6 +180,8 @@
       sunX:30+sunProgress*430,sunY:104-71*Math.sin(sunProgress*Math.PI),sunRadius:cfg.sunRadius,
       moonOpacity:weather==="clear"?1-day:0,
       starOpacity:weather==="clear"?1-day:0,
+      clearCloudOpacity:weather==="clear"?.35+.39*day:0,
+      clearCloudFill:mix("#687d99","#f0f8fb",day),
       cloudOpacity,cloudFill:mix("#43516b",weather==="rain"?"#9aabb5":"#dae5ed",day),
       daylight:day*(weather==="clear"?(season==="summer"?1.35:1):.26),
       city:paletteMix(CITY_NIGHT,CITY_DAY,day),cityLight:mix("#ffdc94","#c3d4d4",day),
@@ -187,21 +189,31 @@
   }
   function createAtmosphere(svg,options={}){
     const clock=svg.querySelector("#office-clock");
-    if(!clock)return {stop(){}};
+    if(!clock)return {syncCloudDrift(){},stop(){}};
     const query=id=>svg.querySelector("#office-"+id);
-    const layers=["sky-top","sky-middle","sky-bottom","stars","sun","sun-core","moon","clouds","rain","snow","clock-title","clock-hour","clock-minute","clock-second"].reduce((m,id)=>(m[id]=query(id),m),{});
+    const layers=["sky-top","sky-middle","sky-bottom","stars","sun","sun-core","moon","clear-clouds","clouds","rain","snow","clock-title","clock-hour","clock-minute","clock-second"].reduce((m,id)=>(m[id]=query(id),m),{});
     const buildings=Array.from(svg.querySelectorAll(".office-city-building"));
     const cityLights=Array.from(svg.querySelectorAll(".office-city-light"));
     const daylight=Array.from(svg.querySelectorAll(".office-daylight"));
     const snowCaps=Array.from(svg.querySelectorAll(".office-snow-cap"));
-    let lastMinute=null,lastSecond=null,lastDate=null,timer=null,stopped=false;
+    const clearClouds=[[query("clear-cloud-near"),143000,0],[query("clear-cloud-far"),191000,97000]];
+    let lastMinute=null,lastSecond=null,lastDate=null,timer=null,stopped=false,lastWeather=null;
     const dateNow=options.dateNow||(()=>new Date());
     const schedule=options.schedule||((fn,delay)=>window.setTimeout(fn,delay));
     const unschedule=options.unschedule||((id)=>window.clearTimeout(id));
     const doc=options.document||svg.ownerDocument;
+    function syncCloudDrift(stamp=dateNow().getTime()){
+      // Anchor each loop to wall time so a reload keeps its phase. Between
+      // updates CSS runs the transform without any animation-frame callbacks.
+      for(const [node,duration,offset] of clearClouds){
+        node.style.setProperty("--drift-duration",duration+"ms");
+        node.style.setProperty("--drift-delay","-"+((stamp+offset)%duration)+"ms");
+      }
+    }
     function tick(){
       if(stopped)return;
       if(timer!==null){unschedule(timer);timer=null}
+      if(doc.hidden)return;
       const date=dateNow(),stamp=date.getTime(),sec=Math.floor(stamp/1000),localKey=weatherSlot(date);
       // Clock uses the wall's unprojected local plane. Projected transform stays
       // on the parent; hands remain aligned with its twelve hour markers.
@@ -212,12 +224,15 @@
       const key=[Math.floor(stamp/60000),date.getTimezoneOffset(),localKey].join(":");
       if(key!==lastMinute||lastDate!==doc.documentElement.lang){
         const a=atmosphereAt(date);
+        if(a.weather==="clear"&&lastWeather!=="clear")syncCloudDrift(stamp);
         setAttr(svg,"data-office-weather",a.weather);
+        lastWeather=a.weather;
         setAttr(svg,"data-office-season",a.season);
         for(const [i,name] of ["sky-top","sky-middle","sky-bottom"].entries())setAttr(layers[name],"stop-color",a.sky[i]);
-        for(const [name,value] of [["stars",a.starOpacity],["sun",a.sunOpacity],["moon",a.moonOpacity],["clouds",a.cloudOpacity],["rain",a.weather==="rain"?.84:0],["snow",a.weather==="snow"?1:0]])setAttr(layers[name],"opacity",value.toFixed(3));
+        for(const [name,value] of [["stars",a.starOpacity],["sun",a.sunOpacity],["moon",a.moonOpacity],["clear-clouds",a.clearCloudOpacity],["clouds",a.cloudOpacity],["rain",a.weather==="rain"?.84:0],["snow",a.weather==="snow"?1:0]])setAttr(layers[name],"opacity",value.toFixed(3));
         setAttr(layers.sun,"transform",`translate(${a.sunX.toFixed(2)} ${a.sunY.toFixed(2)})`);
         setAttr(layers["sun-core"],"r",String(a.sunRadius));
+        setAttr(layers["clear-clouds"],"fill",a.clearCloudFill);
         setAttr(layers.clouds,"fill",a.cloudFill);
         for(const node of buildings)setAttr(node,"fill",a.city[Number(node.dataset.cityTone)]);
         for(const node of cityLights){setAttr(node,"fill",a.cityLight);setAttr(node,"opacity",a.cityLightOpacity.toFixed(2))}
@@ -228,22 +243,29 @@
         layers["clock-title"].textContent=(zh?"本機時間 ":"Local time ")+date.toLocaleTimeString(zh?"zh-TW":"en",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
         lastMinute=key;lastDate=lang;
       }
-      if(!doc.hidden)timer=schedule(tick,Math.max(40,1000-(stamp%1000)+12));
+      timer=schedule(tick,Math.max(40,1000-(stamp%1000)+12));
     }
-    if(doc.addEventListener)doc.addEventListener("visibilitychange",tick);
-    tick();
-    return {stop(){stopped=true;if(timer!==null)unschedule(timer);if(doc.removeEventListener)doc.removeEventListener("visibilitychange",tick)}};
+    function visibility(){
+      setAttr(svg,"data-office-hidden",String(doc.hidden));
+      tick();
+    }
+    doc.addEventListener("visibilitychange",visibility);
+    visibility();
+    return {syncCloudDrift,stop(){stopped=true;if(timer!==null)unschedule(timer);doc.removeEventListener("visibilitychange",visibility)}};
   }
   const agents=["GPT","Claude","Grok"];
   const conferenceLabel={GPT:[-31,8],Claude:[17,-103],Grok:[43,8]};
   const loungeLabel={GPT:[-12,8],Claude:[0,-104],Grok:[30,8]};
   function setAttr(node,key,value){if(node.getAttribute(key)!==value)node.setAttribute(key,value)}
   function create(svg,options={}){
-    if(!svg)return {setPhase(){}};
+    if(!svg)return {setPhase(){},setLite(){}};
     const layer=svg.querySelector("#agent-characters");
-    if(!layer)return {setPhase(){}};
+    if(!layer)return {setPhase(){},setLite(){}};
     const atmosphere=createAtmosphere(svg,options.atmosphere);
     const media=options.media||window.matchMedia("(prefers-reduced-motion: reduce)");
+    const doc=svg.ownerDocument;
+    let lite=Boolean(options.lite),reduced=lite||media.matches;
+    setAttr(svg,"data-office-reduced",String(reduced));
     const now=options.now||(()=>performance.now());
     const raf=options.raf||window.requestAnimationFrame.bind(window);
     const cancel=options.cancel||window.cancelAnimationFrame.bind(window);
@@ -286,6 +308,11 @@
       if(items.some(it=>it.track.needsMotion))frame=raf(tick);
       else last=null;
     }
+    function syncFrame(){
+      if(!doc.hidden&&items.some(it=>it.track.needsMotion)){
+        if(frame===null)frame=raf(tick);
+      }else if(frame!==null){cancel(frame);frame=null;last=null}
+    }
     function sync(phase,force=false){
       phase=phaseDestination(phase)?phase:null;
       if(!force&&phase===requestedPhase)return;
@@ -293,19 +320,36 @@
       const stamp=now(),initialIdle=initialPlacement&&phaseDestination(phase)==="lounge";
       if(phase!==null)initialPlacement=false;
       for(const it of items){
-        it.track.setPhase(phase,stamp,media.matches||initialIdle);
-        if(!it.track.needsMotion||media.matches)it.walking=false;
+        it.track.setPhase(phase,stamp,reduced||initialIdle);
+        if(!it.track.needsMotion)it.walking=false;
       }
       apply();
-      if(items.some(it=>it.track.needsMotion)){
-        if(frame===null){last=null;frame=raf(tick)}
-      }else if(frame!==null){cancel(frame);frame=null;last=null}
+      syncFrame();
     }
-    const motionPref=()=>sync(requestedPhase,true);
+    function motionPref(){
+      const next=lite||media.matches;
+      if(next===reduced)return;
+      reduced=next;
+      if(!reduced&&svg.getAttribute("data-office-weather")==="clear")atmosphere.syncCloudDrift();
+      setAttr(svg,"data-office-reduced",String(reduced));
+      sync(requestedPhase,true);
+    }
+    doc.addEventListener("visibilitychange",syncFrame);
     if(media.addEventListener)media.addEventListener("change",motionPref);
     else if(media.addListener)media.addListener(motionPref);
     apply();
-    return {setPhase:phase=>sync(phase), stop:()=>{if(frame!==null)cancel(frame);frame=null;last=null;atmosphere.stop()}};
+    return {
+      setPhase:phase=>sync(phase),
+      setLite(enabled){lite=enabled;motionPref()},
+      stop(){
+        if(frame!==null)cancel(frame);
+        frame=null;last=null;
+        doc.removeEventListener("visibilitychange",syncFrame);
+        if(media.removeEventListener)media.removeEventListener("change",motionPref);
+        else if(media.removeListener)media.removeListener(motionPref);
+        atmosphere.stop();
+      }
+    };
   }
   return {project,routeMetrics,sample,phaseDestination,Track,create,seasonOf,weatherSlot,weatherRoll,selectWeather,clockAngles,atmosphereAt,createAtmosphere};
 });
