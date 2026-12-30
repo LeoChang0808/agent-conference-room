@@ -8,6 +8,13 @@ W, D = 14, 11.4
 AGENTS = (("GPT", "dot", "DOT / GPT", "#e781a3"),
           ("Claude", "duet", "CLAUDE DUET", "#d98a65"),
           ("Grok", "grok", "GROK BOT", "#a5b5d9"))
+# The same physical routes are used in both directions. Waypoints follow open floor,
+# avoid the desk tops, round table, bookcase and lounge, and end at existing chairs.
+AGENT_ROUTES = {
+    "GPT": ((3.47,3.39),(3.47,4.46),(2.80,5.12),(2.78,6.56),(3.21,6.97)),
+    "Claude": ((6.91,3.39),(6.91,4.45),(5.02,4.85),(4.49,5.71)),
+    "Grok": ((10.35,3.39),(10.35,4.58),(8.13,5.15),(7.15,5.90),(6.45,6.28),(6.00,6.84)),
+}
 
 
 def avatar_art(key):
@@ -294,16 +301,29 @@ class Office:
         self.box(cx-.44,cy-.36,.88,.72,21,7,"#566571","#344450","#283a49")
         self.box(cx-.46,cy-.30,.10,.62,28,12,"#667482","#273542","#172534")
         self.box(cx+.36,cy-.30,.10,.62,28,12,"#667482","#273542","#172534")
-        # Each intended seat is an avatar illustration, not proof of presence or activity.
-        self.ellipse(cx,cy,.35,.30,28,"#283747")
-        self.box(cx-.27,cy-.21,.54,.43,28,25,color,"#4c465d","#33374a")
-        X,Y=self.p(cx,cy-.025,58)
-        self.add(f'<ellipse cx="{X:.1f}" cy="{Y+5:.1f}" rx="34" ry="27" fill="#0c1420" opacity=".52" filter="url(#softShadow)"/>')
+    def character(self,agent,key,label,color,index):
+        # Separate sprites from the approved room art: only these groups move.
+        route=AGENT_ROUTES[agent]
+        X,Y=self.p(*route[0])
+        route_text=";".join(f"{x},{y}" for x,y in route)
         size=64 if key=="dot" else 54
-        self.add(avatar(key,X-size/2,Y-(47 if key=="dot" else 39),size))
-        # Label deliberately outside the sprite head and below it, with real state dot.
+        head_y=-86 if key=="dot" else -78
         labelw=133 if agent=="Claude" else 115
-        self.add(f'<g class="scene-tag" transform="translate({X-labelw/2:.1f} {Y+22:.1f})"><rect width="{labelw}" height="23" rx="4" fill="#101e30" stroke="{color}" stroke-width=".8"/><circle id="dot-{agent}" class="scene-status" data-state="waiting" cx="10" cy="11.5" r="4"/><text x="{labelw/2+3}" y="15.2" text-anchor="middle" fill="#e8f0f9" font-size="10.6" font-weight="750" letter-spacing=".45">{label}</text></g>')
+        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
+        self.add('<ellipse class="avatar-ground-shadow" cx="0" cy="1" rx="21" ry="7" fill="#0a1220" opacity=".40"/>')
+        self.add('<g class="avatar-seat-shift"><g class="avatar-scale"><g class="avatar-lean"><g class="avatar-body-bob">')
+        # Pivot groups at hip and shoulder produce actual opposing foot/arm strides.
+        self.add('<g class="avatar-walk-legs"><g transform="translate(-9 -16)"><g class="leg-left"><path d="M0 0L-2 15" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-7 13h9l5 5H-8Z" fill="#172638" stroke="#718195" stroke-width=".6"/></g></g><g transform="translate(9 -16)"><g class="leg-right"><path d="M0 0L2 15" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-3 13h9l5 5H-6Z" fill="#172638" stroke="#718195" stroke-width=".6"/></g></g></g>')
+        self.add('<g class="avatar-seat-legs"><path d="M-9-17l-5 8v10m23-18 5 8v10" fill="none" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-20-1h12l3 5h-17zM9-1h12l3 5H8z" fill="#172638" stroke="#718195" stroke-width=".6"/></g>')
+        self.add(f'<g transform="translate(-15 -35)"><g class="arm-left"><path d="M0 0l-5 10 1 8" fill="none" stroke="{color}" stroke-width="7" stroke-linecap="round"/><circle cx="-4" cy="18" r="4" fill="{color}"/></g></g>')
+        self.add(f'<g transform="translate(15 -35)"><g class="arm-right"><path d="M0 0l5 10-1 8" fill="none" stroke="{color}" stroke-width="7" stroke-linecap="round"/><circle cx="4" cy="18" r="4" fill="{color}"/></g></g>')
+        self.add(f'<path d="M-15-38L-10-42H10L15-38 12-19H-12Z" fill="{color}" stroke="#334151" stroke-width="1"/><path d="M9-40l6 3-3 18H6Z" fill="#172638" opacity=".26"/><rect x="-5" y="-20" width="10" height="4" rx="1" fill="#26374b"/>')
+        self.add('<g class="avatar-head">')
+        self.add(avatar(key,-size/2,head_y,size))
+        self.add('</g></g></g></g></g>')
+        # Symbolic speech icon (no fabricated chat text); phase-driven, not telemetry.
+        self.add(f'<g class="avatar-speech"><path d="M4-101h25a5 5 0 015 5v8a5 5 0 01-5 5H15l-7 5 2-5H4a5 5 0 01-5-5v-8a5 5 0 015-5Z" fill="{color}" stroke="#26374c" stroke-width=".9"/><circle cx="8" cy="-92" r="1.8" fill="#152438"/><circle cx="16" cy="-92" r="1.8" fill="#152438"/><circle cx="24" cy="-92" r="1.8" fill="#152438"/></g>')
+        self.add(f'<g class="scene-tag avatar-label" data-label-width="{labelw}" transform="translate({-labelw/2:.1f} 8)"><rect width="{labelw}" height="23" rx="4" fill="#101e30" stroke="{color}" stroke-width=".8"/><circle id="dot-{agent}" class="scene-status" data-state="waiting" cx="10" cy="11.5" r="4"/><text x="{labelw/2+3}" y="15.2" text-anchor="middle" fill="#e8f0f9" font-size="10.6" font-weight="750" letter-spacing=".45">{label}</text></g></g>')
     def lowtable(self,cx,cy,rx,ry,z=32):
         self.ellipse(cx+.1,cy+.12,rx,ry,1,"#10151b",extra='opacity=".38" filter="url(#softShadow)"')
         for dx,dy in ((-.65,.0),(.65,.0),(.0,-.4),(.0,.4)):
@@ -380,7 +400,7 @@ class Office:
         self.pot(x+.65,y+.43,.45,z=84)
     def finish(self):
         # Floor-front trim and decorative lower legend, not a state display.
-        self.add('<g transform="translate(32 757)"><rect width="226" height="33" rx="6" fill="#0c1d30" stroke="#30445a"/><circle cx="14" cy="11" r="3" fill="#e781a3"/><text x="24" y="14.7" fill="#b8cada" font-size="9">DOT</text><circle cx="70" cy="11" r="3" fill="#d98a65"/><text x="80" y="14.7" fill="#b8cada" font-size="9">DUET</text><circle cx="141" cy="11" r="3" fill="#a5b5d9"/><text x="151" y="14.7" fill="#b8cada" font-size="9">GROK</text><text x="14" y="26" fill="#7389a3" font-size="8">ILLUSTRATED SEATS · NOT PRESENCE</text></g>')
+        self.add('<g transform="translate(32 757)"><rect width="226" height="33" rx="6" fill="#0c1d30" stroke="#30445a"/><circle cx="14" cy="11" r="3" fill="#e781a3"/><text x="24" y="14.7" fill="#b8cada" font-size="9">DOT</text><circle cx="70" cy="11" r="3" fill="#d98a65"/><text x="80" y="14.7" fill="#b8cada" font-size="9">DUET</text><circle cx="141" cy="11" r="3" fill="#a5b5d9"/><text x="151" y="14.7" fill="#b8cada" font-size="9">GROK</text><text x="14" y="26" fill="#7389a3" font-size="8">PHASE ANIMATION · NOT PRESENCE</text></g>')
         self.add('<text x="1128" y="771" text-anchor="end" fill="#93b0c4" font-size="11" letter-spacing="1.4" font-weight="600">VIRTUAL CONFERENCE · <tspan id="scene-source">LOCAL SESSION</tspan></text></svg>')
     def render(self):
         self.start();self.architecture()
@@ -400,6 +420,10 @@ class Office:
         self.floor_lamp(8.04,9.99)
         self.pot(12.93,10.58,.79,kind=1)
         self.pot(7.5,10.62,.58,kind=0)
+        self.add('<g id="agent-characters">')
+        for i,agent in enumerate(AGENTS):
+            self.character(*agent,i)
+        self.add("</g>")
         self.finish()
         return "".join(self.parts)
 

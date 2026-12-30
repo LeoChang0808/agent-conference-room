@@ -8,7 +8,7 @@ import urllib.request
 from pathlib import Path
 from xml.etree import ElementTree
 from app import Store, server, read_avatar
-from office_scene import render_office, avatar_badge, AGENTS
+from office_scene import render_office, avatar_badge, AGENTS, AGENT_ROUTES
 
 # Generate a neutral one-pixel test asset, not an embedded icon/reference.
 def chunk(name,data):
@@ -25,12 +25,19 @@ class OfficeTests(unittest.TestCase):
         self.assertEqual(len(ids),len(set(ids)))
         for agent,key,*_ in AGENTS:
             self.assertIn("dot-"+agent,ids)
+            self.assertIn("avatar-"+agent,ids)
+            node=next(e for e in root.iter() if e.get("id")=="avatar-"+agent)
+            self.assertEqual(node.get("data-location"),"desk")
+            self.assertEqual(node.get("data-motion"),"idle")
+            self.assertEqual(node.get("data-route"),";".join(f"{x},{y}" for x,y in AGENT_ROUTES[agent]))
+            self.assertTrue(any(e.get("class")=="leg-left" for e in node.iter()))
             self.assertIn("/avatars/"+key+".png",art)
             badge=avatar_badge(key)
             self.assertIn("path",badge)
             self.assertIn("/avatars/"+key+".png",badge)
             ElementTree.fromstring(badge)
-        self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids)
+        self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids);self.assertIn("agent-characters",ids)
+        self.assertEqual(len({r[0] for r in AGENT_ROUTES.values()}),3);self.assertEqual(len({r[-1] for r in AGENT_ROUTES.values()}),3)
         self.assertGreater(art.count("<polygon"),1000)
         self.assertNotIn("data:",art)
     def test_avatar_allowlist_and_symlinks(self):
@@ -54,7 +61,9 @@ class OfficeTests(unittest.TestCase):
                 with urllib.request.urlopen(base+"/") as r:
                     html=r.read().decode()
                     self.assertIn("ISOMETRIC OFFICE",html);self.assertIn("Cloudflare 測試",html)
-                    self.assertNotIn("__OFFICE_SCENE__",html)
+                    self.assertNotIn("__OFFICE_SCENE__",html);self.assertNotIn("__OFFICE_MOTION__",html)
+                    self.assertIn("officeMotion.setPhase(valid&&d.open?d.phase:null)",html)
+                    self.assertIn("officeMotion.setPhase(room?.phase||null)",html)
                     self.assertIn("img-src 'self'",r.headers["Content-Security-Policy"])
                 with urllib.request.urlopen(base+"/avatars/dot.png") as r:
                     self.assertEqual(r.read(),PNG)
