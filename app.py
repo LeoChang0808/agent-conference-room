@@ -171,7 +171,9 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
     token=secrets.token_urlsafe(32)
     html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text())
     for key in ("dot","duet","grok"):
-        html=html.replace("__AVATAR_"+key.upper()+"__",avatar_badge(key))
+        placeholder="__AVATAR_"+key.upper()+"__"
+        for occurrence in ("seat", "connection"):
+            html=html.replace(placeholder,avatar_badge(key,occurrence),1)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
         def respond(self,code,data,kind="application/json; charset=utf-8"):

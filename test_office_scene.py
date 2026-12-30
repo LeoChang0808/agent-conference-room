@@ -39,6 +39,13 @@ class OfficeTests(unittest.TestCase):
             self.assertIn("path",badge)
             self.assertIn("/avatars/"+key+".png",badge)
             ElementTree.fromstring(badge)
+            if key!="dot":
+                self.assertIn(f'data-frameless="{key}"',badge)
+                self.assertIn('avatar-core-fallback',badge)
+                self.assertIn(f'data-frameless="{key}"',art)
+                self.assertNotIn('fill="#f7f1e8"',badge)
+                self.assertNotIn('fill="#11141a"',badge)
+                self.assertNotEqual(avatar_badge(key,"seat"),avatar_badge(key,"connection"))
         self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids);self.assertIn("agent-characters",ids)
         self.assertEqual(len({r[0] for r in AGENT_ROUTES.values()}),3);self.assertEqual(len({r[-1] for r in AGENT_ROUTES.values()}),3)
         self.assertGreater(art.count("<polygon"),1000)

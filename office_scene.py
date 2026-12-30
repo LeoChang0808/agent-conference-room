@@ -21,14 +21,34 @@ def avatar_art(key):
     if key == "dot":
         return '<path d="M22 24C14 7 27 2 35 17C44 0 53 10 49 25" fill="#eb84a7"/><circle cx="34" cy="38" r="25" fill="#e78aa9"/><path d="M9 39C4 5 64 5 59 39" fill="none" stroke="#181c25" stroke-width="5"/><rect x="4" y="31" width="10" height="19" rx="5" fill="#191d25"/><rect x="54" y="31" width="10" height="19" rx="5" fill="#191d25"/><path d="M21 39q5 5 10 0m7 0q5 5 10 0" stroke="#241f25" stroke-width="3" fill="none" stroke-linecap="round"/>'
     if key == "duet":
-        return '<rect x="4" y="4" width="60" height="60" rx="15" fill="#f7f1e8"/><circle cx="34" cy="34" r="23" fill="#d97555"/><path d="M9 40q21 9 19-12q-8-12-11 6q15 24 27-5q2-12-7-8q-10 32 21 11" fill="none" stroke="#181616" stroke-width="4" stroke-linecap="round"/>'
-    return '<rect x="4" y="4" width="60" height="60" rx="17" fill="#11141a"/><path d="M5 39Q12 12 36 17Q60 21 63 44V50Q62 63 47 63H20Q5 63 5 50Z" fill="#f8fafb"/><rect x="23" y="31" width="9" height="22" rx="5" transform="rotate(-35 27 42)" fill="#111318"/><rect x="41" y="25" width="8" height="19" rx="4" transform="rotate(-35 45 34)" fill="#111318"/>'
+        return '<circle cx="34" cy="34" r="23" fill="#d97555"/><path d="M9 40q21 9 19-12q-8-12-11 6q15 24 27-5q2-12-7-8q-10 32 21 11" fill="none" stroke="#181616" stroke-width="4" stroke-linecap="round"/>'
+    return '<path d="M5 39Q12 12 36 17Q60 21 63 44V50Q62 63 47 63H20Q5 63 5 50Z" fill="#f8fafb"/><rect x="23" y="31" width="9" height="22" rx="5" transform="rotate(-35 27 42)" fill="#111318"/><rect x="41" y="25" width="8" height="19" rx="4" transform="rotate(-35 45 34)" fill="#111318"/>'
 
 
-def avatar(key, x, y, size):
-    return (f'<g transform="translate({x:.2f} {y:.2f}) scale({size/68:.4f})">'
-            + avatar_art(key)
-            + f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/></g>')
+# Frameless native core presentation. The source assets remain private local PNGs.
+# The SVG mask hides only the app-tile background, not the portrait's eye marks.
+GROK_SILHOUETTE = "M6.9 27.2 C13 20.3 23 16.4 30.5 16.4 C46 16.4 60.6 31.3 60.8 48 C60.8 56.8 55.6 61 47 61 H20.3 C10.2 61 7 55.8 6.9 48 Z"
+
+
+def avatar_core(key, prefix):
+    image = f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"'
+    if key == "dot":
+        return avatar_art(key)+image+'/>'
+    # Each rendered occurrence has its own SVG definition ID. The local image
+    # never leaves this origin and the original PNG is not altered on disk.
+    if key == "duet":
+        definition=(f'<defs><filter id="{prefix}-core" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">'
+                    '<feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 -20 1 17.4"/>'
+                    '<feComposite in2="SourceAlpha" operator="in"/></filter></defs>')
+        effect=f' filter="url(#{prefix}-core)"'
+    else:
+        definition=f'<defs><clipPath id="{prefix}-core"><path d="{GROK_SILHOUETTE}"/></clipPath></defs>'
+        effect=f' clip-path="url(#{prefix}-core)"'
+    # Keep the neutral fallback for ordinary clean clones or a missing native
+    # PNG; don't superimpose its details on a successfully loaded native icon.
+    return (f'<g class="avatar-core" data-frameless="{key}">'+definition+'<g class="avatar-core-fallback">'
+            +avatar_art(key)+'</g>'+image+effect+
+            """ onload="this.parentNode.querySelector('.avatar-core-fallback').setAttribute('visibility','hidden')"/></g>""")
 
 
 def animated_avatar(key, x, y, size, agent):
@@ -51,12 +71,12 @@ def animated_avatar(key, x, y, size, agent):
         patch=('<g class="avatar-eye-blink"><ellipse cx="33" cy="37" rx="9" ry="11" transform="rotate(-35 33 37)" fill="#fafafa"/><ellipse cx="47" cy="30" rx="8" ry="10" transform="rotate(-35 47 30)" fill="#fafafa"/>'
                '<path d="M28 38q6 3 10-2m5-5q6 3 9-2" stroke="#151619" stroke-width="3" fill="none" stroke-linecap="round"/></g>')
     return (f'<g class="avatar-portrait" transform="translate({x:.2f} {y:.2f}) scale({size/68:.4f})">'
-            +avatar_art(key)+f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/>'+patch+'</g>')
+            +avatar_core(key,prefix)+patch+'</g>')
 
 
-def avatar_badge(key):
+def avatar_badge(key, occurrence="badge"):
     return (f'<svg class="native-avatar" viewBox="0 0 68 68" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">'
-            + avatar_art(key) + f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/></svg>')
+            + avatar_core(key,f"{occurrence}-{key}") + '</svg>')
 
 
 class Office:
@@ -329,7 +349,7 @@ class Office:
         route=AGENT_ROUTES[agent]
         X,Y=self.p(*route[0])
         route_text=";".join(f"{x},{y}" for x,y in route)
-        size=70 if key=="dot" else 62
+        size=70 if key=="dot" else 76
         head_y=-size-9
         labelw=133 if agent=="Claude" else 115
         self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
