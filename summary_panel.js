@@ -17,7 +17,7 @@ function summaryMessage(p,content){p.append(el('p',content,'summary-text'))}
 function summaryDisplayDate(value){return I18n.date(value)}
 function summaryDocument(r,{print=false}={}){
  const container=el('div',undefined,'summary-document');
- if(print){container.append(el('div','TRI-AGENT ROOM  /  HUMAN REVIEW','summary-print-kicker'),el('h1',t("summary.reportTitle")))}
+ if(print){container.append(el('div',t("summary.printKicker"),'summary-print-kicker'),el('h1',t("summary.reportTitle")))}
  container.append(el('div',r.source==='cloud'?(r.storage==='cloud'?t(r.environment==='production'?'env.prodSummary':'summary.cloudSource',{revision:r.revision}):t("summary.backupSource")):t("summary.localSource"),'summary-source'),el('h2',r.topic),el('p',t('summary.count',{count:r.total,status:r.complete?t('summary.complete'):t('summary.incomplete')}),'summary-meta'));
  if(print){container.append(el('h3',t("common.context")));summaryMessage(container,r.context)}
  container.append(el('h3',t("summary.synthesis")));

@@ -1,4 +1,6 @@
-# Tri-Agent Room｜Dot × Claude Duet × Grok Bot 三方 AI 審議室
+# AI 辦公室 / AI Office
+
+AI 辦公室保留原本的三方審議（Dot × Claude Duet × Grok Bot），作為其中的「會議室」。「任務區」目前只是標示「尚未啟用」的佔位區：沒有任務資料，也不讀取、派發或執行工作。既有 Worker、MCP 連線、OAuth 授權頁、本機儲存鍵及 Keychain 名稱沿用 Tri-Agent Room 識別，不需重新連線或搬移資料。
 
 以獨立提案、交叉審查、修訂與人類決策為流程，讓三個實際 Agent 協作。分開兩種模式：Mac 本機工作台支援手動匯入、明確標示的開發者 API 模型測試與 Claude CLI 備案（均不是原生 Agent 連線證明）；另有獨立 Cloudflare 合成測試 MCP，需各席實際 OAuth 授權與操作員核准後使用。遠端測試已確認三原生/橋接 Agent 可取得議題並實際提交，進度須以 live status 為準，未宣稱完成整個討論週期。席位核准不代表即時在線或正在工作。
 
@@ -50,7 +52,7 @@ python3 -m unittest -v
 
 測試包括本機 HTTP 真實入口（建立、九份提交、決策及匯出）、盲提案、越階與重複拒絕、持久化、缺金鑰及三家 adapter 假回應。無付費 API 呼叫，不需要登入或讀取任何實際金鑰。測試內容是合成資料，非真實 agent 討論結果。
 
-## 虛擬會議室與 Agent 連線中心（v0.2）
+## 會議室與 Agent 連線中心（v0.2）
 上方等角視覺化場景根據實際議題階段、提交和模型請求狀態更新。三席是原本的 Dot（GPT）、Claude Duet、Grok Bot；不以一般開發者 API 冒充這些 Agent。Claude 官方 CLI 可本人登入後逐次授權呼叫；已部署獨立的 Cloudflare 合成測試 MCP；客戶端席位授權與本機議題彼此分開。詳見 `MCP-CONNECTIONS.md`。本機 OAuth 登入按鈕不會收集憑證；既有 Dot 本機橋接與手動匯入不需另一個 GPT OAuth 登入。
 
 ## Cloudflare 合成測試唯讀視圖

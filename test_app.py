@@ -48,7 +48,7 @@ class Tests(unittest.TestCase):
             base=f"http://127.0.0.1:{srv.server_port}"
             try:
                 html=urllib.request.urlopen(base).read().decode();token=re.search(r'const token="([^"]+)"',html).group(1)
-                self.assertIn("Tri-Agent Room",html)
+                self.assertIn('<title data-i18n="nav.title">AI 辦公室</title>',html)
                 def post(path,d):
                     req=urllib.request.Request(base+path,json.dumps(d).encode(),{"X-Room-Token":token,"Content-Type":"application/json"})
                     return json.load(urllib.request.urlopen(req))

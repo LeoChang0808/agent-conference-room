@@ -365,7 +365,7 @@ def main():
         data=args.data or str(root/"rooms.json");port=args.port if args.port is not None else 8765
         if Path(data).resolve().is_relative_to((root/"production").resolve()):p.error("Test cannot use production data")
     srv=server(Store(data),port,profile=args.profile)
-    print(f"Tri Agent Room: http://127.0.0.1:{srv.server_port} (Ctrl+C 結束)",flush=True)
+    print(f"AI 辦公室 / AI Office: http://127.0.0.1:{srv.server_port} (Ctrl+C 結束)",flush=True)
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally: srv.server_close()
