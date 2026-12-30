@@ -66,7 +66,7 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("ACCOUNT_DB", "account");
   const entry = await mf.getWorker("account");
-  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql", "0006_email_link_reauth.sql"]) {
+  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql", "0006_email_link_reauth.sql", "0007_login_admission.sql"]) {
     const migration = await readFile(new URL("../migrations/account/" + file, import.meta.url), "utf8");
     await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   }
@@ -137,12 +137,16 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_sessions WHERE revoked_at IS NULL").first()).n, 1);
     assert.equal((await start(repeat.browser, repeat.csrf)).status, 409);
     await db.prepare("UPDATE account_google_logins SET expires_at = 1 WHERE session_hash IS NOT NULL").run();
+    const spentRows = async () => (await db.prepare("SELECT COUNT(*) AS n FROM account_google_logins WHERE session_hash IS NOT NULL").first()).n;
+    const spent = await spentRows();
+    // A bootstrap writes nothing, so it cleans nothing; a refusal cleans nothing either.
     assert.equal((await call(path, { Cookie: activeCookie })).status, 200);
-    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_google_logins WHERE session_hash IS NOT NULL").first()).n, 0);
     assert.equal((await start(repeat.browser, repeat.csrf)).status, 409);
+    assert.equal(await spentRows(), spent);
     await failed(await call(repeat.callback("known"), { Cookie: repeat.browser }));
 
     const b = await open();
+    assert.equal(await count("account_google_logins WHERE session_hash IS NOT NULL"), 0);
     const pending = await call(b.callback("pending"), { Cookie: b.browser });
     assert.equal(pending.status, 303);
     assert.equal((await call("/api/workspace", { Cookie: firstCookie(pending) })).status, 403);

@@ -4,13 +4,13 @@ import { createEmailLink } from "./account-email-link.mjs";
 import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, accountLinkStatus, cancelAccountLink, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider, isGoogleAuthorizationCode } from "./account-google-oidc.mjs";
+import { LOGIN_MS, ensureLoginGeneration, isLiveBootstrap, issueBootstrap, loginLimit, openLoginState, readBootstrap } from "./account-login-admission.mjs";
 
 // Standalone Account runtime, currently enabled only by the local fixture.
 const ENVIRONMENT = "test";
 const FIXTURE_ORIGIN = "https://account-test.invalid";
 const COOKIE = "__Host-office-account-test";
 const LOGIN_COOKIE = "__Host-office-google-test";
-const LOGIN_MS = 300_000;
 const CALLBACK = "/auth/google/callback";
 const LOGIN_ERROR = "/auth/google/error";
 const CSRF_COOKIE = "__Host-office-csrf-test";
@@ -112,43 +112,52 @@ function cookie(name, value, seconds, httpOnly = true) {
     (httpOnly ? "; HttpOnly" : "") + "; SameSite=Lax";
 }
 
-async function loginBrowser(request, db) {
+// Signing needs no new configuration; the label separates this use from OAuth.
+const bootstrapKey = env => env.ACCOUNT_GOOGLE_CLIENT_SECRET || env.ACCOUNT_EMAIL_FIXTURE_KEY;
+
+/** An anonymous GET writes nothing. Only a signed, live cookie is looked up, read only. */
+async function loginBrowser(request, env, origin) {
   const browser = sessionToken(request, LOGIN_COOKIE);
   const at = Date.now();
   if (request.method === "GET") {
     if (browser) {
-      const existing = await db.prepare(`SELECT browser_hash FROM account_google_logins
-        WHERE environment = ? AND browser_hash = ? AND expires_at > ? AND session_hash IS NULL`)
+      if (!isLiveBootstrap(await readBootstrap(bootstrapKey(env), origin, browser), at)) {
+        return reply(409, { error: "stale_login" });
+      }
+      const spent = await env.ACCOUNT_DB.prepare(`SELECT browser_hash FROM account_google_logins
+        WHERE environment = ? AND browser_hash = ? AND (expires_at <= ? OR session_hash IS NOT NULL)`)
         .bind(ENVIRONMENT, await digest(browser), at).first();
-      return existing ? reply(200, { csrf: browser }) : reply(409, { error: "stale_login" });
+      return spent ? reply(409, { error: "stale_login" }) : reply(200, { csrf: browser });
     }
-    const csrf = random();
-    await db.batch([
-      db.prepare("DELETE FROM account_google_logins WHERE environment = ? AND expires_at <= ?").bind(ENVIRONMENT, at),
-      db.prepare("INSERT INTO account_google_logins (environment, browser_hash, expires_at) VALUES (?, ?, ?)")
-        .bind(ENVIRONMENT, await digest(csrf), at + LOGIN_MS),
-    ]);
+    const csrf = await issueBootstrap(bootstrapKey(env), origin, at);
     return reply(200, { csrf }, { "Set-Cookie": cookie(LOGIN_COOKIE, csrf, LOGIN_MS / 1000) });
   }
 }
 
-async function loginStart(request, db, provider, origin) {
-  if (request.method === "GET") return loginBrowser(request, db);
+async function loginStart(request, env, provider, profile) {
+  const { origin } = profile;
+  if (request.method === "GET") return loginBrowser(request, env, origin);
   const browser = sessionToken(request, LOGIN_COOKIE);
   const at = Date.now();
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "GET, POST" });
   if (!browser || request.headers.get("Origin") !== origin ||
       request.headers.get("X-Account-CSRF") !== browser) return reply(403, { error: "forbidden" });
+  if (!isLiveBootstrap(await readBootstrap(bootstrapKey(env), origin, browser), at)) {
+    return reply(409, { error: "stale_login" });
+  }
+  const limit = loginLimit(env.ACCOUNT_LOGIN_ADMISSION_LIMIT, profile.fixture);
+  if (limit === null) return reply(503, { error: "unavailable" });
 
   const state = random(), nonce = random(), verifier = random();
   const challenge = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   const prior = sessionToken(request);
   const location = provider.authorizationUrl({ state, nonce, challenge });
-  const opened = await db.prepare(`UPDATE account_google_logins SET state_hash = ?, nonce = ?, verifier = ?, prior_hash = ?
-    WHERE environment = ? AND browser_hash = ? AND expires_at > ?
-      AND state_hash IS NULL AND claimed = 0 AND session_hash IS NULL`)
-    .bind(await digest(state), nonce, verifier, prior && await digest(prior), ENVIRONMENT, await digest(browser), at).run();
-  if (opened.meta.changes !== 1) return reply(409, { error: "login_in_progress" });
+  const opened = await openLoginState(env.ACCOUNT_DB, {
+    environment: ENVIRONMENT, browser: await digest(browser), at, limit,
+    state: await digest(state), nonce, verifier, prior: prior && await digest(prior),
+  });
+  if (opened === "busy") return reply(409, { error: "login_in_progress" });
+  if (opened !== "opened") return reply(429, { error: "rate_limited" }, { "Retry-After": String(LOGIN_MS / 1000) });
   if (request.headers.get("Accept") === "application/json") return reply(200, { location });
   return reply(303, null, { Location: location });
 }
@@ -194,7 +203,8 @@ async function issueLogin(db, login, identity) {
   return results[2].meta.changes === 1 ? { token, csrf } : null;
 }
 
-async function loginCallback(request, url, db, provider) {
+async function loginCallback(request, url, env, provider, origin) {
+  const db = env.ACCOUNT_DB;
   if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
   const html = wantsHtml(request);
   const fail = () => html ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed();
@@ -202,6 +212,8 @@ async function loginCallback(request, url, db, provider) {
   const state = url.searchParams.get("state"), code = url.searchParams.get("code");
   if (!browser || !OPAQUE.test(state ?? "") || !isGoogleAuthorizationCode(code) || url.searchParams.getAll("state").length !== 1 ||
       url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return fail();
+  // A cookie this server never signed reaches no storage. The row carries the deadline.
+  if (await readBootstrap(bootstrapKey(env), origin, browser) === null) return fail();
 
   const browserHash = await digest(browser);
   const stateHash = await digest(state);
@@ -237,10 +249,10 @@ async function loginCallback(request, url, db, provider) {
   return loggedIn(issued, html ? "/account" : "/api/workspace");
 }
 
-async function emailLogin(request, env, deliver, verify) {
+async function emailLogin(request, env, deliver, verify, profile) {
   if (typeof deliver !== "function" || !env.ACCOUNT_EMAIL_FIXTURE_KEY) return reply(404, { error: "not_found" });
   const db = env.ACCOUNT_DB;
-  if (request.method === "GET" && !verify) return loginBrowser(request, db);
+  if (request.method === "GET" && !verify) return loginBrowser(request, env, profile.origin);
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" });
   const browser = sessionToken(request, LOGIN_COOKIE);
   if (!browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
@@ -255,6 +267,13 @@ async function emailLogin(request, env, deliver, verify) {
     const old = sessionToken(request);
     const prior = old && await digest(old), browserHash = await digest(browser);
     if (!verify) {
+      const at = Date.now();
+      // An unsigned or expired generation gets the blind answer and writes nothing.
+      if (!isLiveBootstrap(await readBootstrap(bootstrapKey(env), profile.origin, browser), at)) return accepted();
+      const limit = loginLimit(env.ACCOUNT_LOGIN_ADMISSION_LIMIT, profile.fixture);
+      if (limit === null || !await ensureLoginGeneration(db, { environment: ENVIRONMENT, browser: browserHash, at, limit })) {
+        return reply(429, { error: "rate_limited" });
+      }
       await otp.send(db, browserHash, prior, email);
       return accepted();
     }
@@ -483,7 +502,7 @@ function accountWorker(resolveProfile, { transport, deliverEmail } = {}) {
 
     if (profile.fixture && (url.pathname === "/auth/email/start" || url.pathname === "/auth/email/verify")) {
       try {
-        return await emailLogin(request, env, deliverEmail, url.pathname.endsWith("/verify"));
+        return await emailLogin(request, env, deliverEmail, url.pathname.endsWith("/verify"), profile);
       } catch {
         return reply(503, { error: "unavailable" });
       }
@@ -500,7 +519,7 @@ function accountWorker(resolveProfile, { transport, deliverEmail } = {}) {
           redirectUri: profile.origin + CALLBACK, transport: profile.fixture ? transport : undefined,
         });
         return await (url.pathname === CALLBACK ?
-          loginCallback(request, url, env.ACCOUNT_DB, provider) : loginStart(request, env.ACCOUNT_DB, provider, profile.origin));
+          loginCallback(request, url, env, provider, profile.origin) : loginStart(request, env, provider, profile));
       } catch {
         return url.pathname === CALLBACK ?
           (wantsHtml(request) ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed()) :
