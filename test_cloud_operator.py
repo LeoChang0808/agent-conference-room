@@ -15,7 +15,7 @@ def new_raw(room=ROOM,opened=False):
 def entry(room):return {'id':room['id'],'topic':room['topic'],'open':room['open'],'phase':room['phase'],'counts':{p:len(room['rounds'][p]) for p in PHASES}}
 
 class MockWorker:
-    def __init__(self):self.rooms={ROOM_ID:{**new_raw(ROOM_ID,True),'topic':'[SYNTHETIC] Legacy room'},ROOM:new_raw(ROOM),OTHER:new_raw(OTHER)};self.calls=[]
+    def __init__(self):self.rooms={ROOM_ID:{**new_raw(ROOM_ID,True),'topic':'[SYNTHETIC] Legacy room'},ROOM:new_raw(ROOM),OTHER:new_raw(OTHER)};self.calls=[];self.human_records={}
     def __call__(self,args,**kwargs):
         assert SECRET not in ' '.join(args) and SECRET not in str(kwargs['env']);c=kwargs['input'];assert 'https://room.example.workers.dev/operator' in c and SECRET in c and '--location' not in args
         d=json.loads(json.loads(next(l[7:] for l in c.splitlines() if l.startswith('data = '))));self.calls.append(d['action'])
@@ -23,6 +23,11 @@ class MockWorker:
         if action=='list_rooms':result={'rooms':[entry(x) for x in self.rooms.values()]}
         elif action=='export':result=r
         elif action=='create_room':result=entry(self.rooms[ROOM]);assert d['confirm'] and d['synthetic']
+        elif action=='human_get':result=self.human_records.setdefault(room,{'roomId':room,'revision':0,'synthesis':None,'notes':[],'ownerMode':'single_operator'})
+        elif action=='human_migrate':
+            result=self.human_records.setdefault(room,{'roomId':room,'revision':0,'synthesis':None,'notes':[],'ownerMode':'single_operator'});result.update(d['record']);result['revision']+=1
+        elif action=='human_write':
+            result=self.human_records[room];assert d['expectedRevision']==result['revision'];result['notes'].append({'id':d['opId'],'kind':d['kind'],'text':d['text'],'at':'2026-12-30T04:00:00Z'});result['revision']+=1;result={**result,'acceptedOpId':d['opId']}
         elif action=='open':r['open']=True;result={'open':True}
         elif action in ('approve','revoke'):
             g=r['grants'][d['grantId']];g['status']='approved' if action=='approve' else 'revoked';result={'status':g['status']}
@@ -70,6 +75,19 @@ class CloudOperatorTests(unittest.TestCase):
                 self.assertEqual(req('/cloud/create',DRAFT)['room'],ROOM);self.assertFalse(req('/cloud/room',{'roomId':ROOM})['open']);req('/cloud/open',{'roomId':ROOM,'confirm':True})
                 self.assertTrue(req('/cloud/room',{'roomId':ROOM})['open']);self.assertFalse((Path(tmp)/'rooms.json').exists());self.assertEqual(req('/cloud/catalog',{})['rooms'][0]['room'],ROOM_ID)
             finally:srv.shutdown();srv.server_close()
+    def test_human_transport_revision_and_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            op,m,write,cfg=self.fixture(tmp)
+            self.assertEqual(op.human(ROOM)['revision'],0)
+            backup={'synthesis':{'text':'Synthetic local backup','at':'2026-12-30T04:00:00Z'},'notes':[]}
+            with self.assertRaises(OperatorError):op.human_migrate(ROOM,backup,0,True,True)
+            write.write_text(json.dumps(cfg));write.chmod(0o600)
+            with self.assertRaises(OperatorError):op.human_migrate(ROOM,backup,0,False,True)
+            self.assertEqual(op.human_migrate(ROOM,backup,0,True,True)['synthesis'],backup['synthesis'])
+            record=op.human_write(ROOM,'question','New synthetic question','a'*32,1,True,True)
+            self.assertEqual(record['revision'],2);self.assertEqual(record['notes'][0]['text'],'New synthetic question');self.assertEqual(op.human(OTHER)['notes'],[])
+            with self.assertRaises(OperatorError):op.human_write(ROOM,'question',SECRET,'b'*32,2,True,True)
+            self.assertEqual(op.human(ROOM)['revision'],2)
     def test_seeded_legacy_digest_unchanged(self):
         from summary import cloud_ref
         a=cloud_fixture(True);self.assertEqual(cloud_ref(a),cloud_ref({**a,'room':ROOM_ID}));self.assertNotEqual(cloud_ref(a),cloud_ref({**a,'room':ROOM}))

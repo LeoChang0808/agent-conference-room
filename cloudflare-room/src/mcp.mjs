@@ -3,6 +3,7 @@ import {McpServer} from "@modelcontextprotocol/server";
 import {createMcpHandler} from "agents/mcp/server";
 import {env,DurableObject} from "cloudflare:workers";
 import {z} from "zod";
+import {humanOperate} from "./human.mjs";
 import {newState,createRoom,catalogEntry,validRoom,execute,operator,RoomError,ROOM_ID,PHASES} from "./core.mjs";
 
 function json(body,status=200){return Response.json(body,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});}
@@ -30,6 +31,9 @@ export class Room extends DurableObject{
    if(action==="create_room"){
     if(ids.length>=24)throw new RoomError("Test room limit reached",409);
     const s=createRoom(args,now);await tx.put("room:"+s.id,s);await tx.put("room-index-v2",[...ids,s.id]);return catalogEntry(s);
+   }
+   if(["human_get","human_write","human_migrate"].includes(action)){
+    const {s}=await this.state(tx,args.roomId);return humanOperate(tx,s,action,args,now);
    }
    const {s,key}=await this.state(tx,args.roomId??ROOM_ID),result=operator(s,action,args,now);
    if(!["status","export"].includes(action))await tx.put(key,s);
@@ -80,10 +84,11 @@ async function operatorEndpoint(req,e){
  if(!secureEqual(token,e.OPERATOR_SECRET)||req.headers.get("Content-Type")!=="application/json")return json({error:"Denied"},403);
  if(req.headers.has("Origin"))return json({error:"Operator CLI only"},403);
  try{
-   const raw=await req.text();if(raw.length>30000)return json({error:"Too large"},413);
+   const raw=await req.text();if(raw.length>85000)return json({error:"Too large"},413);
    const d=JSON.parse(raw);
-   const fields={status:["roomId"],export:["roomId"],open:["roomId","confirm"],close:["roomId"],approve:["roomId","grantId","confirm"],revoke:["roomId","grantId","confirm"],list_rooms:[],create_room:["title","context","tasks","confirm","synthetic"]};
+   const fields={status:["roomId"],export:["roomId"],open:["roomId","confirm"],close:["roomId"],approve:["roomId","grantId","confirm"],revoke:["roomId","grantId","confirm"],list_rooms:[],create_room:["title","context","tasks","confirm","synthetic"],human_get:["roomId"],human_write:["roomId","kind","text","opId","expectedRevision","confirm","synthetic"],human_migrate:["roomId","record","expectedRevision","confirm","synthetic"]};
    if(!d||typeof d!=="object"||!Object.hasOwn(fields,d.action)||Object.keys(d).some(k=>k!=="action"&&!fields[d.action].includes(k)))return json({error:"Invalid operator fields"},400);
+   if(d.action!=="human_migrate"&&raw.length>30000)return json({error:"Too large"},413);
    const {action,...args}=d;return json(await room(e).operate(action,args,Date.now()));
  }catch(e){return json({error:"Operator action rejected"},400);}
 }

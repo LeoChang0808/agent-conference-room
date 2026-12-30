@@ -65,7 +65,25 @@ try {
  const result=await op("export");assert.equal(result.body.phase,"awaiting_human");
  assert.equal(Object.values(result.body.rounds).flatMap(Object.values).length,9);
  // Existing synthetic-v1 must keep its nine responses byte-for-byte through new rooms.
- const legacy=JSON.stringify(result.body);const draft={title:"Second synthetic room",context:"Fictional test task",tasks:{dot:"Dot only",claude:"Claude only",grok:"Grok only"},synthetic:true,confirm:true};
+ const legacy=JSON.stringify(result.body);
+ // Human notebook is operator-only, independently versioned and never in legacy export or MCP.
+ const noteId="10000000-0000-0000-0000-000000000001",backupId="10000000000000000000000000000002";
+ const h0=await op("human_get",{roomId:"synthetic-v1"});assert.equal(h0.body.revision,0);
+ assert.equal((await op("human_get",{roomId:"synthetic-v1"},"dot")).status,403);
+ assert.equal((await op("human_get",{roomId:"synthetic-v1",ownerId:"other"})).status,400);
+ const imported={synthesis:{text:"Synthetic former local synthesis",at:new Date(fixtureTime).toISOString()},notes:[{id:backupId,kind:"decision",text:"Synthetic human opinion; not approval",at:new Date(fixtureTime).toISOString()}]};
+ const migrate={roomId:"synthetic-v1",record:imported,expectedRevision:0,confirm:true,synthetic:true};
+ assert.equal((await op("human_migrate",{...migrate,confirm:false})).status,400);
+ assert.equal((await op("human_migrate",migrate)).body.revision,1);assert.equal((await op("human_migrate",migrate)).body.revision,1);
+ const write={roomId:"synthetic-v1",kind:"question",text:"Synthetic human-only question",opId:noteId,expectedRevision:1,confirm:true,synthetic:true};
+ assert.equal((await op("human_write",{...write,confirm:false})).status,400);assert.equal((await op("human_write",write)).body.revision,2);
+ assert.equal((await op("human_write",write)).body.revision,2);assert.equal((await op("human_write",{...write,text:"different ID payload"})).status,400);
+ assert.equal((await op("human_write",{...write,opId:crypto.randomUUID(),expectedRevision:1})).status,400);
+ assert.equal((await op("human_migrate",{...migrate,expectedRevision:2,record:{...imported,synthesis:{...imported.synthesis,text:"conflicting synthesis"}}})).status,400);
+ const h2=(await op("human_get",{roomId:"synthetic-v1"})).body;assert.equal(h2.notes.length,2);assert.equal(h2.ownerMode,"single_operator");
+ assert.equal(JSON.stringify((await op("export")).body),legacy);assert.equal((await tool("dot","get_packet")).isError,true);
+ console.log("Human notebook: operator-only, separate key, migration idempotent, CAS and duplicate safe, legacy export untouched PASS");
+const draft={title:"Second synthetic room",context:"Fictional test task",tasks:{dot:"Dot only",claude:"Claude only",grok:"Grok only"},synthetic:true,confirm:true};
  assert.equal((await op("create_room",{...draft,confirm:false})).status,400);
  const created=await op("create_room",draft);assert.equal(created.status,200);const roomId=created.body.id;assert.notEqual(roomId,"synthetic-v1");assert.equal(created.body.open,false);
  const other=(await op("create_room",{...draft,title:"Third separate synthetic room"})).body.id;
@@ -76,6 +94,7 @@ try {
  for(const phase of ["proposal","review","revision"]){for(const token of ["dot","claude","grok"]){const packet=body(await tool(token,"get_packet",{roomId}));assert.equal(packet.roomId,roomId);assert.equal(packet.seatTask,draft.tasks[token]);assert.equal(packet.previousRounds[phase],undefined);assert.ok(!JSON.stringify(packet).includes(draft.tasks[Object.keys(draft.tasks).find(x=>x!==token)]));assert.equal((await tool(token,"submit",{roomId:other,phase,text:"not this room"})).isError,true);}
  const attempts=await Promise.all(["dot","dot","claude","grok"].map(token=>tool(token,"submit",{roomId,phase,text:"new room "+token+phase})));assert.equal(attempts.filter(x=>!x.isError).length,3);}
  assert.equal((await op("export",{roomId})).body.phase,"awaiting_human");assert.equal((await op("export",{roomId:other})).body.phase,"proposal");assert.equal(JSON.stringify((await op("export")).body),legacy);
+ const emptyNew=(await op("human_get",{roomId})).body;assert.equal(emptyNew.revision,0);assert.equal(emptyNew.notes.length,0);assert.equal((await op("human_get",{roomId:other})).status,400);assert.ok(!JSON.stringify((await op("export",{roomId})).body).includes("Synthetic human-only question"));
  assert.equal((await tool("dot","get_packet")).isError,true); // Omitted roomId never switches to a new room.
  console.log("Multi-room: explicit creation/open/room approvals, seat directions, deny cross-room, new 9/9, legacy unchanged PASS");
  assert.equal((await op("close")).status,200);

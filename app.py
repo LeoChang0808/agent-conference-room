@@ -8,7 +8,7 @@ from connections import states, start_login, call_claude
 from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 import summary
-from cloud_operator import CloudOperator
+from cloud_operator import CloudOperator,OperatorError,human_text,_op_id
 
 AGENTS = ("GPT", "Claude", "Grok")
 PHASES = ("proposal", "review", "revision")
@@ -252,20 +252,49 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                         if self.path=="/cloud/create":return self.respond(200,cloud_operator.create(d))
                         if self.path=="/cloud/open":return self.respond(200,cloud_operator.open(d["roomId"],d["confirm"]))
                         return self.respond(200,cloud_operator.assignment(d["roomId"],d["handle"],d["action"],d["confirm"]))
-                with store.lock:
-                    if self.path in ("/summary/read","/summary/write","/summary/export","/summary/followup"):
-                        key,snap=summary_scope(d)
-                        record=notebook.read(key)
-                        if self.path=="/summary/write":
-                            record=notebook.write(key,d.get("kind"),d.get("text"))
-                        report=summary.report(snap,record)
-                        if self.path=="/summary/export": return self.respond(200,{"markdown":summary.markdown(report)})
-                        if self.path=="/summary/followup":
-                            if d.get("confirm") is not True: raise ValueError("請確認只建立本機議題，不自動外傳")
-                            title,context=summary.followup_context(report,d.get("note_id"))
-                            room=new_room(title,context);store.rooms[room["id"]]=room;store.save()
-                            return self.respond(200,room)
+                if self.path in ("/summary/read","/summary/write","/summary/export","/summary/followup","/summary/migrate","/summary/preview"):
+                    with store.lock:
+                        key,snap=summary_scope(d);record=notebook.read(key)
+                        cloud_id=cloud_snapshot["data"].get("room","synthetic-v1") if snap["source"]=="cloud" else None
+                    if cloud_id:
+                        # Network calls at the exact configured operator origin; never send local-room records.
+                        with cloud_operator_lock:
+                            writable=cloud_operator.enabled()
+                            if self.path=="/summary/write":
+                                kind,op_id,rev=d.get("kind"),d.get("op_id"),d.get("expected_revision")
+                                if d.get("confirm") is not True or d.get("synthetic") is not True or not writable or kind not in ("synthesis","question","decision") or not _op_id(op_id) or type(rev)is not int or rev<0:raise ValueError("需明確確認雲端上傳、版本及合成資料")
+                                text=human_text(d.get("text"),12000 if kind=="synthesis" else 6000)
+                                with store.lock:notebook.stage_upload(key,{"op_id":op_id,"kind":kind,"text":text,"expected_revision":rev,"at":summary.now()})
+                                remote=cloud_operator.human_write(cloud_id,kind,text,op_id,rev,True,True)
+                                with store.lock:notebook.confirm_upload(key,op_id)
+                            elif self.path=="/summary/migrate":
+                                rev=d.get("expected_revision")
+                                if d.get("confirm") is not True or d.get("synthetic") is not True or not writable or type(rev)is not int or rev<0:raise ValueError("需明確確認遷移本雲端議題的本機備份")
+                                if not summary.backup_pending(record):remote=cloud_operator.human(cloud_id)
+                                else:
+                                    backup=summary.backup_view(record);remote=cloud_operator.human_migrate(cloud_id,backup,rev,True,True)
+                                    with store.lock:notebook.mark_migration(key,summary.backup_digest(record))
+                            else:
+                                try:remote=cloud_operator.human(cloud_id)
+                                except (OperatorError,ValueError):remote=None
+                        with store.lock:record=notebook.read(key)
+                        report=summary.cloud_report(snap,remote,record,writable)
+                        if self.path=="/summary/export":
+                            if d.get("expected_revision")!=report["revision"]:raise ValueError("雲端筆記版本已更新，請重新整理再匯出")
+                            return self.respond(200,{"markdown":summary.markdown(report)})
+                        if self.path=="/summary/preview":return self.respond(200,summary.cloud_followup_preview(report,d.get("note_id")))
+                        if self.path=="/summary/followup":raise ValueError("請先預覽下一輪雲端草稿，不能自動建立本機議題")
                         return self.respond(200,report)
+                    with store.lock:
+                        if self.path=="/summary/write":record=notebook.write(key,d.get("kind"),d.get("text"))
+                        report=summary.report(snap,record)
+                        if self.path=="/summary/export":return self.respond(200,{"markdown":summary.markdown(report)})
+                        if self.path=="/summary/followup":
+                            if d.get("confirm") is not True:raise ValueError("請確認只建立本機議題，不自動外傳")
+                            title,context=summary.followup_context(report,d.get("note_id"));room=new_room(title,context);store.rooms[room["id"]]=room;store.save();return self.respond(200,room)
+                        if self.path in ("/summary/migrate","/summary/preview"):raise ValueError("僅雲端議題支援此流程")
+                        return self.respond(200,report)
+                with store.lock:
                     if self.path=="/oauth/start":
                         if d.get("confirm") is not True: raise ValueError("請確認啟動官方登入流程")
                         return self.respond(200,start_login(d["agent"],store.path.parent))

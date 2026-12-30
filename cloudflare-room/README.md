@@ -61,3 +61,10 @@ Operator secret 不出現在命令參數，僅送至明確指定 HTTPS host、�
 - Operator `list_rooms` 僅摘要；`create_room` 接受 title（180 chars）、context（8,000 chars）、tasks（dot/claude/grok 各 1,200 chars）、`synthetic:true,confirm:true`。新房間未開放。`open` 另需 roomId 及 `confirm:true`；`approve` 另需 roomId、正確 pending grantId 及 `confirm:true`。`revoke` 僅本房間。Operator 獨立 secret，拒絕 Origin；原 CLI 預設仍指 legacy。
 - MCP `request_access`、`get_packet` 的 optional roomId 未填永遠是 synthetic-v1，其他房間必須明確指明。`submit` 必須指定 roomId 與當前 phase。OAuth authenticated grant 不等於房間核准；同一 OAuth session 可以逐房間申請，但不能自動讀取別房間。各席只能看到本席 task；同輪盲審不變。
 - 驗證／部署：`npm test && npm run check && npm run test:integration`（全為本地／dry-run）。在正式變更核准後才使用原本已授權的 ignored `wrangler.mcp.local.jsonc` 部署 Resource Worker；不需要 Auth Worker 重部署、DO migration、登出或重簽 existing token。部署前後可由 operator read export 確認舊房間九份完整回覆及相同 phase（不要公開 export）。先驗證目錄，才啟用本機獨立 0600 `.env.cloud-operator.local`。部署及新實際任務皆未自動執行。
+
+## Cloudflare 人類專屬筆記（single operator）
+
+- 只有原 operator secret 可呼叫 `human_get`、`human_write`、`human_migrate`。房間必須完成九份回覆；現有 AI `state` / `room:<UUID>` 不變。獨立 storage key `human:owner-v1:<roomId>`；owner namespace 是部署固定值，請求不得自帶 ownerId。MCP 不提供任何人類筆記讀寫、批准或匯出工具，原 export 也不包含人類筆記。
+- `human_write` 需 `roomId,kind,text,opId,expectedRevision,confirm:true,synthetic:true`；kind 為 synthesis/question/decision（意見，非批准）。CAS revision 防衝突，opId hash 防重複；前一版綜合摘要保留於同一有界筆記 key。原議題不自動結案。至多 100 筆留言、120 次寫入、80KB 筆記資料。
+- `human_migrate` 需同一完成房間的精確 record（synthesis、notes）、expectedRevision 及兩個明確確認。相同內容可冪等重試，衝突不覆寫，不複製本機一般議題。呼叫方核對每筆結果後仍保留本機備份。未確認寫入持續留在本機待確認佇列。
+- 不需新 namespace、DO class 或 migration tag；部署同一 MCP Resource Worker，Auth Worker 無變更。正式操作前後核對既有 AI export byte-for-byte 與 9/9。現階段無多使用者登入：未來用可信驗證帳戶 subject 與每房間 ACL，獨立 owner/member namespace，再做明確 legacy owner mapping、核對遷移與權限回收；不可由 HTTP 任意指定 owner ID。

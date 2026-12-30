@@ -31,8 +31,8 @@ class CloudOperator:
         except (OSError,ValueError,UnicodeError):return False
     def _call(self,payload,write=False):
         action=payload.get('action')
-        if action not in ('list_rooms','export','create_room','open','approve','revoke'):raise OperatorError('Unsupported operator action')
-        if write!=(action in ('create_room','open','approve','revoke')):raise OperatorError('Invalid operation')
+        if action not in ('list_rooms','export','create_room','open','approve','revoke','human_get','human_write','human_migrate'):raise OperatorError('Unsupported operator action')
+        if write!=(action in ('create_room','open','approve','revoke','human_write','human_migrate')):raise OperatorError('Invalid operation')
         try:
             origin=_read_origin(self.config)
             if write and _read_origin(self.write_config)!=origin:raise OperatorError('尚未啟用本機雲端寫入授權')
@@ -40,7 +40,8 @@ class CloudOperator:
         except (OSError,ValueError,UnicodeError):raise OperatorError('雲端操作員尚未安全設定') from None
         # JSON encoder escapes newlines and quote/backslash; curl receives all data via stdin.
         body=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
-        if len(body)>30000:raise OperatorError('雲端資料過大')
+        if len(body)>(85000 if action=='human_migrate' else 30000):raise OperatorError('雲端資料過大')
+        if write and secret in body:raise OperatorError('測試資料不得含操作員憑證')
         escaped=body.replace('\\','\\\\').replace('"','\\"')
         config=f'url = "{origin}/operator"\nrequest = "POST"\nheader = "Authorization: Bearer {secret}"\nheader = "Content-Type: application/json"\ndata = "{escaped}"\n'
         try:
@@ -99,3 +100,48 @@ class CloudOperator:
         target='approved' if action=='approve' else 'revoked'
         if data.get('status')!=target:raise OperatorError('授權變更未確認')
         return {'seat':seat,'status':target}
+
+    def human(self,room):
+        if not valid_room(room):raise OperatorError('無效議題')
+        data,secret=self._call({'action':'human_get','roomId':room})
+        return human_view(data,room,secret)
+    def human_write(self,room,kind,text,op_id,revision,confirm,synthetic):
+        if not valid_room(room) or confirm is not True or synthetic is not True or kind not in ('synthesis','question','decision') or not _op_id(op_id) or type(revision)is not int or revision<0:raise OperatorError('雲端筆記需明確確認及修訂版本')
+        text=human_text(text,12000 if kind=='synthesis' else 6000)
+        data,secret=self._call({'action':'human_write','roomId':room,'kind':kind,'text':text,'opId':op_id,'expectedRevision':revision,'confirm':True,'synthetic':True},True)
+        if data.get('acceptedOpId')!=op_id:raise OperatorError('雲端寫入尚未確認')
+        return human_view(data,room,secret)
+    def human_migrate(self,room,record,revision,confirm,synthetic):
+        if not valid_room(room) or confirm is not True or synthetic is not True or type(revision)is not int or revision<0:raise OperatorError('需確認遷移指定雲端議題筆記')
+        data,secret=self._call({'action':'human_migrate','roomId':room,'record':record,'expectedRevision':revision,'confirm':True,'synthetic':True},True)
+        view=human_view(data,room,secret)
+        if record['synthesis'] and view['synthesis']!=record['synthesis']:raise OperatorError('綜合摘要尚未核對')
+        if any(n not in view['notes'] for n in record['notes']):raise OperatorError('留言尚未核對')
+        return view
+
+def _op_id(value):return isinstance(value,str) and bool(re.fullmatch(r'(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',value))
+
+def human_text(text,limit):
+    value=clean_text(text,limit)
+    if re.search(r'(?i)\bBearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-|xai-|gh[pousr]_)[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----',value):raise OperatorError('不得上傳憑證')
+    return value
+
+def human_view(data,room,secret):
+    if data.get('roomId')!=room or data.get('ownerMode')!='single_operator' or type(data.get('revision'))is not int or data['revision']<0:raise OperatorError('雲端筆記來源或版本不符')
+    def at(v):
+        if not isinstance(v,str) or len(v)>40 or datetime.fromisoformat(v.replace('Z','+00:00')).tzinfo is None:raise OperatorError('無效時間')
+        return v
+    def checked(v,limit):
+        v=human_text(v,limit)
+        if secret in v:raise OperatorError('雲端筆記含不安全內容')
+        return v
+    s=data.get('synthesis');synthesis=None
+    if s is not None:
+        if not isinstance(s,dict) or set(s)!={'text','at'}:raise OperatorError('無效綜合摘要')
+        synthesis={'text':checked(s['text'],12000),'at':at(s['at'])}
+    notes=data.get('notes');clean=[];seen=set()
+    if not isinstance(notes,list) or len(notes)>100:raise OperatorError('無效雲端留言')
+    for n in notes:
+        if not isinstance(n,dict) or set(n)!={'id','kind','text','at'} or not _op_id(n['id']) or n['id'] in seen or n['kind'] not in ('question','decision'):raise OperatorError('無效雲端留言')
+        seen.add(n['id']);clean.append({'id':n['id'],'kind':n['kind'],'text':checked(n['text'],6000),'at':at(n['at'])})
+    return {'revision':data['revision'],'synthesis':synthesis,'notes':clean}

@@ -121,3 +121,19 @@ Token 由標準 OAuth2.1/PKCE 授權伺服器產生，scopes 僅 room:read 和 r
 **啟用條件**：已部署多議題版本的同一 MCP Worker（DO class／migration tag `v1` 不變，Auth Worker 不需重部署）；維持原唯讀 opt-in。取得明確操作者許可後，額外建立 ignored、owner-only、0600 的 `cloudflare-room/.env.cloud-operator.local`，內容與原唯讀 opt-in 的 canonical origin 完全相同。例如 `{"enabled":true,"mcp_url":"https://room.example.workers.dev/mcp"}`（只是示例，不可使用）。未設定或不相符時，UI 保持唯讀；不可透過瀏覽器設定端點或 secret。刪除這個額外 opt-in 即停用本機新增/核准，不刪除雲端記錄。
 
 Dot 使用：`python3 dot_mcp_bridge.py request_access --room <room-id>`，人類核准後 `python3 dot_mcp_bridge.py get_packet --room <room-id>`；提交時 stdin JSON 的 roomId 必須與 `submit --synthetic --room <room-id>` 一致。其他 Agent 直接使用原 MCP 工具的明確 roomId，若客戶端快取了舊工具 schema，需重新讀取工具清單或重新連接 MCP。
+
+## 雲端主工作區與人類筆記（目前版本）
+
+主介面預設雲端，舊本機議題切換及編輯器不再出現在日常操作流程。原 `data/rooms.json`、舊本機筆記與 API 保留為非破壞備份；不會刪除、上傳或自動遷移本機議題。以上本文件中的舊本機操作教程僅供歷史備援。
+
+- 完成九份回覆後，綜合摘要、使用者追問及決策意見經逐次確認儲存在 Cloudflare 人類專屬筆記，而非 AI 回覆 state；Markdown/PDF 以已核對雲端筆記修訂版為準。決策意見不是正式核准或結案。筆記不會自動提供給 Agents。
+- 既有本機「雲端議題筆記」只會以選定已完成雲端議題的同一 scope 顯示遷移預覽。確認上傳後逐筆比對結果並保留本機原件；不同雲端綜合摘要或同 ID 異內容不覆寫。既有本機議題、其他雲端房間與其他私人檔案不在遷移範圍。
+- 每次上傳有 revision 與 operation ID；沖突拒絕，失敗/斷線保留本機 0600 待確認作業。重新讀取後才可確認重試，不會重複建立同一筆。雲端讀取失敗明示僅本機備份（非雲端已存），不得宣稱同步。
+- 追問按鈕預填「下一輪雲端草稿」表單，附上已核對的選定追問、人工摘要及三席修訂摘錄。這是本機預覽，沒有上傳。檢閱/編輯後勾選合成資料並確認建立才會將這些選定材料上傳至新房間；新房間仍需另外開放與逐席核准，沒有自動派發。
+- 現有部署仍是單一操作員；同一安全設定之操作員可跨裝置讀回，不表示已有多使用者登入或帳號隔離。所有傳輸限合成測試資料，不得放入公司、客戶、個人資料或憑證。
+
+### 日後 user account 規劃（尚未實作）
+
+1. 使用經 OAuth/OIDC 伺服器驗證的穩定 `issuer + subject` 作為帳戶主鍵，不能由 UI 或 MCP 工具自行宣告 owner/user ID。人類登入與 Agent 席位授權分開。
+2. 以帳戶／團隊 namespace 儲存議題、筆記及成員關聯，伺服器端以 room owner/member ACL（owner、human editor、viewer、Agent seat）逐次驗證讀寫。人工筆記仍預設只對授權人類角色可見；Agent 只收核准材料及依輪次允許的 packet。
+3. 屆時須由操作者明確確認 legacy owner namespace 對應哪個已驗證帳戶，逐房間移轉、核對後才切換；保留原資料、查核紀錄及可回復方案。不以公開帳號名稱或 caller-provided owner 字串轉移、不默認所有既有席位具人類權限。

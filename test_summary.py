@@ -21,6 +21,31 @@ def local_fixture(complete=False):
             for a in AGENTS:submit(r,a,p,f'{p} {a} local evidence')
     return r
 
+class FakeHumanOperator:
+    def __init__(self):self.records={};self.available=True;self.ops={};self.calls=[]
+    def enabled(self):return True
+    def human(self,room):
+        from cloud_operator import OperatorError
+        self.calls.append(('read',room))
+        if not self.available:raise OperatorError('offline')
+        return self.records.setdefault(room,{'revision':0,'synthesis':None,'notes':[]})
+    def human_write(self,room,kind,text,op_id,revision,confirm,synthetic):
+        from cloud_operator import OperatorError
+        r=self.human(room)
+        if op_id in self.ops:return r
+        if not confirm or not synthetic or r['revision']!=revision:raise OperatorError('conflict')
+        if kind=='synthesis':r['synthesis']={'text':text,'at':AT}
+        else:r['notes'].append({'id':op_id,'kind':kind,'text':text,'at':AT})
+        r['revision']+=1;self.ops[op_id]=True;return r
+    def human_migrate(self,room,record,revision,confirm,synthetic):
+        from cloud_operator import OperatorError
+        r=self.human(room)
+        if r['revision']!=revision or not confirm or not synthetic or (r['synthesis'] and record['synthesis'] and r['synthesis']!=record['synthesis']):raise OperatorError('conflict')
+        if record['synthesis']:r['synthesis']=record['synthesis']
+        for n in record['notes']:
+            if n not in r['notes']:r['notes'].append(n)
+        r['revision']+=1;return r
+
 class SummaryTests(unittest.TestCase):
     def test_pending_and_complete_evidence_export(self):
         pending=snapshot(local_fixture(),'local');self.assertFalse(pending['complete']);self.assertEqual(pending['total'],0)
@@ -43,7 +68,7 @@ class SummaryTests(unittest.TestCase):
             path=Path(tmp)/'rooms.json';store=Store(path);local=local_fixture(True);pending=local_fixture();store.rooms={local['id']:local,pending['id']:pending};store.save()
             data=[cloud_fixture(False)];calls=[]
             def reader():calls.append(1);return data[0]
-            srv=server(store,0,cloud_details_reader=reader);threading.Thread(target=srv.serve_forever,daemon=True).start();base=f'http://127.0.0.1:{srv.server_port}'
+            human=FakeHumanOperator();srv=server(store,0,cloud_details_reader=reader,cloud_operator=human);threading.Thread(target=srv.serve_forever,daemon=True).start();base=f'http://127.0.0.1:{srv.server_port}'
             sidecar=path.with_name('rooms.summaries.json')
             try:
                 html=urllib.request.urlopen(base+'/').read().decode();token=re.search(r'const token="([^"]+)"',html).group(1)
@@ -61,14 +86,21 @@ class SummaryTests(unittest.TestCase):
                 reject('/summary/write',{**loc,'kind':'question','text':'x'},{**headers,'Sec-Fetch-Site':'same-site'},403)
                 self.assertIsNone(req('/cloud-details')['summary_ref']);reject('/summary/read',{'source':'cloud','ref':'fake'})
                 data[0]=cloud_fixture(True);cref=req('/cloud-details')['summary_ref'];cloud={'source':'cloud','ref':cref};self.assertEqual(len(cref),64)
-                req('/summary/write',{**loc,'kind':'decision','text':'Only local decision'});req('/summary/write',{**cloud,'kind':'synthesis','text':'Only cloud summary'})
-                q=req('/summary/write',{**cloud,'kind':'question','text':'Only cloud question'})['notes'][0]
-                self.assertIn('Only cloud summary',req('/summary/export',cloud)['markdown']);self.assertNotIn('Only local decision',req('/summary/export',cloud)['markdown'])
+                req('/summary/write',{**loc,'kind':'decision','text':'Only local decision'});
+                # Pre-existing cloud-scoped local backup must be explicitly migrated; local topic never moves.
+                Notebook(sidecar).write('cloud:'+cref,'synthesis','Only cloud summary')
+                self.assertTrue(req('/summary/read',cloud)['migration_pending'])
+                req('/summary/migrate',{**cloud,'confirm':True,'synthetic':True,'expected_revision':0})
+                q=req('/summary/write',{**cloud,'kind':'question','text':'Only cloud question','confirm':True,'synthetic':True,'expected_revision':1,'op_id':'a'*32})['notes'][0]
+                self.assertIn('Only cloud summary',req('/summary/export',{**cloud,'expected_revision':2})['markdown']);self.assertNotIn('Only local decision',req('/summary/export',{**cloud,'expected_revision':2})['markdown'])
                 self.assertIn('Only local decision',req('/summary/export',loc)['markdown']);self.assertNotIn('Only cloud question',req('/summary/export',loc)['markdown'])
                 self.assertEqual(req('/summary/read',pend)['notes'],[]);self.assertEqual(calls,[1,1])
-                reject('/summary/followup',{**cloud,'note_id':q['id'],'confirm':False})
-                next_room=req('/summary/followup',{**cloud,'note_id':q['id'],'confirm':True});self.assertEqual(next_room['phase'],'proposal');self.assertIn('Only cloud question',next_room['context']);self.assertNotIn('Only local decision',next_room['context']);self.assertEqual(local['phase'],'decision');self.assertEqual(data[0]['phase'],'awaiting_human');self.assertEqual(calls,[1,1])
-                self.assertEqual(Notebook(sidecar).read('cloud:'+cref)['notes'][0]['text'],'Only cloud question')
+                reject('/summary/followup',{**cloud,'note_id':q['id'],'confirm':True})
+                draft=req('/summary/preview',{**cloud,'note_id':q['id']});self.assertIn('Only cloud question',draft['context']);self.assertNotIn('Only local decision',draft['context']);self.assertEqual(local['phase'],'decision');self.assertEqual(data[0]['phase'],'awaiting_human');self.assertEqual(calls,[1,1]);self.assertEqual(len(store.rooms),2)
+                backup=Notebook(sidecar).read('cloud:'+cref);self.assertEqual(backup['synthesis']['text'],'Only cloud summary');self.assertEqual(backup['notes'],[]);self.assertEqual(backup['pending_uploads'],[]);self.assertIn('migration_digest',backup)
+                human.available=False;reject('/summary/write',{**cloud,'kind':'question','text':'Pending offline','confirm':True,'synthetic':True,'expected_revision':2,'op_id':'b'*32});fallback=req('/summary/read',cloud);self.assertFalse(fallback['cloud_verified']);self.assertEqual(fallback['pending_uploads'][0]['text'],'Pending offline')
+                human.available=True;req('/summary/write',{**cloud,'kind':'question','text':'Pending offline','confirm':True,'synthetic':True,'expected_revision':2,'op_id':'b'*32});self.assertEqual(Notebook(sidecar).read('cloud:'+cref)['pending_uploads'],[])
+                self.assertEqual(req('/summary/read',cloud)['revision'],3)
                 data[0]=cloud_fixture(False);req('/cloud-details');reject('/summary/read',cloud)
             finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':unittest.main()
