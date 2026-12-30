@@ -1,3 +1,4 @@
+import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
 
 // Standalone Account runtime, currently enabled only by the local fixture.
@@ -107,7 +108,7 @@ function cookie(name, value, seconds, httpOnly = true) {
     (httpOnly ? "; HttpOnly" : "") + "; SameSite=Lax";
 }
 
-async function loginStart(request, db, provider) {
+async function loginBrowser(request, db) {
   const browser = sessionToken(request, LOGIN_COOKIE);
   const at = Date.now();
   if (request.method === "GET") {
@@ -125,6 +126,12 @@ async function loginStart(request, db, provider) {
     ]);
     return reply(200, { csrf }, { "Set-Cookie": cookie(LOGIN_COOKIE, csrf, LOGIN_MS / 1000) });
   }
+}
+
+async function loginStart(request, db, provider) {
+  if (request.method === "GET") return loginBrowser(request, db);
+  const browser = sessionToken(request, LOGIN_COOKIE);
+  const at = Date.now();
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "GET, POST" });
   if (!browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
       request.headers.get("X-Account-CSRF") !== browser) return reply(403, { error: "forbidden" });
@@ -154,8 +161,8 @@ async function issueLogin(db, login, identity) {
   ) AND NOT EXISTS (
     SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ? AND revoked_at IS NOT NULL
   )`;
-  const existing = "SELECT account_id FROM account_identities WHERE environment = ? AND provider = 'google' AND issuer = ? AND subject = ?";
-  const subject = [ENVIRONMENT, identity.issuer, identity.sub];
+  const existing = "SELECT account_id FROM account_identities WHERE environment = ? AND provider = ? AND issuer = ? AND subject = ?";
+  const subject = [ENVIRONMENT, identity.provider ?? "google", identity.issuer, identity.sub];
   const prior = [ENVIRONMENT, login.prior_hash];
   const transaction = [ENVIRONMENT, login.browser_hash, login.state_hash];
   const gate = [...transaction, at, ...prior];
@@ -164,7 +171,7 @@ async function issueLogin(db, login, identity) {
       SELECT ?, ? WHERE ${eligible} AND NOT EXISTS (${existing})`)
       .bind(ENVIRONMENT, accountId, ...gate, ...subject),
     db.prepare(`INSERT INTO account_identities (environment, provider, issuer, subject, account_id)
-      SELECT ?, 'google', ?, ?, account_id FROM accounts WHERE environment = ? AND account_id = ?`)
+      SELECT ?, ?, ?, ?, account_id FROM accounts WHERE environment = ? AND account_id = ?`)
       .bind(...subject, ENVIRONMENT, accountId),
     db.prepare(`INSERT INTO account_sessions (environment, token_hash, account_id, csrf_hash, expires_at, idle_expires_at)
       SELECT ?, ?, a.account_id, ?, ?, ? FROM accounts AS a
@@ -220,6 +227,50 @@ async function loginCallback(request, url, db, provider) {
     }
   }
   if (!issued) return loginFailed();
+  return loggedIn(issued);
+}
+
+async function emailLogin(request, env, deliver, verify) {
+  if (typeof deliver !== "function" || !env.ACCOUNT_EMAIL_FIXTURE_KEY) return reply(404, { error: "not_found" });
+  const db = env.ACCOUNT_DB;
+  if (request.method === "GET" && !verify) return loginBrowser(request, db);
+  if (request.method !== "POST") return reply(405, { error: "method_not_allowed" });
+  const browser = sessionToken(request, LOGIN_COOKIE);
+  if (!browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
+      request.headers.get("X-Account-CSRF") !== browser) return reply(403, { error: "forbidden" });
+  const denied = () => reply(401, { error: "verification_failed" });
+  const accepted = () => reply(202, { message: "If eligible, a code will be sent." });
+  try {
+    const form = await request.json();
+    const email = canonicalEmail(form?.email);
+    if (!email) return verify ? denied() : accepted();
+    const otp = createEmailOtp({ deliver, secret: env.ACCOUNT_EMAIL_FIXTURE_KEY, environment: ENVIRONMENT });
+    const old = sessionToken(request);
+    const prior = old && await digest(old), browserHash = await digest(browser);
+    if (!verify) {
+      await otp.send(db, browserHash, prior, email);
+      return accepted();
+    }
+    if (typeof form.code !== "string" || !/^[0-9]{8}$/.test(form.code)) return denied();
+    const login = await otp.claim(db, browserHash, prior, email, form.code);
+    if (!login) return denied();
+    let issued;
+    try {
+      issued = await issueLogin(db, login, { provider: "email", issuer: "email", sub: email });
+      return issued ? loggedIn(issued) : denied();
+    } finally {
+      if (!issued) {
+        await db.prepare(`UPDATE account_google_logins SET state_hash = NULL, prior_hash = NULL, claimed = 0
+          WHERE environment = ? AND browser_hash = ? AND state_hash = ? AND session_hash IS NULL`)
+          .bind(ENVIRONMENT, browserHash, login.state_hash).run().catch(() => {});
+      }
+    }
+  } catch {
+    return verify ? denied() : accepted();
+  }
+}
+
+function loggedIn(issued) {
   const response = reply(303, null, { Location: "/api/workspace" });
   response.headers.append("Set-Cookie", cookie(COOKIE, issued.token, 43_200));
   response.headers.append("Set-Cookie", cookie(LOGIN_COOKIE, "", 0));
@@ -228,12 +279,20 @@ async function loginCallback(request, url, db, provider) {
   return response;
 }
 
-export function createAccountWorker({ transport } = {}) {
+export function createAccountWorker({ transport, deliverEmail } = {}) {
   return { async fetch(request, env) {
     const url = new URL(request.url);
     if (env.ACCOUNT_ENABLED !== "1" || env.ACCOUNT_LOCAL_FIXTURE !== "synthetic" ||
         env.ACCOUNT_ENVIRONMENT !== ENVIRONMENT || url.origin !== FIXTURE_ORIGIN) {
       return reply(404, { error: "not_found" });
+    }
+
+    if (url.pathname === "/auth/email/start" || url.pathname === "/auth/email/verify") {
+      try {
+        return await emailLogin(request, env, deliverEmail, url.pathname.endsWith("/verify"));
+      } catch {
+        return reply(503, { error: "unavailable" });
+      }
     }
 
     if (url.pathname === LOGIN_ERROR) {

@@ -92,7 +92,7 @@ test("standalone Account Worker with local D1", async t => {
       }), 404, { error: "not_found" });
     }
     await expect(await entry.fetch("https://another.invalid/api/workspace"), 404, { error: "not_found" });
-    for (const path of ["/operator", "/auth/google/start", "/api/seed", "/api/grant", "/.well-known/openid-configuration"]) {
+    for (const path of ["/operator", "/auth/google/start", "/auth/email/start", "/auth/email/verify", "/api/seed", "/api/grant", "/.well-known/openid-configuration"]) {
       await expect(await fetch(path, "first", { method: "POST" }), 404, { error: "not_found" });
     }
   });

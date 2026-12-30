@@ -12,7 +12,7 @@ import { createAccountWorker } from "./src/account-worker.mjs";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
 let pair;
 const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-export default createAccountWorker({ async transport(url, options) {
+const transport = async (url, options) => {
   if (options.redirect !== "error") throw Error("Unsafe");
   pair ??= generateKeyPair("RS256", { extractable: true });
   const { publicKey, privateKey } = await pair;
@@ -30,7 +30,14 @@ export default createAccountWorker({ async transport(url, options) {
     .setIssuer("accounts.google.com").setAudience("synthetic-client").setSubject(subject)
     .setIssuedAt().setExpirationTime("1m").sign(privateKey);
   return Response.json({ id_token });
-} });
+};
+export default { fetch(request, env) {
+  return createAccountWorker({ transport, async deliverEmail({ email, code }) {
+    if (email === "failure@account.invalid") throw Error("Synthetic delivery fault");
+    await env.ACCOUNT_DB.prepare("INSERT INTO fake_delivery (email, code) VALUES (?, ?)").bind(email, code).run();
+    return true;
+  } }).fetch(request, env);
+} };
 `;
 
 test("Google code flow through local workerd and D1 with isolated RSA transport", async t => {
@@ -41,6 +48,7 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   const bindings = {
     ACCOUNT_ENABLED: "1", ACCOUNT_LOCAL_FIXTURE: "synthetic", ACCOUNT_ENVIRONMENT: "test",
     ACCOUNT_GOOGLE_CLIENT_ID: "synthetic-client", ACCOUNT_GOOGLE_CLIENT_SECRET: "synthetic-only",
+    ACCOUNT_EMAIL_FIXTURE_KEY: "x".repeat(43),
   };
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
@@ -54,11 +62,12 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("ACCOUNT_DB", "account");
   const entry = await mf.getWorker("account");
-  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql"]) {
+  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql"]) {
     const migration = await readFile(new URL("../migrations/account/" + file, import.meta.url), "utf8");
     await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   }
   await db.batch([
+    db.prepare("CREATE TABLE fake_delivery (id INTEGER PRIMARY KEY, email TEXT, code TEXT)"),
     db.prepare("INSERT INTO accounts VALUES ('test','viewer',NULL)"),
     db.prepare("INSERT INTO account_identities VALUES ('test','google','https://accounts.google.com','known','viewer')"),
     db.prepare("INSERT INTO account_identities VALUES ('test','email','email','pending','viewer')"),
@@ -159,6 +168,106 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     const responses = await Promise.all([1, 2].map(() => call(race.callback("known"), { Cookie: race.browser })));
     assert.deepEqual(responses.map(r => r.headers.get("Location")).sort(), ["/api/workspace", "/auth/google/error"]);
     assert.equal(await count("account_sessions"), before + 1);
+  });
+
+  const emailPath = "/auth/email/start";
+  const emailPost = (route, device, payload, requestOrigin = origin) => entry.fetch(origin + route, {
+    method: "POST", redirect: "manual", body: JSON.stringify(payload),
+    headers: { Cookie: device.browser, "X-Account-CSRF": device.csrf, Origin: requestOrigin },
+  });
+  async function emailBrowser(prior = "") {
+    const initial = await call(emailPath);
+    assert.equal(initial.status, 200);
+    return { browser: [firstCookie(initial), prior].filter(Boolean).join("; "), ...(await initial.json()) };
+  }
+  const newest = email => db.prepare("SELECT code FROM fake_delivery WHERE email = ? ORDER BY id DESC LIMIT 1").bind(email).first("code");
+  const send = (device, email, requestOrigin) => emailPost(emailPath, device, { email }, requestOrigin);
+  const verify = (device, email, code) => emailPost("/auth/email/verify", device, { email, code });
+  const blind = { message: "If eligible, a code will be sent." };
+
+  await t.test("Email success, resend, wrong browser, rate limit and cross-method generation", async () => {
+    const email = "viewer@account.invalid";
+    const device = await emailBrowser();
+    const other = await emailBrowser();
+    const before = await count("account_sessions");
+    assert.equal((await send(device, email, "https://account-test.invalid:444")).status, 403);
+    assert.deepEqual(await (await send(device, " viewer@ACCOUNT.INVALID ")).json(), blind);
+    assert.deepEqual(await (await send(device, email)).json(), blind);
+    const old = await newest(email);
+    assert.deepEqual(await (await send(device, email)).json(), blind);
+    const current = await newest(email);
+    assert.match(current, /^[0-9]{8}$/);
+    const record = await db.prepare("SELECT * FROM account_email_challenges WHERE email = ?").bind(email).first();
+    assert.match(record.otp_hash, /^[0-9a-f]{64}$/);
+    assert.ok(Object.values(record).every(value => value !== current));
+    assert.notEqual(old, current);
+    const delivered = await count("fake_delivery");
+    assert.deepEqual(await (await send(device, email)).json(), blind);
+    assert.equal(await count("fake_delivery"), delivered);
+    assert.equal((await start(device.browser, device.csrf)).status, 409);
+    assert.equal((await verify(other, email, current)).status, 401);
+    assert.equal((await verify(device, email, old)).status, 401);
+    const race = await Promise.all([verify(device, email, current), verify(device, email, current)]);
+    assert.deepEqual(race.map(r => r.status).sort(), [303, 401]);
+    const session = firstCookie(race.find(r => r.status === 303));
+    assert.equal((await call("/api/workspace", { Cookie: session })).status, 403);
+    assert.equal(await count("account_sessions"), before + 1);
+    assert.deepEqual(await (await send(device, "another@account.invalid")).json(), blind);
+    assert.equal(await count("fake_delivery"), delivered);
+
+    const google = await open(session);
+    assert.deepEqual(await (await send(google, "another@account.invalid")).json(), blind);
+    assert.equal(await count("fake_delivery"), delivered);
+    const swapped = await call(google.callback("known"), { Cookie: google.browser });
+    assert.equal(swapped.status, 303);
+    assert.equal((await call("/api/workspace", { Cookie: session })).status, 401);
+    assert.equal((await call("/api/workspace", { Cookie: firstCookie(swapped) })).status, 200);
+  });
+
+  await t.test("delivery failure, expiry, D1 rollback, and independent devices", async () => {
+    const device = await emailBrowser(activeCookie);
+    const failure = "failure@account.invalid";
+    assert.deepEqual(await (await send(device, failure)).json(), blind);
+    assert.equal(await newest(failure), null);
+    assert.equal((await verify(device, failure, "12345678")).status, 401);
+    assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
+
+    const expired = "expired@account.invalid";
+    await send(device, expired);
+    await db.prepare("UPDATE account_email_challenges SET expires_at = 1 WHERE email = ?").bind(expired).run();
+    assert.equal((await verify(device, expired, await newest(expired))).status, 401);
+
+    const rolled = await emailBrowser(activeCookie);
+    const email = "rollback@account.invalid";
+    await send(rolled, email);
+    const before = await count("accounts");
+    await db.prepare(`CREATE TRIGGER email_fault BEFORE INSERT ON account_sessions
+       BEGIN SELECT RAISE(ABORT,'synthetic Email failure'); END`).run();
+    const failed = await verify(rolled, email, await newest(email));
+    assert.equal(failed.status, 401);
+    assert.deepEqual(failed.headers.getSetCookie(), []);
+    assert.equal(await count("accounts"), before);
+    assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
+    await db.prepare("DROP TRIGGER email_fault").run();
+
+    const shared = "two-devices@account.invalid";
+    const first = await emailBrowser();
+    await send(first, shared);
+    const one = await verify(first, shared, await newest(shared));
+    const second = await emailBrowser();
+    await send(second, shared);
+    const two = await verify(second, shared, await newest(shared));
+    assert.equal(one.status, 303);
+    assert.equal(two.status, 303);
+    for (const response of [one, two]) assert.equal((await call("/api/workspace", { Cookie: firstCookie(response) })).status, 403);
+    await db.prepare(`INSERT INTO account_memberships
+      SELECT environment, 'office', account_id, 'viewer', NULL FROM account_identities
+      WHERE environment = 'test' AND provider = 'email' AND subject = ?`).bind(shared).run();
+    for (const response of [one, two]) {
+      assert.equal((await (await call("/api/workspace", { Cookie: firstCookie(response) })).json()).revision, 5);
+    }
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_identities WHERE provider='email' AND subject=?")
+      .bind(shared).first()).n, 1);
   });
 
   await t.test("D1 failure rolls back account and identity and issues no cookie", async () => {
