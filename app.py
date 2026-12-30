@@ -2,13 +2,14 @@
 """Local-first three-provider deliberation room. No provider calls at startup."""
 import argparse, json, os, secrets, stat, threading, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from connections import states, start_login, call_claude
 from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 import summary
-from i18n import CATALOG,locale_of
+from i18n import CATALOG,locale_of,tr
 from profiles import PROFILES
 from cloud_operator import CloudOperator,OperatorError,human_text,_op_id
 
@@ -195,6 +196,8 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
         return source+":"+ref,snap
     i18n_js=Path(__file__).with_name("i18n.js").read_text().replace("__I18N_CATALOG__",json.dumps(CATALOG,ensure_ascii=False).replace("<","\\u003c"))
     html=Path(__file__).with_name("index.html").read_text().replace("__I18N_JS__",i18n_js).replace("__PROFILE__",profile).replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
+    initial_badge_key = "env.prodUnverified" if profile == "production" else "env.testUnverified"
+    html = html.replace("__INITIAL_CLOUD_BADGE__", escape(tr("zh-TW", initial_badge_key)))
     for key in ("dot","duet","grok"):
         placeholder="__AVATAR_"+key.upper()+"__"
         for occurrence in ("seat", "connection"):

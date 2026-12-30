@@ -15,8 +15,9 @@ const githubSecret=e=>deploymentEnvironment(e)==="production"?e.PROD_GITHUB_CLIE
 function enabled(e){
  return /^[0-9]+$/.test(e.OWNER_GITHUB_ID||"")&&!!githubClient(e)&&!!githubSecret(e)&&!e.ISSUER.includes("example.invalid")&&!e.MCP_SERVER_URL.includes("example.invalid");
 }
-function consentHtml(details,handle){
- return `<!doctype html><meta charset="utf-8"><h1>Tri-Agent Room｜測試授權</h1>
+function consentHtml(details,handle,profile){
+ const heading=profile==="production"?"正式環境授權":"測試授權";
+ return `<!doctype html><meta charset="utf-8"><h1>Tri-Agent Room｜${heading}</h1>
  <p>Client: ${esc(details.clientName)} | domain: ${esc(details.clientDomain||"未驗證（DCR）")}</p><p>Redirect host: ${esc(details.redirectHost)}, loopback: ${esc(details.redirectIsLoopback)}</p>
  <p>Requested scopes: ${esc(details.scope?.join(" ")??"")}。僅合成議題讀取和本席提交，無公司資料、無人類決議權。</p>
  <p>只在你認得此客戶端與回呼網址時繼續。選擇明確的席位，GitHub 登入後還須本機操作員核准 session。選擇席位是使用者指定而非客戶端品牌驗證。</p>
@@ -31,7 +32,7 @@ async function authorize(req,e){
    const consent=await oauth.beginConsent(ar);
    consent.headers.set("Content-Type","text/html; charset=utf-8");
    consent.headers.set("Cache-Control","no-store");
-   return new Response(consentHtml(details,consent.handle),{headers:consent.headers});
+   return new Response(consentHtml(details,consent.handle,deploymentEnvironment(e)),{headers:consent.headers});
  }
  if(req.method!=="POST")return fail("Method not allowed",405);
  const form=await req.formData();

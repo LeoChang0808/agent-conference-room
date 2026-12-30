@@ -18,8 +18,8 @@ def read_production_optin(file):
     if not isinstance(resource,str) or not _MCP_URL.fullmatch(resource) or not isinstance(auth,str) or not _MCP_URL.fullmatch(auth+'/mcp'):raise ValueError('Invalid production endpoints')
     return auth,resource
 
-def _json_private(path):
-    d=json.loads(_read_private(path,16384).decode('utf-8'))
+def _json_private(path, *, allow_shared_read=False):
+    d=json.loads(_read_private(path,16384,allow_shared_read=allow_shared_read).decode('utf-8'))
     if not isinstance(d,dict):raise ValueError('Invalid deployment config')
     return d
 
@@ -40,7 +40,7 @@ def production_boundary(directory=CONFIG_DIR,read_path=None,write_path=None,secr
     # Local Test may be present; never silently use its destinations or KV.
     if test['read'].exists() and _read_origin(test['read'])==origin:raise ValueError('Production cannot use Test origin')
     if test['auth'].exists():
-        legacy=_json_private(test['auth'])
+        legacy=_json_private(test['auth'],allow_shared_read=True)
         if legacy.get('vars',{}).get('ISSUER')==auth or any(x.get('id')==kid for x in legacy.get('kv_namespaces',[])):raise ValueError('Production cannot reuse Test OAuth issuer/KV')
     if write and read_production_optin(write_path or prod['write'])!=(auth,resource):raise ValueError('Production write opt-in mismatch')
     return auth,resource

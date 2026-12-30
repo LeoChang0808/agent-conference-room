@@ -25,12 +25,13 @@ def valid_room(value):
     return isinstance(value,str) and (value==ROOM_ID or bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",value)))
 
 
-def _read_private(path, limit):
+def _read_private(path, limit, *, allow_shared_read=False):
     # Reject links and shared files. Nonblocking open avoids hanging on a FIFO.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as fp:
         details = os.fstat(fp.fileno())
-        if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) != 0o600 or details.st_uid != os.getuid():
+        allowed_modes = (0o600, 0o640, 0o644) if allow_shared_read else (0o600,)
+        if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) not in allowed_modes or details.st_uid != os.getuid():
             raise ValueError("Unsafe local configuration")
         raw = fp.read(limit + 1)
     if len(raw) > limit:

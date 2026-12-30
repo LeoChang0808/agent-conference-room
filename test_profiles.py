@@ -1,6 +1,7 @@
 import json,re,subprocess,tempfile,threading,unittest,urllib.request
 from pathlib import Path
 from app import Store,server
+from i18n import tr
 from cloud_operator import CloudOperator,OperatorError
 from profiles import paths,production_boundary,production_secret,verify_production
 from test_summary import cloud_fixture
@@ -37,10 +38,29 @@ class Runner:
         return subprocess.CompletedProcess(args,0,json.dumps(result)+'\n200','')
 
 class ProfileTests(unittest.TestCase):
+ def test_initial_http_badge_is_unverified_for_each_profile(self):
+    for profile,key in (("test","env.testUnverified"),("production","env.prodUnverified")):
+        with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+            srv=server(Store(Path(tmp)/"rooms.json"),0,profile=profile)
+            threading.Thread(target=srv.serve_forever,daemon=True).start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/") as response:
+                    html=response.read().decode()
+                self.assertIn(f'id="meeting-source" class="live-chip" data-source="unavailable">{tr("zh-TW",key)}</span>',html)
+            finally:
+                srv.shutdown()
+                srv.server_close()
  def test_boundary_preflight_and_separate_credentials(self):
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp);p,t=fixture(root);self.assertEqual(production_boundary(root,write=True),(AUTHOR,RESOURCE));self.assertEqual(production_secret(root),PS);self.assertNotEqual(p['session'],t['session']);self.assertEqual(load_config(root,profile='production'),(AUTHOR,RESOURCE));self.assertEqual(load_config(root),(TEST_AUTH,TEST_MCP))
+        t['auth'].chmod(0o644)
         r=Runner();o=CloudOperator(profile='production',profile_dir=root,runner=r);self.assertEqual(o.list()['environment'],'production');self.assertEqual(len(r.calls),3)
+        t['auth'].chmod(0o664)
+        with self.assertRaises(ValueError):production_boundary(root)
+        t['auth'].chmod(0o644)
+        p['auth'].chmod(0o644)
+        with self.assertRaises(ValueError):production_boundary(root)
+        p['auth'].chmod(0o600)
         r=Runner(mismatch=True);o=CloudOperator(profile='production',profile_dir=root,runner=r)
         with self.assertRaises(OperatorError):o.list()
         self.assertEqual(len(r.calls),1);self.assertNotIn('Authorization',''.join(r.calls))
