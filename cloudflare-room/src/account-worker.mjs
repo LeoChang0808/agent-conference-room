@@ -1,4 +1,4 @@
-import { beginAccountLink, completeAccountLink, LINK_MS } from "./account-link.mjs";
+import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
 
@@ -319,12 +319,72 @@ async function accountLink(request, env, complete) {
   return response;
 }
 
+const LINK_GOOGLE_START = "/auth/link/google/start";
+const LINK_GOOGLE_CALLBACK = "/auth/link/google/callback";
+const LINK_GOOGLE_READY = "/auth/link/google/ready";
+
+async function googleLink(request, url, env, transport) {
+  if (env.ACCOUNT_LINK_ENABLED !== "1" || !env.ACCOUNT_GOOGLE_CLIENT_ID || !env.ACCOUNT_GOOGLE_CLIENT_SECRET) {
+    return reply(404, { error: "not_found" });
+  }
+  const start = url.pathname === LINK_GOOGLE_START;
+  const method = start ? "POST" : "GET";
+  if (request.method !== method) return reply(405, { error: "method_not_allowed" }, { Allow: method });
+  if (url.pathname === LINK_GOOGLE_READY) return reply(200, { step: "continue_link" });
+  const session = sessionToken(request), browser = sessionToken(request, LINK_COOKIE);
+  if (!session || !browser) return start ? reply(403, { error: "forbidden" }) : loginFailed();
+  const binding = {
+    environment: ENVIRONMENT, session: await digest(session), browser: await digest(browser),
+    clientId: env.ACCOUNT_GOOGLE_CLIENT_ID,
+  };
+  const provider = createGoogleOidcProvider({
+    clientId: binding.clientId, clientSecret: env.ACCOUNT_GOOGLE_CLIENT_SECRET,
+    redirectUri: FIXTURE_ORIGIN + LINK_GOOGLE_CALLBACK, promptAccountSelection: true, transport,
+  });
+  if (start) {
+    const csrf = request.headers.get("X-Account-CSRF") ?? "";
+    const link = request.headers.get("X-Account-Link") ?? "";
+    const slot = request.headers.get("X-Account-Link-Slot");
+    if (request.headers.get("Origin") !== FIXTURE_ORIGIN || !OPAQUE.test(csrf) ||
+        !OPAQUE.test(link) || !["existing", "incoming"].includes(slot)) return reply(403, { error: "forbidden" });
+    const state = random(), nonce = random(), verifier = random();
+    const challenge = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+    const opened = await beginGoogleLinkAuth(env.ACCOUNT_DB, {
+      ...binding, state: await digest(state), nonce, verifier, csrf: await digest(csrf),
+      link: await digest(link), slot, at: Date.now(),
+    });
+    if (!opened) return reply(403, { error: "forbidden" });
+    return reply(303, null, { Location: provider.authorizationUrl({ state, nonce, challenge }) });
+  }
+
+  const { searchParams: query } = url;
+  const state = query.get("state"), code = query.get("code");
+  if (!OPAQUE.test(state ?? "") || !code || query.getAll("state").length !== 1 ||
+      query.getAll("code").length !== 1 || query.has("error")) return loginFailed();
+  const claimed = await claimGoogleLinkAuth(env.ACCOUNT_DB, { ...binding, state: await digest(state), at: Date.now() });
+  if (!claimed) return loginFailed();
+  const identity = await provider.exchangeAndVerify({ code, verifier: claimed.verifier, nonce: claimed.nonce });
+  const stored = await storeVerifiedLinkProof(env.ACCOUNT_DB, {
+    ...binding, link: claimed.link_hash, slot: claimed.slot, at: Date.now(),
+    proof: { purpose: "link", provider: "google", issuer: identity.issuer, subject: identity.sub },
+  });
+  return stored ? reply(303, null, { Location: LINK_GOOGLE_READY }) : loginFailed();
+}
+
 export function createAccountWorker({ transport, deliverEmail } = {}) {
   return { async fetch(request, env) {
     const url = new URL(request.url);
     if (env.ACCOUNT_ENABLED !== "1" || env.ACCOUNT_LOCAL_FIXTURE !== "synthetic" ||
         env.ACCOUNT_ENVIRONMENT !== ENVIRONMENT || url.origin !== FIXTURE_ORIGIN) {
       return reply(404, { error: "not_found" });
+    }
+
+    if ([LINK_GOOGLE_START, LINK_GOOGLE_CALLBACK, LINK_GOOGLE_READY].includes(url.pathname)) {
+      try {
+        return await googleLink(request, url, env, transport);
+      } catch {
+        return url.pathname === LINK_GOOGLE_CALLBACK ? loginFailed() : reply(503, { error: "unavailable" });
+      }
     }
 
     if (url.pathname === "/auth/link/start" || url.pathname === "/auth/link/complete") {

@@ -52,7 +52,7 @@ async function readJson(response, maxBytes, controller) {
 }
 
 export function createGoogleOidcProvider({
-  clientId, clientSecret, redirectUri, transport = globalThis.fetch, timeoutMs = 5000, now = Date.now,
+  clientId, clientSecret, redirectUri, transport = globalThis.fetch, timeoutMs = 5000, now = Date.now, promptAccountSelection = false,
 } = {}) {
   if (typeof clientId !== "string" || !clientId.trim() ||
       typeof clientSecret !== "string" || !clientSecret.trim() ||
@@ -105,6 +105,9 @@ export function createGoogleOidcProvider({
         client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "openid",
         state, nonce, code_challenge: challenge, code_challenge_method: "S256",
       }).toString();
+      // Google's account chooser provides fresh interaction, not proof of a
+      // new password or MFA challenge.
+      if (promptAccountSelection === true) url.searchParams.set("prompt", "select_account");
       return url.href;
     },
 

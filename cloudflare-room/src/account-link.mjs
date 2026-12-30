@@ -20,8 +20,8 @@ export async function beginAccountLink(db, { environment, session, csrf, browser
   return result[1].meta.changes === 1;
 }
 
-// Server-internal handoff for a reauthentication verifier. No HTTP route calls
-// this function until a provider has a dedicated link reauthentication flow.
+// Server-internal handoff after verification in a dedicated link flow.
+// Ordinary login results and client-supplied claims do not reach this boundary.
 export async function storeVerifiedLinkProof(db, { environment, link, session, browser, slot, proof, at }) {
   if (environment !== "test" || proof?.purpose !== "link" || !["existing", "incoming"].includes(slot) ||
       !["google", "email"].includes(proof.provider) || typeof proof.subject !== "string" || !proof.subject ||
@@ -31,9 +31,15 @@ export async function storeVerifiedLinkProof(db, { environment, link, session, b
     FROM account_links l JOIN (${active}) s
       ON s.environment = l.environment AND s.token_hash = l.session_hash AND s.account_id = l.account_id
     WHERE l.link_hash = ? AND l.browser_hash = ? AND l.expires_at > ? AND l.consumed_hash IS NULL
+      AND ((? = 'existing' AND EXISTS (SELECT 1 FROM account_identities i
+        WHERE i.environment = l.environment AND i.provider = ? AND i.issuer = ? AND i.subject = ?
+          AND i.account_id = l.account_id))
+        OR (? = 'incoming' AND NOT EXISTS (SELECT 1 FROM account_identities i
+          WHERE i.environment = l.environment AND i.provider = ? AND i.issuer = ? AND i.subject = ?)))
     ON CONFLICT DO NOTHING`)
     .bind(slot, proof.provider, proof.issuer, proof.subject, at + PROOF_MS,
-      environment, session, at, at, link, browser, at).run();
+      environment, session, at, at, link, browser, at,
+      slot, proof.provider, proof.issuer, proof.subject, slot, proof.provider, proof.issuer, proof.subject).run();
   return result.meta.changes === 1;
 }
 
@@ -74,6 +80,29 @@ export async function completeAccountLink(db, { environment, session, csrf, brow
       .bind(environment, link, ...marker),
   ]);
   return result[2].results[0] ?? null;
+}
+
+export async function beginGoogleLinkAuth(db, { environment, session, browser, link, csrf, state, nonce, verifier, slot, clientId, at }) {
+  const result = await db.prepare(`INSERT INTO account_google_link_auth
+    SELECT l.environment, ?, l.link_hash, l.session_hash, l.browser_hash, ?, ?, ?, ?, l.expires_at
+    FROM account_links l JOIN (${active}) s
+      ON s.environment = l.environment AND s.token_hash = l.session_hash AND s.account_id = l.account_id
+    WHERE l.link_hash = ? AND l.browser_hash = ? AND l.expires_at > ? AND l.consumed_hash IS NULL AND s.csrf_hash = ?
+      AND NOT EXISTS (SELECT 1 FROM account_link_proofs p
+        WHERE p.environment = l.environment AND p.link_hash = l.link_hash AND p.slot = ?)`)
+    .bind(state, slot, clientId, nonce, verifier, environment, session, at, at, link, browser, at, csrf, slot).run();
+  return result.meta.changes === 1;
+}
+
+export async function claimGoogleLinkAuth(db, { environment, session, browser, state, clientId, at }) {
+  return db.prepare(`DELETE FROM account_google_link_auth
+    WHERE environment = ? AND session_hash = ? AND browser_hash = ? AND state_hash = ?
+      AND client_id = ? AND expires_at > ?
+      AND EXISTS (SELECT 1 FROM (${active}) s JOIN account_links l
+        ON l.environment = s.environment AND l.session_hash = s.token_hash AND l.account_id = s.account_id
+        WHERE l.link_hash = account_google_link_auth.link_hash AND l.expires_at > ? AND l.consumed_hash IS NULL)
+    RETURNING link_hash, slot, nonce, verifier`)
+    .bind(environment, session, browser, state, clientId, at, environment, session, at, at, at).first();
 }
 
 export { LINK_MS };
