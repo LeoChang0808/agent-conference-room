@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const origin = "https://account-test.invalid";
@@ -51,8 +52,9 @@ async function seed(db) {
 
 test("standalone Account Worker with local D1", async t => {
   const bindings = { ACCOUNT_ENABLED: "1", ACCOUNT_LOCAL_FIXTURE: "synthetic", ACCOUNT_ENVIRONMENT: "test" };
+  const script = (await build({ entryPoints: [scriptPath], bundle: true, write: false, format: "esm" })).outputFiles[0].text;
   const worker = (name, vars) => ({
-    name, bindings: vars, rootPath, scriptPath, modules: true, compatibilityDate: "2026-12-17",
+    name, bindings: vars, rootPath, script, modules: true, compatibilityDate: "2026-12-17",
   });
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },

@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const origin = "https://account-test.invalid";
+const root = fileURLToPath(new URL("../", import.meta.url));
+const fixture = `
+import { createAccountWorker } from "./src/account-worker.mjs";
+import { generateKeyPair, exportJWK, SignJWT } from "jose";
+let pair;
+const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+export default createAccountWorker({ async transport(url, options) {
+  if (options.redirect !== "error") throw Error("Unsafe");
+  pair ??= generateKeyPair("RS256", { extractable: true });
+  const { publicKey, privateKey } = await pair;
+  if (url === "https://www.googleapis.com/oauth2/v3/certs") {
+    return Response.json({ keys: [{ ...await exportJWK(publicKey), kid: "synthetic" }] });
+  }
+  if (url !== "https://oauth2.googleapis.com/token") throw Error("Unpinned URL");
+  const fields = options.body;
+  if (fields.get("client_secret") !== "synthetic-only" || fields.get("client_id") !== "synthetic-client" ||
+      fields.get("redirect_uri") !== "https://account-test.invalid/auth/google/callback") throw Error("Invalid exchange");
+  const [subject, nonce, challenge] = fields.get("code").split(".");
+  const expected = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fields.get("code_verifier")))));
+  if (challenge !== expected) throw Error("Wrong verifier");
+  const id_token = await new SignJWT({ nonce }).setProtectedHeader({ alg: "RS256", kid: "synthetic" })
+    .setIssuer("accounts.google.com").setAudience("synthetic-client").setSubject(subject)
+    .setIssuedAt().setExpirationTime("1m").sign(privateKey);
+  return Response.json({ id_token });
+} });
+`;
+
+test("Google code flow through local workerd and D1 with isolated RSA transport", async t => {
+  const script = (await build({
+    stdin: { contents: fixture, resolveDir: root, sourcefile: "synthetic-google-worker.mjs" },
+    bundle: true, format: "esm", write: false,
+  })).outputFiles[0].text;
+  const bindings = {
+    ACCOUNT_ENABLED: "1", ACCOUNT_LOCAL_FIXTURE: "synthetic", ACCOUNT_ENVIRONMENT: "test",
+    ACCOUNT_GOOGLE_CLIENT_ID: "synthetic-client", ACCOUNT_GOOGLE_CLIENT_SECRET: "synthetic-only",
+  };
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
+    workers: ["account", "foreign"].map(name => ({
+      name, script, modules: true, rootPath: root, compatibilityDate: "2026-12-17",
+      routes: name === "account" ? ["account-test.invalid/*"] : [],
+      bindings: name === "account" ? bindings : { ...bindings, ACCOUNT_ENVIRONMENT: "production" },
+      d1Databases: { ACCOUNT_DB: "synthetic-account-google" },
+    })),
+  }));
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("ACCOUNT_DB", "account");
+  const entry = await mf.getWorker("account");
+  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql"]) {
+    const migration = await readFile(new URL("../migrations/account/" + file, import.meta.url), "utf8");
+    await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+  }
+  await db.batch([
+    db.prepare("INSERT INTO accounts VALUES ('test','viewer',NULL)"),
+    db.prepare("INSERT INTO account_identities VALUES ('test','google','https://accounts.google.com','known','viewer')"),
+    db.prepare("INSERT INTO account_identities VALUES ('test','email','email','pending','viewer')"),
+    db.prepare("INSERT INTO account_offices VALUES ('test','office')"),
+    db.prepare("INSERT INTO account_memberships VALUES ('test','office','viewer','viewer',NULL)"),
+    db.prepare("INSERT INTO account_room_projections VALUES ('test','office','room','Synthetic','open',5,1)"),
+    db.prepare("INSERT INTO account_workspace_mappings VALUES ('test','office','room')"),
+  ]);
+
+  const path = "/auth/google/start";
+  const call = (route, headers = {}, method = "GET", worker = entry) =>
+    worker.fetch(origin + route, { method, headers, redirect: "manual" });
+  const firstCookie = response => response.headers.getSetCookie()[0]?.split(";")[0];
+  async function open(prior = "") {
+    const initial = await call(path, { Cookie: prior });
+    assert.equal(initial.status, 200);
+    const { csrf } = await initial.json();
+    const browser = [firstCookie(initial), prior].filter(Boolean).join("; ");
+    assert.match(initial.headers.getSetCookie()[0], /Secure; HttpOnly; SameSite=Lax/);
+    const started = await call(path, { Cookie: browser, Origin: origin, "X-Account-CSRF": csrf }, "POST");
+    assert.equal(started.status, 303);
+    assert.equal(started.headers.get("Cache-Control"), "no-store");
+    const params = new URL(started.headers.get("Location")).searchParams;
+    const callback = (subject, { state = params.get("state"), nonce = params.get("nonce") } = {}) =>
+      "/auth/google/callback?" + new URLSearchParams({ state, code: [subject, nonce, params.get("code_challenge")].join(".") });
+    return { browser, callback, csrf };
+  }
+  const count = async table => (await db.prepare("SELECT COUNT(*) AS n FROM " + table).first()).n;
+
+  let activeCookie;
+  await t.test("known viewer, pending identity, rotation and no email merge", async () => {
+    const a = await open();
+    const result = await call(a.callback("known"), { Cookie: a.browser });
+    assert.equal(result.status, 303);
+    assert.equal(result.headers.get("Location"), "/api/workspace");
+    assert.equal(result.headers.get("Cache-Control"), "no-store");
+    assert.match(result.headers.getSetCookie()[0], /Secure; HttpOnly; SameSite=Lax/);
+    const old = firstCookie(result);
+    assert.equal((await (await call("/api/workspace", { Cookie: old })).json()).revision, 5);
+
+    const repeat = await open(old);
+    const rotated = await call(repeat.callback("known"), { Cookie: repeat.browser });
+    assert.equal(rotated.status, 303);
+    assert.equal((await call("/api/workspace", { Cookie: old })).status, 401);
+    activeCookie = firstCookie(rotated);
+    assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
+
+    const b = await open();
+    const pending = await call(b.callback("pending"), { Cookie: b.browser });
+    assert.equal(pending.status, 303);
+    assert.equal((await call("/api/workspace", { Cookie: firstCookie(pending) })).status, 403);
+    assert.equal(await count("accounts"), 2);
+    assert.equal(await count("account_memberships"), 1);
+  });
+
+  await t.test("CSRF, wrong browser/state/environment/nonce, expiry and replay", async () => {
+    const a = await open();
+    const other = await open();
+    const before = await count("account_sessions");
+    assert.equal((await call(path, {
+      Cookie: a.browser, Origin: origin, "X-Account-CSRF": a.csrf,
+    }, "POST")).status, 409);
+    assert.equal((await call(path, { Cookie: a.browser, "X-Account-CSRF": a.csrf }, "POST")).status, 403);
+    assert.equal((await call(a.callback("known"), { Cookie: other.browser })).status, 403);
+    assert.equal((await call(a.callback("known", { state: "z".repeat(43) }), { Cookie: a.browser })).status, 403);
+    assert.equal((await call(a.callback("known"), { Cookie: a.browser }, "GET", await mf.getWorker("foreign"))).status, 404);
+    assert.equal((await call(a.callback("known", { nonce: "bad" }), { Cookie: a.browser })).status, 403);
+    assert.equal((await call(a.callback("known"), { Cookie: a.browser })).status, 403);
+    await db.prepare("UPDATE account_google_logins SET expires_at = 1").run();
+    assert.equal((await call(other.callback("known"), { Cookie: other.browser })).status, 403);
+    assert.equal(await count("account_sessions"), before);
+
+    const race = await open();
+    const responses = await Promise.all([1, 2].map(() => call(race.callback("known"), { Cookie: race.browser })));
+    assert.deepEqual(responses.map(r => r.status).sort(), [303, 403]);
+    assert.equal(await count("account_sessions"), before + 1);
+  });
+
+  await t.test("D1 failure rolls back account and identity and issues no cookie", async () => {
+    const a = await open(activeCookie);
+    await db.prepare(`CREATE TRIGGER synthetic_fault BEFORE INSERT ON account_sessions
+      BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`).run();
+    const before = [await count("accounts"), await count("account_identities"), await count("account_sessions")];
+    const result = await call(a.callback("unknown"), { Cookie: a.browser });
+    assert.equal(result.status, 503);
+    assert.deepEqual(result.headers.getSetCookie(), []);
+    assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
+    assert.deepEqual([await count("accounts"), await count("account_identities"), await count("account_sessions")], before);
+  });
+});
