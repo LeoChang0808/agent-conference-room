@@ -1,6 +1,6 @@
 // Account runtime OTP storage. Delivery is injected by a local test entry only.
 const PURPOSE = "login";
-const WINDOW_MS = 300_000;
+export const WINDOW_MS = 300_000;
 const CHALLENGE_MS = 120_000;
 const SOURCE = "local-fixture";
 const SHA = new TextEncoder();
@@ -12,7 +12,7 @@ export function canonicalEmail(value) {
   return parts ? parts[1] + "@" + parts[2].toLowerCase() : null;
 }
 
-function otp() {
+export function otp() {
   const value = new Uint32Array(1);
   do crypto.getRandomValues(value); while (value[0] >= 4_200_000_000);
   return String(value[0] % 100_000_000).padStart(8, "0");
@@ -24,7 +24,7 @@ async function mac(key, environment, email, id, code) {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function limit(db, environment, email, action, event, window) {
+export function limit(db, environment, email, action, event, window) {
   const caps = action === "send" ? [3, 12, 30] : [8, 30, 100];
   return db.prepare(`INSERT INTO account_email_limits
     SELECT ?, ?, ?, ?, ?, ? WHERE (
@@ -35,7 +35,7 @@ function limit(db, environment, email, action, event, window) {
     environment, window, action);
 }
 
-const BUDGET = "EXISTS (SELECT 1 FROM account_email_limits WHERE environment = ? AND event_id = ?)";
+export const BUDGET = "EXISTS (SELECT 1 FROM account_email_limits WHERE environment = ? AND event_id = ?)";
 const GENERATION = `EXISTS (SELECT 1 FROM account_google_logins
   WHERE environment = ? AND browser_hash = ? AND state_hash IS ? AND session_hash IS NULL
     AND claimed = 0 AND expires_at > ?)`;

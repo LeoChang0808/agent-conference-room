@@ -26,7 +26,14 @@ export async function storeVerifiedLinkProof(db, { environment, link, session, b
   if (environment !== "test" || proof?.purpose !== "link" || !["existing", "incoming"].includes(slot) ||
       !["google", "email"].includes(proof.provider) || typeof proof.subject !== "string" || !proof.subject ||
       proof.issuer !== (proof.provider === "google" ? "https://accounts.google.com" : "email")) return false;
-  const result = await db.prepare(`INSERT INTO account_link_proofs
+  const result = await verifiedLinkProofStatement(db, { environment, link, session, browser, slot, proof, at }).run();
+  return result.meta.changes === 1;
+}
+
+// A verified Email OTP can claim the challenge and write its proof in the
+// same batch. The guard is server-owned SQL; request data is bound separately.
+export function verifiedLinkProofStatement(db, { environment, link, session, browser, slot, proof, at }, guard = "1", parameters = []) {
+  return db.prepare(`INSERT INTO account_link_proofs
     SELECT l.environment, l.link_hash, ?, ?, ?, ?, min(l.expires_at, ?)
     FROM account_links l JOIN (${active}) s
       ON s.environment = l.environment AND s.token_hash = l.session_hash AND s.account_id = l.account_id
@@ -36,11 +43,12 @@ export async function storeVerifiedLinkProof(db, { environment, link, session, b
           AND i.account_id = l.account_id))
         OR (? = 'incoming' AND NOT EXISTS (SELECT 1 FROM account_identities i
           WHERE i.environment = l.environment AND i.provider = ? AND i.issuer = ? AND i.subject = ?)))
+      AND ${guard}
     ON CONFLICT DO NOTHING`)
     .bind(slot, proof.provider, proof.issuer, proof.subject, at + PROOF_MS,
       environment, session, at, at, link, browser, at,
-      slot, proof.provider, proof.issuer, proof.subject, slot, proof.provider, proof.issuer, proof.subject).run();
-  return result.meta.changes === 1;
+      slot, proof.provider, proof.issuer, proof.subject, slot, proof.provider, proof.issuer, proof.subject,
+      ...parameters);
 }
 
 export async function completeAccountLink(db, { environment, session, csrf, browser, link, next, nextCsrf, at }) {

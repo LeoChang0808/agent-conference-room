@@ -1,3 +1,4 @@
+import { createEmailLink } from "./account-email-link.mjs";
 import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
@@ -371,12 +372,52 @@ async function googleLink(request, url, env, transport) {
   return stored ? reply(303, null, { Location: LINK_GOOGLE_READY }) : loginFailed();
 }
 
+async function emailLink(request, env, deliver, verify) {
+  if (env.ACCOUNT_LINK_ENABLED !== "1" || typeof deliver !== "function" || !env.ACCOUNT_EMAIL_FIXTURE_KEY) {
+    return reply(404, { error: "not_found" });
+  }
+  if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "POST" });
+  const session = sessionToken(request), browser = sessionToken(request, LINK_COOKIE);
+  const csrf = request.headers.get("X-Account-CSRF") ?? "", link = request.headers.get("X-Account-Link") ?? "";
+  const slot = request.headers.get("X-Account-Link-Slot");
+  if (!session || !browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
+      !OPAQUE.test(csrf) || !OPAQUE.test(link) || !["existing", "incoming"].includes(slot)) {
+    return reply(403, { error: "forbidden" });
+  }
+  const denied = () => reply(401, { error: "verification_failed" });
+  const accepted = () => reply(202, { message: "If eligible, a code will be sent." });
+  try {
+    const form = await request.json();
+    const email = canonicalEmail(form?.email);
+    if (!email) return verify ? denied() : accepted();
+    const binding = {
+      environment: ENVIRONMENT, slot, email, session: await digest(session),
+      browser: await digest(browser), csrf: await digest(csrf), link: await digest(link),
+    };
+    const flow = createEmailLink({ secret: env.ACCOUNT_EMAIL_FIXTURE_KEY, deliver });
+    if (!verify) {
+      await flow.send(env.ACCOUNT_DB, binding);
+      return accepted();
+    }
+    if (typeof form.challenge !== "string" || !/^[0-9a-f-]{36}$/.test(form.challenge) ||
+        typeof form.code !== "string" || !/^[0-9]{8}$/.test(form.code)) return denied();
+    return await flow.verify(env.ACCOUNT_DB, binding, form.challenge, form.code) ?
+      reply(200, { step: "continue_link" }) : denied();
+  } catch {
+    return verify ? denied() : accepted();
+  }
+}
+
 export function createAccountWorker({ transport, deliverEmail } = {}) {
   return { async fetch(request, env) {
     const url = new URL(request.url);
     if (env.ACCOUNT_ENABLED !== "1" || env.ACCOUNT_LOCAL_FIXTURE !== "synthetic" ||
         env.ACCOUNT_ENVIRONMENT !== ENVIRONMENT || url.origin !== FIXTURE_ORIGIN) {
       return reply(404, { error: "not_found" });
+    }
+
+    if (url.pathname === "/auth/link/email/start" || url.pathname === "/auth/link/email/verify") {
+      return await emailLink(request, env, deliverEmail, url.pathname.endsWith("/verify"));
     }
 
     if ([LINK_GOOGLE_START, LINK_GOOGLE_CALLBACK, LINK_GOOGLE_READY].includes(url.pathname)) {

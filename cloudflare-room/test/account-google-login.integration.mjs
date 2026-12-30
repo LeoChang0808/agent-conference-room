@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { storeVerifiedLinkProof } from "../src/account-link.mjs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -35,9 +34,9 @@ const transport = async (url, options) => {
   return Response.json({ id_token });
 };
 export default { fetch(request, env) {
-  return createAccountWorker({ transport, async deliverEmail({ email, code }) {
+  return createAccountWorker({ transport, async deliverEmail({ email, code, challenge }) {
     if (email === "failure@account.invalid") throw Error("Synthetic delivery fault");
-    await env.ACCOUNT_DB.prepare("INSERT INTO fake_delivery (email, code) VALUES (?, ?)").bind(email, code).run();
+    await env.ACCOUNT_DB.prepare("INSERT INTO fake_delivery (email, code, challenge) VALUES (?, ?, ?)").bind(email, code, challenge ?? null).run();
     return true;
   } }).fetch(request, env);
 } };
@@ -65,12 +64,12 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("ACCOUNT_DB", "account");
   const entry = await mf.getWorker("account");
-  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql"]) {
+  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql", "0006_email_link_reauth.sql"]) {
     const migration = await readFile(new URL("../migrations/account/" + file, import.meta.url), "utf8");
     await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   }
   await db.batch([
-    db.prepare("CREATE TABLE fake_delivery (id INTEGER PRIMARY KEY, email TEXT, code TEXT)"),
+    db.prepare("CREATE TABLE fake_delivery (id INTEGER PRIMARY KEY, email TEXT, code TEXT, challenge TEXT)"),
     db.prepare("INSERT INTO accounts VALUES ('test','viewer',NULL)"),
     db.prepare("INSERT INTO account_identities VALUES ('test','google','https://accounts.google.com','known','viewer')"),
     db.prepare("INSERT INTO account_identities VALUES ('test','email','email','pending','viewer')"),
@@ -275,6 +274,14 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
       .bind(shared).first()).n, 1);
   });
 
+  const linkEmail = (step, linked, slot, payload) => entry.fetch(origin + "/auth/link/email/" + step, {
+    method: "POST", redirect: "manual", body: JSON.stringify(payload),
+    headers: { ...linked, "X-Account-Link-Slot": slot },
+  });
+  const linkMail = email => db.prepare("SELECT challenge, code FROM fake_delivery WHERE email=? AND challenge IS NOT NULL ORDER BY id DESC LIMIT 1")
+    .bind(email).first();
+  const rollWindow = () => db.prepare("UPDATE account_email_limits SET window=-1").run();
+
   await t.test("dedicated Google link reauthentication with real jose and no normal session issuance", async () => {
     const digest = value => createHash("sha256").update(value).digest("hex");
     const existing = await open();
@@ -330,18 +337,63 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal(await count("account_link_proofs"), 1);
     assert.equal((await call("/auth/link/proof", linked, "POST")).status, 404);
 
-    // Only the Email slot is seeded internally until its link flow is wired.
-    assert.equal(await storeVerifiedLinkProof(db, {
-      environment: "test", link: digest(link), session: digest(cookie.split("=")[1]),
-      browser: digest(browserCookie.split("=")[1]), slot: "incoming", at: Date.now(),
-      proof: { purpose: "link", provider: "email", issuer: "email", subject: "linked@account.invalid" },
-    }), true);
+    await rollWindow();
+    const incoming = "linked@account.invalid";
+    const normal = await emailBrowser();
+    assert.equal((await send(normal, incoming)).status, 202);
+    const normalCodeOnly = await newest(incoming);
+    const sendLink = email => linkEmail("start", linked, "incoming", { email });
+    const verifyLink = (payload, headers = linked, slot = "incoming") => linkEmail("verify", headers, slot, payload);
+    assert.deepEqual(await (await sendLink("two-devices@account.invalid")).json(), blind);
+    assert.equal(await linkMail("two-devices@account.invalid"), null);
+    assert.deepEqual(await (await sendLink("failure@account.invalid")).json(), blind);
+    assert.equal(await linkMail("failure@account.invalid"), null);
+    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
+    const older = await linkMail(incoming);
+    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
+    const current = await linkMail(incoming);
+    assert.notEqual(current.challenge, older.challenge);
+    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
+    assert.deepEqual(await linkMail(incoming), current);
+    assert.equal((await verifyLink({ email: incoming, code: normalCodeOnly })).status, 401);
+    assert.equal((await verifyLink({ email: incoming, ...older })).status, 401);
+    assert.equal((await verifyLink({ email: incoming, ...current }, linked, "existing")).status, 401);
+    assert.equal((await verifyLink({ email: incoming, ...current }, { ...linked, Cookie: cookie })).status, 403);
+    assert.equal((await verifyLink({ email: incoming, ...current }, { ...linked, Cookie: browserCookie })).status, 403);
+    assert.equal((await verifyLink({ email: incoming, ...current }, { ...linked, "X-Account-Link": "z".repeat(43) })).status, 401);
+    assert.equal((await verifyLink({ email: incoming, ...current, code: current.code === "00000000" ? "11111111" : "00000000" })).status, 401);
+
+    await db.prepare(`CREATE TRIGGER link_email_fault BEFORE INSERT ON account_link_proofs
+      WHEN NEW.provider='email' BEGIN SELECT RAISE(ABORT,'synthetic proof fault'); END`).run();
+    assert.equal((await verifyLink({ email: incoming, ...current })).status, 401);
+    assert.equal((await db.prepare("SELECT consumed_by FROM account_email_link_challenges WHERE nonce=?").bind(current.challenge).first()).consumed_by, null);
+    await db.prepare("DROP TRIGGER link_email_fault").run();
+    const attempts = await Promise.all([verifyLink({ email: incoming, ...current }), verifyLink({ email: incoming, ...current })]);
+    assert.deepEqual(attempts.map(result => result.status).sort(), [200, 401]);
+    assert.equal(await count("account_sessions"), sessions);
     const completed = await call("/auth/link/complete", linked, "POST");
     assert.equal(completed.status, 204);
     assert.equal(await db.prepare("SELECT account_id FROM account_identities WHERE provider='email' AND subject='linked@account.invalid'")
       .first("account_id"), "viewer");
     assert.equal((await call("/api/workspace", { Cookie: cookie })).status, 401);
     assert.equal((await call("/api/workspace", { Cookie: firstCookie(completed) })).status, 200);
+
+    await rollWindow();
+    const emailDevice = await emailBrowser();
+    await send(emailDevice, incoming);
+    const emailLogin = await verify(emailDevice, incoming, await newest(incoming));
+    const googleDevice = await open();
+    const googleLogin = await call(googleDevice.callback("known"), { Cookie: googleDevice.browser });
+    const tokens = [emailLogin, googleLogin].map(firstCookie);
+    assert.notEqual(tokens[0], tokens[1]);
+    for (const token of tokens) {
+      const wire = token.split("=")[1];
+      const digest = createHash("sha256").update(wire).digest("hex");
+      assert.equal(await db.prepare("SELECT account_id FROM account_sessions WHERE token_hash=?").bind(digest).first("account_id"), "viewer");
+      const view = await call("/api/workspace", { Cookie: token });
+      assert.equal(view.status, 200);
+      assert.equal((await view.json()).revision, 5);
+    }
   });
 
   await t.test("incoming Google proof rejects another account and can link to an Email account", async () => {
@@ -367,11 +419,17 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     await failed(await incoming("known"));
     const verified = await incoming("new-google-subject");
     assert.equal(verified.headers.get("Location"), "/auth/link/google/ready");
-    assert.equal(await storeVerifiedLinkProof(db, {
-      environment: "test", link: digest(link), session: digest(sessionCookie.split("=")[1]),
-      browser: digest(browser.split("=")[1]), slot: "existing", at: Date.now(),
-      proof: { purpose: "link", provider: "email", issuer: "email", subject: "two-devices@account.invalid" },
-    }), true);
+    await rollWindow();
+    const address = "two-devices@account.invalid";
+    assert.deepEqual(await (await linkEmail("start", linked, "existing", { email: address })).json(), blind);
+    const stale = await linkMail(address);
+    await db.prepare("UPDATE account_email_link_challenges SET expires_at=1 WHERE nonce=?").bind(stale.challenge).run();
+    assert.equal((await linkEmail("verify", linked, "existing", { email: address, ...stale })).status, 401);
+    assert.equal((await linkEmail("start", linked, "existing", { email: address })).status, 202);
+    const fresh = await linkMail(address);
+    const proofResult = await linkEmail("verify", linked, "existing", { email: address, ...fresh });
+    assert.equal(proofResult.status, 200);
+    assert.deepEqual(proofResult.headers.getSetCookie(), []);
     const done = await call("/auth/link/complete", linked, "POST");
     assert.equal(done.status, 204);
     const id = subject => db.prepare("SELECT account_id FROM account_identities WHERE subject=?").bind(subject).first("account_id");
