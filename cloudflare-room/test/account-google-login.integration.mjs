@@ -488,6 +488,33 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal(successPage.headers.get("Referrer-Policy"), "no-referrer");
   });
 
+  await t.test("link status is minimal and cancellation affects only the cookie-bound link", async () => {
+    const startLogin = await open();
+    const login = await call(startLogin.callback("known"), { Cookie: startLogin.browser });
+    const base = {
+      Origin: origin, "X-Account-CSRF": login.headers.getSetCookie().find(value => value.startsWith("__Host-office-csrf-test="))
+        .split(";")[0].split("=")[1],
+    };
+    const session = firstCookie(login);
+    const startLink = async () => {
+      const result = await call("/auth/link/start", { ...base, Cookie: session }, "POST");
+      assert.equal(result.status, 201);
+      const { link } = await result.json();
+      const cookies = result.headers.getSetCookie();
+      assert.ok(cookies.every(value => value.includes("HttpOnly")));
+      return { link, Cookie: [session, ...cookies.map(value => value.split(";")[0])].join("; ") };
+    };
+    const a = await startLink(), b = await startLink();
+    assert.deepEqual(await (await call("/auth/link/status", { Cookie: a.Cookie })).json(),
+      { providers: ["email", "google"], expired: false, link: { existing: false, incoming: false } });
+    assert.equal((await call("/auth/link/status")).status, 401);
+    assert.equal((await call("/auth/link/cancel", { ...base, Cookie: a.Cookie, "X-Account-Link": b.link }, "POST")).status, 403);
+    assert.equal((await call("/auth/link/cancel", { ...base, Cookie: a.Cookie }, "POST")).status, 204);
+    assert.equal((await (await call("/auth/link/status", { Cookie: a.Cookie })).json()).link, null);
+    assert.deepEqual((await (await call("/auth/link/status", { Cookie: b.Cookie })).json()).link,
+      { existing: false, incoming: false });
+  });
+
   // Optional visual acceptance using the already installed Playwright package.
   // NODE_PATH may point to the existing browser tools. No public OTP API exists.
   if (process.env.ACCOUNT_UI_BROWSER === "1") await t.test("desktop Google and mobile Email in Chromium", async t => {
@@ -498,7 +525,7 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     if (screenshots) await mkdir(screenshots, { recursive: true });
 
     const visited = [];
-    async function pageFor(viewport) {
+    async function pageFor(viewport, subject) {
       const context = await browser.newContext({ viewport });
       // Each synthetic navigation starts a fresh top-level request so the
       // Playwright interceptor handles every hop instead of resolving DNS.
@@ -512,11 +539,11 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
         if (url.origin === "https://accounts.google.com" && url.pathname === "/o/oauth2/v2/auth") {
           const params = url.searchParams;
           const next = new URL(params.get("redirect_uri"));
-          assert.equal(next.origin + next.pathname, origin + "/auth/google/callback");
-          next.search = new URLSearchParams({
-            state: params.get("state"),
-            code: ["known", params.get("nonce"), params.get("code_challenge")].join("."),
-          }).toString();
+          assert.equal(next.origin, origin);
+          assert.ok(["/auth/google/callback", "/auth/link/google/callback"].includes(next.pathname));
+          const parts = [subject, params.get("nonce"), params.get("code_challenge")];
+          if (next.pathname === "/auth/link/google/callback") parts.push("link");
+          next.search = new URLSearchParams({ state: params.get("state"), code: parts.join(".") }).toString();
           return navigate(route, next.href);
         }
         if (url.origin !== origin) return route.abort();
@@ -549,7 +576,13 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
       await page.goto(origin + "/account");
       return page;
     }
-    const desktop = await pageFor({ width: 1366, height: 850 });
+    await db.batch([
+      db.prepare("INSERT INTO accounts VALUES ('test','ui-viewer',NULL)"),
+      db.prepare("INSERT INTO account_identities VALUES ('test','google','https://accounts.google.com','ui-google','ui-viewer')"),
+      db.prepare("INSERT INTO account_memberships VALUES ('test','office','ui-viewer','viewer',NULL)"),
+    ]);
+    await db.prepare("UPDATE account_email_limits SET window=-1").run();
+    const desktop = await pageFor({ width: 1366, height: 850 }, "ui-google");
     await desktop.getByRole("button", { name: "使用 Google 登入" }).waitFor();
     if (screenshots) await desktop.screenshot({ path: join(screenshots, "account-desktop.png") });
     await desktop.getByRole("button", { name: "使用 Google 登入" }).click();
@@ -558,26 +591,66 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     });
     assert.equal(await desktop.locator("#revision").textContent(), "5");
     if (screenshots) await desktop.screenshot({ path: join(screenshots, "account-workspace.png") });
+    await desktop.getByRole("button", { name: "連結另一種登入方式" }).click();
+    await desktop.getByRole("button", { name: "取消連結" }).click();
+    await desktop.getByRole("button", { name: "連結另一種登入方式" }).click();
+    await desktop.getByRole("button", { name: "使用 Google 驗證" }).click();
+    await desktop.locator("#link-email").waitFor();
+    assert.equal(new URL(desktop.url()).pathname + new URL(desktop.url()).search, "/account");
+    const linkAddress = "ui-linked@account.invalid";
+    await desktop.locator("#link-email").fill(linkAddress);
+    await desktop.locator("#link-email-form button").click();
+    await desktop.locator("#link-otp").waitFor();
+    if (screenshots) await desktop.screenshot({ path: join(screenshots, "account-link-desktop.png"), fullPage: true });
+    await desktop.locator("#link-otp").fill((await linkMail(linkAddress)).code);
+    await desktop.getByRole("button", { name: "驗證 Email" }).click();
+    await desktop.getByRole("button", { name: "完成連結" }).click();
+    await desktop.getByText("已連結的方式 · Email / Google", { exact: true }).waitFor();
+    assert.equal(await desktop.locator("#revision").textContent(), "5");
     await desktop.getByRole("button", { name: "登出" }).click();
     await desktop.getByRole("heading", { name: "登入工作區" }).waitFor();
 
     await db.prepare("UPDATE account_email_limits SET window=-1").run();
-    const mobile = await pageFor({ width: 390, height: 844 });
+    const mobile = await pageFor({ width: 390, height: 844 }, "ui-mobile-google");
     await mobile.getByRole("button", { name: "English" }).click();
     await mobile.getByRole("heading", { name: "Sign in" }).waitFor();
     const email = "browser-ui@account.invalid";
-    await mobile.getByLabel("Synthetic email address").fill(email);
+    await mobile.locator("#email").fill(email);
     await mobile.getByRole("button", { name: "Send verification code" }).click();
-    await mobile.getByLabel("Eight-digit verification code").waitFor();
+    await mobile.locator("#otp").waitFor();
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     if (screenshots) await mobile.screenshot({ path: join(screenshots, "account-mobile.png") });
     const code = await newest(email);
-    await mobile.getByLabel("Eight-digit verification code").fill(code === "00000000" ? "11111111" : "00000000");
+    await mobile.locator("#otp").fill(code === "00000000" ? "11111111" : "00000000");
     await mobile.getByRole("button", { name: "Verify and sign in" }).click();
     await mobile.getByText("The code could not be verified. Try again.").waitFor();
-    await mobile.getByLabel("Eight-digit verification code").fill(code);
+    await mobile.locator("#otp").fill(code);
     await mobile.getByRole("button", { name: "Verify and sign in" }).click();
     await mobile.getByRole("heading", { name: "Waiting for workspace approval" }).waitFor();
+    assert.equal(await mobile.locator("#workspace").isVisible(), false);
+    const flags = await mobile.evaluate(() => fetch("/auth/link/status").then(response => response.json()));
+    assert.deepEqual(flags, { providers: ["email"], link: null, expired: false });
+    await mobile.getByRole("button", { name: "Link another sign-in method" }).click();
+    await mobile.locator("#link-email").waitFor();
+    const handle = (await mobile.context().cookies()).find(value => value.name === "__Host-office-link-handle-test");
+    assert.equal(handle.httpOnly, true);
+    await db.prepare("UPDATE account_links SET expires_at=1 WHERE link_hash=?")
+      .bind(createHash("sha256").update(handle.value).digest("hex")).run();
+    await mobile.reload();
+    await mobile.getByText("連結已過期，請重新開始。").waitFor();
+    await mobile.getByRole("button", { name: "English" }).click();
+    await mobile.getByRole("button", { name: "Link another sign-in method" }).click();
+    await mobile.locator("#link-email").fill(email);
+    await mobile.locator("#link-email-form button").click();
+    await mobile.locator("#link-otp").waitFor();
+    await mobile.locator("#link-otp").fill((await linkMail(email)).code);
+    await mobile.getByRole("button", { name: "Verify Email" }).click();
+    await mobile.getByRole("button", { name: "Verify with Google" }).click();
+    await mobile.getByRole("button", { name: "完成連結" }).click();
+    await mobile.getByText("已連結的方式 · Email / Google", { exact: true }).waitFor();
+    assert.equal(await mobile.locator("#workspace").isVisible(), false);
+    await mobile.getByRole("button", { name: "English" }).click();
+    if (screenshots) await mobile.screenshot({ path: join(screenshots, "account-link-mobile.png") });
     await db.prepare(`INSERT INTO account_memberships
       SELECT environment,'office',account_id,'viewer',NULL FROM account_identities
       WHERE environment='test' AND provider='email' AND issuer='email' AND subject=?`).bind(email).run();

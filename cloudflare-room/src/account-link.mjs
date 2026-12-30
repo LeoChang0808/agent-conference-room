@@ -114,3 +114,32 @@ export async function claimGoogleLinkAuth(db, { environment, session, browser, s
 }
 
 export { LINK_MS };
+
+export async function accountLinkStatus(db, { environment, session, browser, link, at }) {
+  const results = await db.batch([
+    db.prepare("SELECT 1 FROM (" + active + ")").bind(environment, session, at, at),
+    db.prepare(`SELECT DISTINCT i.provider FROM (${active}) s
+      JOIN account_identities i ON i.environment=s.environment AND i.account_id=s.account_id ORDER BY i.provider`)
+      .bind(environment, session, at, at),
+    db.prepare(`SELECT p.slot FROM account_links l
+      JOIN (${active}) s ON s.environment=l.environment AND s.token_hash=l.session_hash AND s.account_id=l.account_id
+      LEFT JOIN account_link_proofs p ON p.environment=l.environment AND p.link_hash=l.link_hash AND p.expires_at>?
+      WHERE l.link_hash=? AND l.browser_hash=? AND l.expires_at>? AND l.consumed_hash IS NULL`)
+      .bind(environment, session, at, at, at, link, browser, at),
+  ]);
+  if (!results[0].results.length) return null;
+  const slots = results[2].results.map(row => row.slot);
+  return {
+    providers: results[1].results.map(row => row.provider),
+    link: slots.length ? { existing: slots.includes("existing"), incoming: slots.includes("incoming") } : null,
+    expired: Boolean(link && !slots.length),
+  };
+}
+
+export async function cancelAccountLink(db, { environment, session, csrf, browser, link, at }) {
+  const result = await db.prepare(`DELETE FROM account_links
+    WHERE environment=? AND link_hash=? AND browser_hash=? AND session_hash=? AND consumed_hash IS NULL
+      AND EXISTS (SELECT 1 FROM (${active}) s WHERE s.csrf_hash=? AND s.account_id=account_links.account_id)`)
+    .bind(environment, link, browser, session, environment, session, at, at, csrf).run();
+  return result.meta.changes === 1;
+}

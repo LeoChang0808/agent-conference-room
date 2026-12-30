@@ -1,6 +1,6 @@
 import { accountUi } from "./account-ui.mjs";
 import { createEmailLink } from "./account-email-link.mjs";
-import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, LINK_MS } from "./account-link.mjs";
+import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, accountLinkStatus, cancelAccountLink, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
 
@@ -290,8 +290,23 @@ function loggedIn(issued, location = "/api/workspace", json = false) {
 }
 
 const LINK_COOKIE = "__Host-office-link-test";
+const LINK_HANDLE = "__Host-office-link-handle-test";
+const linkHandle = request => request.headers.get("X-Account-Link") ?? sessionToken(request, LINK_HANDLE) ?? "";
 
-async function accountLink(request, env, complete) {
+async function linkStatus(request, env) {
+  if (env.ACCOUNT_LINK_ENABLED !== "1") return reply(404, { error: "not_found" });
+  if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
+  const session = sessionToken(request);
+  if (!session) return reply(401, { error: "unauthenticated" });
+  const browser = sessionToken(request, LINK_COOKIE), link = sessionToken(request, LINK_HANDLE);
+  const status = await accountLinkStatus(env.ACCOUNT_DB, {
+    environment: ENVIRONMENT, session: await digest(session), at: Date.now(),
+    browser: browser && await digest(browser), link: link && await digest(link),
+  });
+  return status ? reply(200, status) : reply(401, { error: "unauthenticated" });
+}
+
+async function accountLink(request, env, action) {
   if (env.ACCOUNT_LINK_ENABLED !== "1") return reply(404, { error: "not_found" });
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "POST" });
   const token = sessionToken(request);
@@ -302,34 +317,44 @@ async function accountLink(request, env, complete) {
 
   const binding = { environment: ENVIRONMENT, session: await digest(token), csrf: await digest(csrf) };
   const db = env.ACCOUNT_DB;
-  if (!complete) {
+  if (action === "start") {
     const link = random(), browser = random();
     const ok = await beginAccountLink(db, {
       ...binding, browser: await digest(browser), link: await digest(link), at: Date.now(),
     });
-    return ok ? reply(201, { link }, { "Set-Cookie": cookie(LINK_COOKIE, browser, LINK_MS / 1000) }) : forbidden();
+    if (!ok) return forbidden();
+    const response = reply(201, { link });
+    response.headers.append("Set-Cookie", cookie(LINK_COOKIE, browser, LINK_MS / 1000));
+    response.headers.append("Set-Cookie", cookie(LINK_HANDLE, link, LINK_MS / 1000));
+    return response;
   }
 
-  const link = request.headers.get("X-Account-Link") ?? "";
+  const link = linkHandle(request);
   const browser = sessionToken(request, LINK_COOKIE);
   if (!browser || !OPAQUE.test(link)) return forbidden();
+  const linkBinding = { ...binding, browser: await digest(browser), link: await digest(link), at: Date.now() };
+  if (action === "cancel") {
+    if (!await cancelAccountLink(db, linkBinding)) return forbidden();
+    const response = reply(204, null);
+    response.headers.append("Set-Cookie", cookie(LINK_COOKIE, "", 0));
+    response.headers.append("Set-Cookie", cookie(LINK_HANDLE, "", 0));
+    return response;
+  }
   const next = random(), nextCsrf = random();
-  const at = Date.now();
-  const result = await completeAccountLink(db, {
-    ...binding, browser: await digest(browser), link: await digest(link),
-    next: await digest(next), nextCsrf: await digest(nextCsrf), at,
-  });
+  const result = await completeAccountLink(db, { ...linkBinding, next: await digest(next), nextCsrf: await digest(nextCsrf) });
   if (!result) return forbidden();
   const seconds = Math.max(0, Math.floor((result.expires_at - Date.now()) / 1000));
   const response = reply(204, null);
   response.headers.append("Set-Cookie", cookie(COOKIE, next, seconds));
   response.headers.append("Set-Cookie", cookie(CSRF_COOKIE, nextCsrf, seconds, false));
   response.headers.append("Set-Cookie", cookie(LINK_COOKIE, "", 0));
+  response.headers.append("Set-Cookie", cookie(LINK_HANDLE, "", 0));
   return response;
 }
 
 const LINK_GOOGLE_START = "/auth/link/google/start";
 const LINK_GOOGLE_CALLBACK = "/auth/link/google/callback";
+const googleLinkFailed = request => wantsHtml(request) ? reply(303, null, { Location: "/account?link=failed" }) : loginFailed();
 const LINK_GOOGLE_READY = "/auth/link/google/ready";
 
 async function googleLink(request, url, env, transport) {
@@ -341,7 +366,7 @@ async function googleLink(request, url, env, transport) {
   if (request.method !== method) return reply(405, { error: "method_not_allowed" }, { Allow: method });
   if (url.pathname === LINK_GOOGLE_READY) return reply(200, { step: "continue_link" });
   const session = sessionToken(request), browser = sessionToken(request, LINK_COOKIE);
-  if (!session || !browser) return start ? reply(403, { error: "forbidden" }) : loginFailed();
+  if (!session || !browser) return start ? reply(403, { error: "forbidden" }) : googleLinkFailed(request);
   const binding = {
     environment: ENVIRONMENT, session: await digest(session), browser: await digest(browser),
     clientId: env.ACCOUNT_GOOGLE_CLIENT_ID,
@@ -352,7 +377,7 @@ async function googleLink(request, url, env, transport) {
   });
   if (start) {
     const csrf = request.headers.get("X-Account-CSRF") ?? "";
-    const link = request.headers.get("X-Account-Link") ?? "";
+    const link = linkHandle(request);
     const slot = request.headers.get("X-Account-Link-Slot");
     if (request.headers.get("Origin") !== FIXTURE_ORIGIN || !OPAQUE.test(csrf) ||
         !OPAQUE.test(link) || !["existing", "incoming"].includes(slot)) return reply(403, { error: "forbidden" });
@@ -363,21 +388,23 @@ async function googleLink(request, url, env, transport) {
       link: await digest(link), slot, at: Date.now(),
     });
     if (!opened) return reply(403, { error: "forbidden" });
-    return reply(303, null, { Location: provider.authorizationUrl({ state, nonce, challenge }) });
+    const location = provider.authorizationUrl({ state, nonce, challenge });
+    return request.headers.get("Accept") === "application/json" ?
+      reply(200, { location }) : reply(303, null, { Location: location });
   }
 
   const { searchParams: query } = url;
   const state = query.get("state"), code = query.get("code");
   if (!OPAQUE.test(state ?? "") || !code || query.getAll("state").length !== 1 ||
-      query.getAll("code").length !== 1 || query.has("error")) return loginFailed();
+      query.getAll("code").length !== 1 || query.has("error")) return googleLinkFailed(request);
   const claimed = await claimGoogleLinkAuth(env.ACCOUNT_DB, { ...binding, state: await digest(state), at: Date.now() });
-  if (!claimed) return loginFailed();
+  if (!claimed) return googleLinkFailed(request);
   const identity = await provider.exchangeAndVerify({ code, verifier: claimed.verifier, nonce: claimed.nonce });
   const stored = await storeVerifiedLinkProof(env.ACCOUNT_DB, {
     ...binding, link: claimed.link_hash, slot: claimed.slot, at: Date.now(),
     proof: { purpose: "link", provider: "google", issuer: identity.issuer, subject: identity.sub },
   });
-  return stored ? reply(303, null, { Location: LINK_GOOGLE_READY }) : loginFailed();
+  return stored ? reply(303, null, { Location: wantsHtml(request) ? "/account" : LINK_GOOGLE_READY }) : googleLinkFailed(request);
 }
 
 async function emailLink(request, env, deliver, verify) {
@@ -386,7 +413,7 @@ async function emailLink(request, env, deliver, verify) {
   }
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "POST" });
   const session = sessionToken(request), browser = sessionToken(request, LINK_COOKIE);
-  const csrf = request.headers.get("X-Account-CSRF") ?? "", link = request.headers.get("X-Account-Link") ?? "";
+  const csrf = request.headers.get("X-Account-CSRF") ?? "", link = linkHandle(request);
   const slot = request.headers.get("X-Account-Link-Slot");
   if (!session || !browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
       !OPAQUE.test(csrf) || !OPAQUE.test(link) || !["existing", "incoming"].includes(slot)) {
@@ -440,13 +467,14 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       try {
         return await googleLink(request, url, env, transport);
       } catch {
-        return url.pathname === LINK_GOOGLE_CALLBACK ? loginFailed() : reply(503, { error: "unavailable" });
+        return url.pathname === LINK_GOOGLE_CALLBACK ? googleLinkFailed(request) : reply(503, { error: "unavailable" });
       }
     }
 
-    if (url.pathname === "/auth/link/start" || url.pathname === "/auth/link/complete") {
+    if (["/auth/link/start", "/auth/link/complete", "/auth/link/cancel", "/auth/link/status"].includes(url.pathname)) {
       try {
-        return await accountLink(request, env, url.pathname.endsWith("/complete"));
+        return await (url.pathname.endsWith("/status") ? linkStatus(request, env) :
+          accountLink(request, env, url.pathname.split("/").at(-1)));
       } catch {
         return reply(503, { error: "unavailable" });
       }

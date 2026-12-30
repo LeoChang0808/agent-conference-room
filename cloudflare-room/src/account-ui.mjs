@@ -48,6 +48,31 @@ const html = `<!doctype html>
 </div>
 <noscript>請啟用 JavaScript 以使用帳號工作區。 Enable JavaScript to use the account workspace.</noscript>
 </section>
+<section id="link-settings" class="panel settings" aria-labelledby="link-title" hidden>
+<h2 id="link-title" data-copy="linkTitle">登入方式</h2>
+<p id="providers"></p>
+<p data-copy="linkHelp">連結前須重新驗證原有登入方式，再驗證要新增的方式。Google 會要求選擇帳號，可能沿用現有登入。</p>
+<p id="link-status" role="status" aria-live="polite"></p>
+<button id="link-start" type="button" data-copy="linkStart">連結另一種登入方式</button>
+<div id="link-active" hidden>
+<p id="link-step"></p>
+<button id="link-google" type="button" class="google" data-copy="googleVerify" hidden>使用 Google 驗證</button>
+<form id="link-email-form" hidden>
+<label for="link-email" data-copy="email">合成 Email 地址</label>
+<input id="link-email" type="email" placeholder="viewer@account.invalid" autocomplete="email" required>
+<button type="submit" data-copy="send">發送驗證碼</button>
+</form>
+<form id="link-otp-form" hidden>
+<label for="link-otp" data-copy="otp">八位數驗證碼</label>
+<input id="link-otp" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" required>
+<button type="submit" data-copy="verifyLink">驗證 Email</button>
+</form>
+<div class="actions">
+<button id="link-complete" type="button" data-copy="finishLink" hidden>完成連結</button>
+<button id="link-cancel" type="button" class="secondary" data-copy="cancelLink">取消連結</button>
+</div>
+</div>
+</section>
 </main>
 </body>
 </html>`;
@@ -63,7 +88,7 @@ header{display:flex;align-items:center;justify-content:space-between;gap:14px;ba
 .languages{display:flex;gap:4px}
 .languages button{min-width:44px;padding:8px;background:transparent;color:#d6e4ed}
 .languages button[aria-pressed=true]{background:#28485f;color:white}
-main{max-width:1090px;margin:clamp(28px,8vw,112px) auto;padding:0 24px;display:grid;grid-template-columns:1fr minmax(0,470px);gap:clamp(26px,7vw,94px);align-items:center}
+main{max-width:1090px;margin:clamp(28px,8vw,112px) auto;padding:0 24px;display:grid;grid-template-columns:1fr minmax(0,470px);column-gap:clamp(26px,7vw,94px);row-gap:16px;align-items:center}
 .intro{min-width:0}.chip{display:inline-block;border-radius:30px;padding:5px 12px;background:#dceee6;color:#205d4c;font-size:.84rem;font-weight:750}
 h1{font-size:clamp(2.2rem,5vw,3.7rem);letter-spacing:-.035em;line-height:1.07;margin:15px 0 12px;overflow-wrap:anywhere}
 .intro p{color:#465e70;margin:0;max-width:34ch}
@@ -84,8 +109,12 @@ form button{margin-top:9px}form+form{margin-top:15px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions:not(:has(>button:not([hidden]))){display:none}
 .workspace{padding:14px 17px;background:#f1f7fa;border:1px solid #d7e5eb;border-radius:11px;margin:0 0 16px}
 #room-title{font-size:1.16rem;font-weight:750;margin:0 0 8px;overflow-wrap:anywhere}
+.settings{grid-column:2}
+.settings p{margin:0 0 12px;color:#425b6d}
+.settings .actions{margin-top:14px}
+#link-step{font-weight:700}
 dl{display:flex;gap:10px;margin:0;color:#3f596b}dd{margin:0;font-variant-numeric:tabular-nums;font-weight:700}
-@media(max-width:720px){main{grid-template-columns:minmax(0,1fr);gap:22px;margin:25px auto;padding:0 16px 28px}header{padding:12px 16px}.office{display:none}}
+@media(max-width:720px){.settings{grid-column:auto}main{grid-template-columns:minmax(0,1fr);gap:22px;margin:25px auto;padding:0 16px 28px}header{padding:12px 16px}.office{display:none}}
 `;
 
 const script = `
@@ -97,6 +126,10 @@ const copy = {
     otp:"八位數驗證碼", verify:"驗證並登入", sent:"若地址符合條件，將收到驗證碼。", working:"正在處理…",
     oauthFailed:"Google 登入未完成，請重試。", failed:"操作未完成，請重試。", otpFailed:"驗證碼無法使用，請重試。",
     pending:"等待工作區核准", pendingText:"已登入。核准後可在此重新檢查。",
+    linkTitle:"登入方式", linkHelp:"連結前須重新驗證原有登入方式，再驗證要新增的方式。Google 會要求選擇帳號，可能沿用現有登入。",
+    linkedMethods:"已連結的方式", linkStart:"連結另一種登入方式", linkExisting:"重新驗證原有登入方式", linkIncoming:"驗證要新增的登入方式",
+    linkReady:"兩種方式皆已驗證。", googleVerify:"使用 Google 驗證", verifyLink:"驗證 Email", finishLink:"完成連結", cancelLink:"取消連結",
+    linkExpired:"連結已過期，請重新開始。", linkError:"驗證或連結未完成，請重新檢查或重試。", linkDone:"登入方式已連結。",
     room:"合成工作區", readOnly:"唯讀", revision:"修訂版本", refresh:"重新檢查", logout:"登出",
   },
   en: {
@@ -106,12 +139,21 @@ const copy = {
     otp:"Eight-digit verification code", verify:"Verify and sign in", sent:"If the address is eligible, a code will be sent.", working:"Working…",
     oauthFailed:"Google sign-in did not complete. Try again.", failed:"The request did not complete. Try again.", otpFailed:"The code could not be verified. Try again.",
     pending:"Waiting for workspace approval", pendingText:"You’re signed in. Check again after approval.",
+    linkTitle:"Sign-in methods", linkHelp:"Verify your current method again, then verify the one you’re adding. Google asks you to select an account and may reuse your existing sign-in.",
+    linkedMethods:"Linked methods", linkStart:"Link another sign-in method", linkExisting:"Verify your current method again", linkIncoming:"Verify the method you’re adding",
+    linkReady:"Both methods are verified.", googleVerify:"Verify with Google", verifyLink:"Verify Email", finishLink:"Finish linking", cancelLink:"Cancel linking",
+    linkExpired:"Linking expired. Start again.", linkError:"Verification or linking did not complete. Check again or retry.", linkDone:"Sign-in method linked.",
     room:"Synthetic workspace", readOnly:"Read-only", revision:"Revision", refresh:"Check again", logout:"Sign out",
   },
 };
 const $ = id => document.getElementById(id);
 let language = "zh", state = "loading", notice = "", email = "", room, busy = false;
+let linkStatus, linkNotice = "", otpLink;
 const initialUrl = new URL(location.href);
+if (initialUrl.searchParams.get("link") === "failed") {
+  linkNotice = "linkError";
+  history.replaceState(null, "", "/account");
+}
 if (initialUrl.searchParams.get("signin") === "failed") {
   notice = "oauthFailed";
   history.replaceState(null, "", "/account");
@@ -133,6 +175,7 @@ function render() {
   $("retry").hidden = state !== "pending" && state !== "error";
   $("room-title").textContent = room?.title ?? "";
   $("revision").textContent = room?.revision ?? "";
+  renderLink();
   document.querySelectorAll(".panel button").forEach(button => { button.disabled = busy; });
 }
 
@@ -150,6 +193,7 @@ async function refresh() {
       state = "workspace";
     } else throw Error();
   } catch { state = "error"; }
+  await refreshLink();
   render();
 }
 
@@ -169,9 +213,9 @@ async function bootstrap(path) {
   return (await response.json()).csrf;
 }
 
-function post(path, csrf, value) {
+function post(path, csrf, value, extra = {}) {
   return fetch(path, {
-    method:"POST", headers:{"Accept":"application/json","X-Account-CSRF":csrf,"Content-Type":"application/json"},
+    method:"POST", headers:{"Accept":"application/json","X-Account-CSRF":csrf,"Content-Type":"application/json", ...extra},
     body: value === undefined ? undefined : JSON.stringify(value),
   });
 }
@@ -181,9 +225,7 @@ $("google").addEventListener("click", () => run(async () => {
   const path = "/auth/google/start";
   const response = await post(path, await bootstrap(path));
   if (!response.ok) throw Error();
-  const next = new URL((await response.json()).location);
-  if (next.origin !== "https://accounts.google.com" || next.pathname !== "/o/oauth2/v2/auth") throw Error();
-  location.assign(next.href);
+  goGoogle((await response.json()).location);
 }, "oauthFailed"));
 
 $("email-form").addEventListener("submit", event => {
@@ -218,13 +260,133 @@ $("otp-form").addEventListener("submit", event => {
 
 $("retry").addEventListener("click", () => run(refresh));
 $("logout").addEventListener("click", () => run(async () => {
-  const csrf = document.cookie.split(";").map(part => part.trim())
-    .find(part => part.startsWith("__Host-office-csrf-test="))?.split("=")[1];
+  const csrf = sessionCsrf();
   if (!csrf) throw Error();
   const response = await post("/auth/logout", csrf);
   if (response.status !== 204 && response.status !== 401) throw Error();
   await refresh();
 }));
+function sessionCsrf() {
+  return document.cookie.split(";").map(part => part.trim())
+    .find(part => part.startsWith("__Host-office-csrf-test="))?.split("=")[1];
+}
+
+function goGoogle(locationValue) {
+  const next = new URL(locationValue);
+  if (next.origin !== "https://accounts.google.com" || next.pathname !== "/o/oauth2/v2/auth") throw Error();
+  location.assign(next.href);
+}
+
+async function refreshLink() {
+  if (state !== "pending" && state !== "workspace") {
+    linkStatus = undefined;
+    otpLink = undefined;
+    return;
+  }
+  try {
+    const result = await fetch("/auth/link/status");
+    linkStatus = result.ok ? await result.json() : undefined;
+  } catch { linkStatus = undefined; }
+}
+
+function linkStep() {
+  const link = linkStatus?.link;
+  if (!link || linkStatus.providers.length !== 1) return null;
+  if (link.existing && link.incoming) return { ready: true };
+  const current = linkStatus.providers[0];
+  return link.existing ? { slot: "incoming", provider: current === "google" ? "email" : "google" } :
+    { slot: "existing", provider: current };
+}
+
+function renderLink() {
+  const step = linkStep();
+  const labels = { google:"Google", email:"Email" };
+  $("link-settings").hidden = !linkStatus || !["pending","workspace"].includes(state);
+  $("providers").textContent = linkStatus ?
+    copy[language].linkedMethods + " · " + linkStatus.providers.map(provider => labels[provider]).join(" / ") : "";
+  $("link-status").textContent = copy[language][linkNotice || (linkStatus?.expired ? "linkExpired" : "")] ?? "";
+  $("link-start").hidden = linkStatus?.providers.length !== 1 || Boolean(step);
+  $("link-active").hidden = !step;
+  $("link-step").textContent = step ? copy[language][step.ready ? "linkReady" :
+    step.slot === "existing" ? "linkExisting" : "linkIncoming"] : "";
+  $("link-google").hidden = step?.provider !== "google";
+  $("link-email-form").hidden = step?.provider !== "email";
+  $("link-otp-form").hidden = step?.provider !== "email" || otpLink?.slot !== step.slot;
+  $("link-complete").hidden = !step?.ready;
+}
+
+async function linkAction(action) {
+  if (busy) return;
+  busy = true;
+  linkNotice = "";
+  render();
+  try { await action(); }
+  catch { linkNotice = "linkError"; await refreshLink(); }
+  finally { busy = false; render(); }
+}
+
+async function linkPost(path, payload, slot) {
+  const csrf = sessionCsrf();
+  if (!csrf) throw Error();
+  const result = await post("/auth/link/" + path, csrf, payload, slot ? { "X-Account-Link-Slot":slot } : {});
+  if (!result.ok) throw Error();
+  return result;
+}
+
+$("link-start").addEventListener("click", () => linkAction(async () => {
+  await linkPost("start");
+  otpLink = undefined;
+  await refreshLink();
+}));
+
+$("link-cancel").addEventListener("click", () => linkAction(async () => {
+  await linkPost("cancel");
+  otpLink = undefined;
+  $("link-email-form").reset();
+  $("link-otp-form").reset();
+  await refreshLink();
+}));
+
+$("link-google").addEventListener("click", () => linkAction(async () => {
+  const response = await linkPost("google/start", undefined, linkStep().slot);
+  goGoogle((await response.json()).location);
+}));
+
+$("link-email-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void linkAction(async () => {
+    const address = $("link-email").value.trim();
+    const { slot } = linkStep();
+    const response = await linkPost("email/start", { email:address }, slot);
+    const { challenge } = await response.json();
+    if (typeof challenge !== "string") throw Error();
+    otpLink = { email:address, slot, challenge };
+    $("link-otp-form").reset();
+    linkNotice = "sent";
+    render();
+    $("link-otp").focus();
+  });
+});
+
+$("link-otp-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void linkAction(async () => {
+    const { email, slot, challenge } = otpLink;
+    const code = $("link-otp").value;
+    $("link-otp-form").reset();
+    await linkPost("email/verify", { email, challenge, code }, slot);
+    otpLink = undefined;
+    $("link-email-form").reset();
+    await refreshLink();
+  });
+});
+
+$("link-complete").addEventListener("click", () => linkAction(async () => {
+  await linkPost("complete");
+  linkNotice = "linkDone";
+  await refresh();
+}));
+
 document.querySelectorAll("[data-lang]").forEach(button => button.addEventListener("click", () => {
   language = button.dataset.lang;
   render();
