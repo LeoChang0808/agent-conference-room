@@ -7,6 +7,9 @@ const COOKIE = "__Host-office-account-test";
 const LOGIN_COOKIE = "__Host-office-google-test";
 const LOGIN_MS = 300_000;
 const CALLBACK = "/auth/google/callback";
+const LOGIN_ERROR = "/auth/google/error";
+const CSRF_COOKIE = "__Host-office-csrf-test";
+const loginFailed = () => reply(303, null, { Location: LOGIN_ERROR });
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 
 const ACTIVE_SESSION = `
@@ -90,9 +93,10 @@ async function logout(db, auth, request) {
     const active = await db.prepare(ACTIVE_SESSION).bind(...auth).first();
     return active ? reply(403, { error: "forbidden" }) : reply(401, { error: "unauthenticated" });
   }
-  return reply(204, null, {
-    "Set-Cookie": COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
-  });
+  const response = reply(204, null);
+  response.headers.append("Set-Cookie", cookie(COOKIE, "", 0));
+  response.headers.append("Set-Cookie", cookie(CSRF_COOKIE, "", 0, false));
+  return response;
 }
 
 const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
@@ -105,25 +109,35 @@ function cookie(name, value, seconds, httpOnly = true) {
 
 async function loginStart(request, db, provider) {
   const browser = sessionToken(request, LOGIN_COOKIE);
+  const at = Date.now();
   if (request.method === "GET") {
-    const csrf = browser ?? random();
+    if (browser) {
+      const existing = await db.prepare(`SELECT browser_hash FROM account_google_logins
+        WHERE environment = ? AND browser_hash = ? AND expires_at > ? AND session_hash IS NULL`)
+        .bind(ENVIRONMENT, await digest(browser), at).first();
+      return existing ? reply(200, { csrf: browser }) : reply(409, { error: "stale_login" });
+    }
+    const csrf = random();
+    await db.batch([
+      db.prepare("DELETE FROM account_google_logins WHERE environment = ? AND expires_at <= ?").bind(ENVIRONMENT, at),
+      db.prepare("INSERT INTO account_google_logins (environment, browser_hash, expires_at) VALUES (?, ?, ?)")
+        .bind(ENVIRONMENT, await digest(csrf), at + LOGIN_MS),
+    ]);
     return reply(200, { csrf }, { "Set-Cookie": cookie(LOGIN_COOKIE, csrf, LOGIN_MS / 1000) });
   }
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "GET, POST" });
   if (!browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
       request.headers.get("X-Account-CSRF") !== browser) return reply(403, { error: "forbidden" });
 
-  const at = Date.now();
   const state = random(), nonce = random(), verifier = random();
   const challenge = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   const prior = sessionToken(request);
   const location = provider.authorizationUrl({ state, nonce, challenge });
-  const inserted = await db.batch([
-    db.prepare("DELETE FROM account_google_logins WHERE environment = ? AND expires_at <= ?").bind(ENVIRONMENT, at),
-    db.prepare("INSERT INTO account_google_logins (environment, browser_hash, state_hash, nonce, verifier, prior_hash, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
-      .bind(ENVIRONMENT, await digest(browser), await digest(state), nonce, verifier, prior && await digest(prior), at + LOGIN_MS),
-  ]);
-  if (inserted[1].meta.changes !== 1) return reply(409, { error: "login_in_progress" });
+  const opened = await db.prepare(`UPDATE account_google_logins SET state_hash = ?, nonce = ?, verifier = ?, prior_hash = ?
+    WHERE environment = ? AND browser_hash = ? AND expires_at > ?
+      AND state_hash IS NULL AND claimed = 0 AND session_hash IS NULL`)
+    .bind(await digest(state), nonce, verifier, prior && await digest(prior), ENVIRONMENT, await digest(browser), at).run();
+  if (opened.meta.changes !== 1) return reply(409, { error: "login_in_progress" });
   return reply(303, null, { Location: location });
 }
 
@@ -134,12 +148,17 @@ async function issueLogin(db, login, identity) {
   const tokenHash = await digest(token);
   // A prior session revoked by another completed transaction cannot be reused
   // to create a second session. Account, identity and session share one batch.
-  const eligible = `NOT EXISTS (
+  const eligible = `EXISTS (
+    SELECT 1 FROM account_google_logins WHERE environment = ? AND browser_hash = ? AND state_hash = ?
+      AND expires_at > ? AND claimed = 1 AND session_hash IS NULL
+  ) AND NOT EXISTS (
     SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ? AND revoked_at IS NOT NULL
   )`;
   const existing = "SELECT account_id FROM account_identities WHERE environment = ? AND provider = 'google' AND issuer = ? AND subject = ?";
   const subject = [ENVIRONMENT, identity.issuer, identity.sub];
-  const gate = [ENVIRONMENT, login.prior_hash];
+  const prior = [ENVIRONMENT, login.prior_hash];
+  const transaction = [ENVIRONMENT, login.browser_hash, login.state_hash];
+  const gate = [...transaction, at, ...prior];
   const results = await db.batch([
     db.prepare(`INSERT INTO accounts (environment, account_id)
       SELECT ?, ? WHERE ${eligible} AND NOT EXISTS (${existing})`)
@@ -154,18 +173,21 @@ async function issueLogin(db, login, identity) {
     db.prepare(`UPDATE account_sessions SET revoked_at = ?
       WHERE environment = ? AND token_hash = ? AND revoked_at IS NULL
         AND EXISTS (SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ?)`)
-      .bind(at, ...gate, ENVIRONMENT, tokenHash),
+      .bind(at, ...prior, ENVIRONMENT, tokenHash),
+    db.prepare(`UPDATE account_google_logins SET session_hash = ?, nonce = NULL, verifier = NULL
+      WHERE environment = ? AND browser_hash = ? AND state_hash = ?
+        AND EXISTS (SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ?)`)
+      .bind(tokenHash, ...transaction, ENVIRONMENT, tokenHash),
   ]);
   return results[2].meta.changes === 1 ? { token, csrf } : null;
 }
 
 async function loginCallback(request, url, db, provider) {
-  const denied = () => reply(403, { error: "login_failed" });
   if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
   const browser = sessionToken(request, LOGIN_COOKIE);
   const state = url.searchParams.get("state"), code = url.searchParams.get("code");
   if (!browser || !OPAQUE.test(state ?? "") || !code || url.searchParams.getAll("state").length !== 1 ||
-      url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return denied();
+      url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return loginFailed();
 
   const browserHash = await digest(browser);
   const stateHash = await digest(state);
@@ -173,9 +195,9 @@ async function loginCallback(request, url, db, provider) {
   const login = await db.prepare(`UPDATE account_google_logins SET claimed = 1
     WHERE environment = ? AND browser_hash = ? AND state_hash = ? AND prior_hash IS ?
       AND expires_at > ? AND claimed = 0
-    RETURNING nonce, verifier, expires_at, prior_hash`)
+    RETURNING browser_hash, state_hash, nonce, verifier, expires_at, prior_hash`)
     .bind(ENVIRONMENT, browserHash, stateHash, old && await digest(old), Date.now()).first();
-  if (!login) return denied();
+  if (!login) return loginFailed();
 
   let issued;
   try {
@@ -183,22 +205,26 @@ async function loginCallback(request, url, db, provider) {
     try {
       identity = await provider.exchangeAndVerify({ code, verifier: login.verifier, nonce: login.nonce });
     } catch {
-      return denied();
+      return loginFailed();
     }
-    if (Date.now() >= login.expires_at) return denied();
+    if (Date.now() >= login.expires_at) return loginFailed();
     issued = await issueLogin(db, login, identity);
   } finally {
-    // Release only the transaction this callback claimed. A cleanup fault must
-    // not hide a committed session. Expired rows are also pruned on start.
-    await db.prepare("DELETE FROM account_google_logins WHERE environment = ? AND browser_hash = ? AND state_hash = ?")
-      .bind(ENVIRONMENT, browserHash, stateHash).run().catch(() => {});
+    // Failed verification permits a fresh state. Completed generations retain
+    // their committed session hash until their original expiry.
+    if (!issued) {
+      await db.prepare(`UPDATE account_google_logins
+        SET state_hash = NULL, nonce = NULL, verifier = NULL, prior_hash = NULL, claimed = 0
+        WHERE environment = ? AND browser_hash = ? AND state_hash = ? AND session_hash IS NULL`)
+        .bind(ENVIRONMENT, browserHash, stateHash).run().catch(() => {});
+    }
   }
-  if (!issued) return denied();
+  if (!issued) return loginFailed();
   const response = reply(303, null, { Location: "/api/workspace" });
   response.headers.append("Set-Cookie", cookie(COOKIE, issued.token, 43_200));
   response.headers.append("Set-Cookie", cookie(LOGIN_COOKIE, "", 0));
   // Expose logout CSRF through a same-origin-only cookie, separate from the session.
-  response.headers.append("Set-Cookie", cookie("__Host-office-csrf-test", issued.csrf, 43_200, false));
+  response.headers.append("Set-Cookie", cookie(CSRF_COOKIE, issued.csrf, 43_200, false));
   return response;
 }
 
@@ -210,6 +236,9 @@ export function createAccountWorker({ transport } = {}) {
       return reply(404, { error: "not_found" });
     }
 
+    if (url.pathname === LOGIN_ERROR) {
+      return reply(403, { error: "login_failed" });
+    }
     if (url.pathname === "/auth/google/start" || url.pathname === CALLBACK) {
       if (!env.ACCOUNT_GOOGLE_CLIENT_ID || !env.ACCOUNT_GOOGLE_CLIENT_SECRET) return reply(404, { error: "not_found" });
       try {
@@ -220,7 +249,7 @@ export function createAccountWorker({ transport } = {}) {
         return await (url.pathname === CALLBACK ?
           loginCallback(request, url, env.ACCOUNT_DB, provider) : loginStart(request, env.ACCOUNT_DB, provider));
       } catch {
-        return reply(503, { error: "unavailable" });
+        return url.pathname === CALLBACK ? loginFailed() : reply(503, { error: "unavailable" });
       }
     }
 

@@ -72,19 +72,30 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   const call = (route, headers = {}, method = "GET", worker = entry) =>
     worker.fetch(origin + route, { method, headers, redirect: "manual" });
   const firstCookie = response => response.headers.getSetCookie()[0]?.split(";")[0];
+  const start = (browser, csrf) => call(path, { Cookie: browser, Origin: origin, "X-Account-CSRF": csrf }, "POST");
   async function open(prior = "") {
     const initial = await call(path, { Cookie: prior });
     assert.equal(initial.status, 200);
     const { csrf } = await initial.json();
     const browser = [firstCookie(initial), prior].filter(Boolean).join("; ");
     assert.match(initial.headers.getSetCookie()[0], /Secure; HttpOnly; SameSite=Lax/);
-    const started = await call(path, { Cookie: browser, Origin: origin, "X-Account-CSRF": csrf }, "POST");
+    const starts = await Promise.all([start(browser, csrf), start(browser, csrf)]);
+    assert.deepEqual(starts.map(r => r.status).sort(), [303, 409]);
+    const started = starts.find(r => r.status === 303);
     assert.equal(started.status, 303);
     assert.equal(started.headers.get("Cache-Control"), "no-store");
     const params = new URL(started.headers.get("Location")).searchParams;
     const callback = (subject, { state = params.get("state"), nonce = params.get("nonce") } = {}) =>
       "/auth/google/callback?" + new URLSearchParams({ state, code: [subject, nonce, params.get("code_challenge")].join(".") });
     return { browser, callback, csrf };
+  }
+  async function failed(response) {
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.get("Location"), "/auth/google/error");
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    assert.equal(await response.text(), "");
   }
   const count = async table => (await db.prepare("SELECT COUNT(*) AS n FROM " + table).first()).n;
 
@@ -97,6 +108,11 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal(result.headers.get("Cache-Control"), "no-store");
     assert.match(result.headers.getSetCookie()[0], /Secure; HttpOnly; SameSite=Lax/);
     const old = firstCookie(result);
+    assert.equal((await start(a.browser, a.csrf)).status, 409);
+    assert.equal((await call(path, { Cookie: a.browser })).status, 409);
+    await failed(await call(a.callback("known"), { Cookie: a.browser }));
+    assert.equal(await count("account_sessions"), 1);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_google_logins WHERE claimed = 1 AND session_hash IS NOT NULL AND verifier IS NULL").first()).n, 1);
     assert.equal((await (await call("/api/workspace", { Cookie: old })).json()).revision, 5);
 
     const repeat = await open(old);
@@ -105,6 +121,13 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal((await call("/api/workspace", { Cookie: old })).status, 401);
     activeCookie = firstCookie(rotated);
     assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_sessions WHERE revoked_at IS NULL").first()).n, 1);
+    assert.equal((await start(repeat.browser, repeat.csrf)).status, 409);
+    await db.prepare("UPDATE account_google_logins SET expires_at = 1 WHERE session_hash IS NOT NULL").run();
+    assert.equal((await call(path, { Cookie: activeCookie })).status, 200);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM account_google_logins WHERE session_hash IS NOT NULL").first()).n, 0);
+    assert.equal((await start(repeat.browser, repeat.csrf)).status, 409);
+    await failed(await call(repeat.callback("known"), { Cookie: repeat.browser }));
 
     const b = await open();
     const pending = await call(b.callback("pending"), { Cookie: b.browser });
@@ -122,18 +145,19 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
       Cookie: a.browser, Origin: origin, "X-Account-CSRF": a.csrf,
     }, "POST")).status, 409);
     assert.equal((await call(path, { Cookie: a.browser, "X-Account-CSRF": a.csrf }, "POST")).status, 403);
-    assert.equal((await call(a.callback("known"), { Cookie: other.browser })).status, 403);
-    assert.equal((await call(a.callback("known", { state: "z".repeat(43) }), { Cookie: a.browser })).status, 403);
+    await failed(await call(a.callback("known"), { Cookie: other.browser }));
+    await failed(await call(a.callback("known", { state: "z".repeat(43) }), { Cookie: a.browser }));
     assert.equal((await call(a.callback("known"), { Cookie: a.browser }, "GET", await mf.getWorker("foreign"))).status, 404);
-    assert.equal((await call(a.callback("known", { nonce: "bad" }), { Cookie: a.browser })).status, 403);
-    assert.equal((await call(a.callback("known"), { Cookie: a.browser })).status, 403);
+    await failed(await call(a.callback("known", { nonce: "bad" }), { Cookie: a.browser }));
+    await failed(await call(a.callback("known"), { Cookie: a.browser }));
+    assert.equal((await start(a.browser, a.csrf)).status, 303);
     await db.prepare("UPDATE account_google_logins SET expires_at = 1").run();
-    assert.equal((await call(other.callback("known"), { Cookie: other.browser })).status, 403);
+    await failed(await call(other.callback("known"), { Cookie: other.browser }));
     assert.equal(await count("account_sessions"), before);
 
     const race = await open();
     const responses = await Promise.all([1, 2].map(() => call(race.callback("known"), { Cookie: race.browser })));
-    assert.deepEqual(responses.map(r => r.status).sort(), [303, 403]);
+    assert.deepEqual(responses.map(r => r.headers.get("Location")).sort(), ["/api/workspace", "/auth/google/error"]);
     assert.equal(await count("account_sessions"), before + 1);
   });
 
@@ -143,8 +167,10 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
       BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`).run();
     const before = [await count("accounts"), await count("account_identities"), await count("account_sessions")];
     const result = await call(a.callback("unknown"), { Cookie: a.browser });
-    assert.equal(result.status, 503);
-    assert.deepEqual(result.headers.getSetCookie(), []);
+    await failed(result);
+    const failurePage = await call(result.headers.get("Location"));
+    assert.equal(failurePage.status, 403);
+    assert.deepEqual(await failurePage.json(), { error: "login_failed" });
     assert.equal((await call("/api/workspace", { Cookie: activeCookie })).status, 200);
     assert.deepEqual([await count("accounts"), await count("account_identities"), await count("account_sessions")], before);
   });

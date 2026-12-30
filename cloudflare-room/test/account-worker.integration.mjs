@@ -144,8 +144,10 @@ test("standalone Account Worker with local D1", async t => {
     const attempts = await Promise.all([logout("first"), logout("first")]);
     assert.deepEqual(attempts.map(r => r.status).sort(), [204, 401]);
     const response = attempts.find(r => r.status === 204);
-    assert.equal(response.headers.get("Set-Cookie"),
-      cookie + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+    assert.deepEqual(response.headers.getSetCookie(), [
+      cookie + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+      "__Host-office-csrf-test=; Path=/; Max-Age=0; Secure; SameSite=Lax",
+    ]);
     assert.equal(response.headers.get("Cache-Control"), "no-store");
     await expect(await fetch("/api/workspace", "first"), 401, { error: "unauthenticated" });
     await expect(await fetch("/api/workspace", "second"), 200, visible);
