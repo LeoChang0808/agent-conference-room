@@ -41,6 +41,7 @@ test("configured Account Test entry with local D1 and intercepted Google outboun
     ACCOUNT_GOOGLE_CLIENT_ID: clientId, ACCOUNT_GOOGLE_CLIENT_SECRET: secret,
     ACCOUNT_LINK_ENABLED: "1", ACCOUNT_EMAIL_FIXTURE_KEY: "x".repeat(43),
     ACCOUNT_LOGIN_ADMISSION_LIMIT: "100",
+    ACCOUNT_PENDING_STOCK_LIMIT: "100", ACCOUNT_PENDING_WINDOW_LIMIT: "100", ACCOUNT_PENDING_WINDOW_SECONDS: "3600",
   };
   const worker = (name, vars, db = true) => ({
     name, rootPath, script, modules: true, compatibilityDate: "2026-12-30",
@@ -65,7 +66,7 @@ test("configured Account Test entry with local D1 and intercepted Google outboun
   t.after(() => mf.dispose());
   const configured = await mf.getWorker("configured");
   const db = await mf.getD1Database("ACCOUNT_DB", "configured");
-  for (const migration of ["0001_account_workspace.sql", "0002_google_login.sql", "0007_login_admission.sql"]) {
+  for (const migration of ["0001_account_workspace.sql", "0002_google_login.sql", "0007_login_admission.sql", "0008_pending_quota.sql"]) {
     const text = await readFile(new URL("../migrations/account/" + migration, import.meta.url), "utf8");
     await db.batch(text.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   }

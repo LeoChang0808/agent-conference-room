@@ -14,16 +14,26 @@
 
 已知缺口：只有全域限額，單一攻擊者可占滿窗口，讓其他人 5 分鐘內無法登入。依來源限額需要核准的可信 ingress 識別，不採用任意請求 header。匿名 GET 與合法 cookie 的唯讀查詢、callback 對已簽名值的查詢不受限額。
 
-## 僅設計：pending 帳號原子配額（待 Dot 確認）
+## 已實作：pending 帳號原子配額
 
-目的：有效的 Google subject 不能無限建立沒有 membership 的帳號。
+有效的 Google subject 不能無限建立沒有 membership 的帳號。建帳號只發生在 `src/account-session-write.mjs` 的那一個 D1 batch。
 
-- **新表** `account_pending (environment, account_id, created_at, expires_at)`，只列尚無 membership 的帳號。
-- **配額**：同時存在的 pending 數上限（`ACCOUNT_PENDING_LIMIT`），以及每個窗口的新建數上限。兩者都要明確設定，沒設就不建新帳號。
-- **原子性**：在 `issueLogin` 既有的同一個 batch 內，`INSERT INTO accounts` 的 `WHERE` 加上「pending 有效筆數 < 上限」；`account_pending` 以新 account 存在為條件寫入。identity 與 session 本來就以 account 存在為條件，所以超額時三者都不會寫入，login row 照現有失敗路徑重置。
-- **既有帳號**：identity 已存在時不經配額，仍受登入限額約束。
-- **核准**：授予 membership 的同一個 batch 刪除 pending 列，釋出名額。
-- **過期清理**：只在有新帳號被接納時順帶清理。以永久歷史紀錄證明從未有任何 membership（含已撤銷）且帳號未撤銷為條件，而非只查 active membership，依序刪除 session、link 相關列、identity、account、pending，全部在一個 batch。實際刪除仍未核准，現階段只設計，不在 Worker 啟用。曾有 membership 或已撤銷的帳號不自動刪除，避免撤銷後同一 subject 重新建立。
-- **回應**：超額與其他登入失敗看起來相同，不透露帳號是否存在。
+- **存量上限** `ACCOUNT_PENDING_STOCK_LIMIT`：直接數 `accounts` 中未撤銷、且從未有任何 membership 列的帳號。新表之前建立、沒被追蹤的帳號一樣計入。撤銷過的 membership 也算「曾有」。
+- **窗口上限** `ACCOUNT_PENDING_WINDOW_LIMIT` 與 `ACCOUNT_PENDING_WINDOW_SECONDS`：數 `account_creations` ledger。核准、撤銷或日後清理都不刪 ledger，不會提前釋放。
+- **顯式設定**：configured Test 三者缺一或格式錯誤，就不建任何新帳號。僅本機 fixture 有預設值（1000、1000、86400）。
+- **原子性**：account、ledger、identity、session 在同一個 batch；超額或任何一句失敗時全部不寫，既有 session 不受影響。
+- **既有身分**：不占配額，仍受 login admission 限制。已撤銷帳號的 identity 保留，所以不能重新建立，也拿不到 session。
+- **競態**：同一個新 identity 的兩次登入只建一個帳號、記一筆 ledger。
+- **回應**：超額與其他登入失敗相同。換碼仍會發生，次數受 login admission 限制。
+- **部署前置**：先套用 migration `0008_pending_quota.sql`。沒套用時所有登入都失敗，既有身分也是。
 
-待決定：上限值、pending 保存期限、撤銷帳號的保留政策、是否需要依 subject 的冷卻時間。
+沒有自動核准。上限數值待核准。
+
+## 僅設計：retention（沒有任何刪除程式）
+
+- **永久保留**：任何曾有 membership（含已撤銷）的帳號，以及任何 `revoked_at` 非空的帳號。不能只查有效 membership。
+- **前提**：目前以 membership 列是否存在判斷「曾有」。撤銷必須是寫 `revoked_at`，不能刪列。若日後有刪列的路徑，要先加永久標記，才能啟用任何帳號清理。
+- **可清理對象**：只有未撤銷、從無 membership、且超過待核准保存期限的帳號。刪除順序為 session、link 相關列、identity、account，全部在一個 batch，條件在刪除當下重新檢查。
+- **ledger**：只能刪除早於目前窗口的列；若窗口可能調長，保留期要取允許的最大值。
+
+待決定：上限值、窗口長度、pending 保存期限、撤銷帳號的保留政策、是否需要依 subject 的冷卻時間。

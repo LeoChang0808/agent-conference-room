@@ -5,6 +5,7 @@ import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogle
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider, isGoogleAuthorizationCode } from "./account-google-oidc.mjs";
 import { LOGIN_MS, ensureLoginGeneration, isLiveBootstrap, issueBootstrap, loginLimit, openLoginState, readBootstrap } from "./account-login-admission.mjs";
+import { pendingPolicy, writeLoginSession } from "./account-session-write.mjs";
 
 // Standalone Account runtime, currently enabled only by the local fixture.
 const ENVIRONMENT = "test";
@@ -162,49 +163,18 @@ async function loginStart(request, env, provider, profile) {
   return reply(303, null, { Location: location });
 }
 
-async function issueLogin(db, login, identity) {
-  const at = Date.now();
-  const accountId = crypto.randomUUID();
+async function issueLogin(db, login, identity, policy) {
   const token = random(), csrf = random();
-  const tokenHash = await digest(token);
-  // A prior session revoked by another completed transaction cannot be reused
-  // to create a second session. Account, identity and session share one batch.
-  const eligible = `EXISTS (
-    SELECT 1 FROM account_google_logins WHERE environment = ? AND browser_hash = ? AND state_hash = ?
-      AND expires_at > ? AND claimed = 1 AND session_hash IS NULL
-  ) AND NOT EXISTS (
-    SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ? AND revoked_at IS NOT NULL
-  )`;
-  const existing = "SELECT account_id FROM account_identities WHERE environment = ? AND provider = ? AND issuer = ? AND subject = ?";
-  const subject = [ENVIRONMENT, identity.provider ?? "google", identity.issuer, identity.sub];
-  const prior = [ENVIRONMENT, login.prior_hash];
-  const transaction = [ENVIRONMENT, login.browser_hash, login.state_hash];
-  const gate = [...transaction, at, ...prior];
-  const results = await db.batch([
-    db.prepare(`INSERT INTO accounts (environment, account_id)
-      SELECT ?, ? WHERE ${eligible} AND NOT EXISTS (${existing})`)
-      .bind(ENVIRONMENT, accountId, ...gate, ...subject),
-    db.prepare(`INSERT INTO account_identities (environment, provider, issuer, subject, account_id)
-      SELECT ?, ?, ?, ?, account_id FROM accounts WHERE environment = ? AND account_id = ?`)
-      .bind(...subject, ENVIRONMENT, accountId),
-    db.prepare(`INSERT INTO account_sessions (environment, token_hash, account_id, csrf_hash, expires_at, idle_expires_at)
-      SELECT ?, ?, a.account_id, ?, ?, ? FROM accounts AS a
-      WHERE a.environment = ? AND a.revoked_at IS NULL AND a.account_id = (${existing}) AND ${eligible}`)
-      .bind(ENVIRONMENT, tokenHash, await digest(csrf), at + 43_200_000, at + 1_800_000, ENVIRONMENT, ...subject, ...gate),
-    db.prepare(`UPDATE account_sessions SET revoked_at = ?
-      WHERE environment = ? AND token_hash = ? AND revoked_at IS NULL
-        AND EXISTS (SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ?)`)
-      .bind(at, ...prior, ENVIRONMENT, tokenHash),
-    db.prepare(`UPDATE account_google_logins SET session_hash = ?, nonce = NULL, verifier = NULL
-      WHERE environment = ? AND browser_hash = ? AND state_hash = ?
-        AND EXISTS (SELECT 1 FROM account_sessions WHERE environment = ? AND token_hash = ?)`)
-      .bind(tokenHash, ...transaction, ENVIRONMENT, tokenHash),
-  ]);
-  return results[2].meta.changes === 1 ? { token, csrf } : null;
+  const written = await writeLoginSession(db, {
+    environment: ENVIRONMENT, accountId: crypto.randomUUID(), identity, login, policy,
+    tokenHash: await digest(token), csrfHash: await digest(csrf), at: Date.now(),
+  });
+  return written ? { token, csrf } : null;
 }
 
-async function loginCallback(request, url, env, provider, origin) {
+async function loginCallback(request, url, env, provider, profile) {
   const db = env.ACCOUNT_DB;
+  const { origin } = profile;
   if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
   const html = wantsHtml(request);
   const fail = () => html ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed();
@@ -234,7 +204,7 @@ async function loginCallback(request, url, env, provider, origin) {
       return fail();
     }
     if (Date.now() >= login.expires_at) return fail();
-    issued = await issueLogin(db, login, identity);
+    issued = await issueLogin(db, login, identity, pendingPolicy(env, profile.fixture));
   } finally {
     // Failed verification permits a fresh state. Completed generations retain
     // their committed session hash until their original expiry.
@@ -282,7 +252,8 @@ async function emailLogin(request, env, deliver, verify, profile) {
     if (!login) return denied();
     let issued;
     try {
-      issued = await issueLogin(db, login, { provider: "email", issuer: "email", sub: email });
+      issued = await issueLogin(db, login, { provider: "email", issuer: "email", sub: email },
+        pendingPolicy(env, profile.fixture));
       return issued ? loggedIn(issued, "/api/workspace", request.headers.get("Accept") === "application/json") : denied();
     } finally {
       if (!issued) {
@@ -519,7 +490,7 @@ function accountWorker(resolveProfile, { transport, deliverEmail } = {}) {
           redirectUri: profile.origin + CALLBACK, transport: profile.fixture ? transport : undefined,
         });
         return await (url.pathname === CALLBACK ?
-          loginCallback(request, url, env, provider, profile.origin) : loginStart(request, env, provider, profile));
+          loginCallback(request, url, env, provider, profile) : loginStart(request, env, provider, profile));
       } catch {
         return url.pathname === CALLBACK ?
           (wantsHtml(request) ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed()) :

@@ -66,7 +66,7 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("ACCOUNT_DB", "account");
   const entry = await mf.getWorker("account");
-  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql", "0006_email_link_reauth.sql", "0007_login_admission.sql"]) {
+  for (const file of ["0001_account_workspace.sql", "0002_google_login.sql", "0003_email_login.sql", "0004_account_link.sql", "0005_google_link_reauth.sql", "0006_email_link_reauth.sql", "0007_login_admission.sql", "0008_pending_quota.sql"]) {
     const migration = await readFile(new URL("../migrations/account/" + file, import.meta.url), "utf8");
     await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   }
