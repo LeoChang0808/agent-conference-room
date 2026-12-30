@@ -116,7 +116,7 @@ test("each office role is read-only and guessing rooms or forging role cannot au
     denies(() => model.readWorkspace(sessionId, other.officeId, room.roomId, { role: "owner" }), "E_FORBIDDEN", 403);
     denies(() => read(sessionId, { ...room, roomId: "syn-missing" }), "E_FORBIDDEN", 403);
   }
-  assert.deepEqual(Object.keys(model).sort(), ["readWorkspace", "signIn", "signOut"]);
+  assert.deepEqual(Object.keys(model).sort(), ["beginLink", "completeLink", "readWorkspace", "signIn", "signOut"]);
   setup.setMembership(accountId, room.officeId, null);
   denies(() => read(sessionId), "E_FORBIDDEN", 403);
 });

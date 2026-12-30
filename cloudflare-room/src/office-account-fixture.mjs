@@ -34,17 +34,32 @@ function identityKey(result) {
   throw new TypeError("Expected a trusted synthetic identity");
 }
 
+function validLinkSettings(linking) {
+  try {
+    const url = new URL(linking.origin);
+    return url.origin === linking.origin && url.protocol === "https:" && url.hostname.endsWith(".invalid") &&
+      Number.isSafeInteger(linking.ttlMs) && linking.ttlMs > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function createOfficeAccountFixture({
-  environment, now, idleMs, maxSessionMs, proofMs, enabled = false,
+  environment, now, idleMs, maxSessionMs, proofMs, enabled = false, linking,
 } = {}) {
   if (!["test", "production"].includes(environment) || typeof now !== "function" ||
       !Number.isSafeInteger(idleMs) || idleMs < 1 ||
       !Number.isSafeInteger(maxSessionMs) || maxSessionMs < idleMs ||
-      !Number.isSafeInteger(proofMs) || proofMs < 1) {
+      !Number.isSafeInteger(proofMs) || proofMs < 1 ||
+      (linking !== undefined && !validLinkSettings(linking))) {
     throw new TypeError("Explicit environment, clock and session/proof limits required");
   }
 
+  const linkOrigin = linking?.origin;
+  const linkMs = linking?.ttlMs ?? 0;
   const proofs = new WeakMap();
+  const linkTransactions = new WeakMap();
+  const linkProofs = new WeakMap();
   const identities = new Map();
   const accounts = new Map();
   const memberships = new Map();
@@ -66,7 +81,7 @@ export function createOfficeAccountFixture({
     } catch {
       unavailable();
     }
-    if (!Number.isSafeInteger(at) || at < lastTime || at > Number.MAX_SAFE_INTEGER - Math.max(maxSessionMs, proofMs)) {
+    if (!Number.isSafeInteger(at) || at < lastTime || at > Number.MAX_SAFE_INTEGER - Math.max(maxSessionMs, proofMs, linkMs)) {
       unavailable();
     }
     lastTime = at;
@@ -77,10 +92,24 @@ export function createOfficeAccountFixture({
     if (typeof sessionId !== "string" || !sessionId.startsWith(sessionPrefix) ||
         sessionId.length !== sessionPrefix.length + 36) unauthenticated();
     const digest = hash(sessionId);
+    return { digest, session: currentSession(digest, at) };
+  }
+
+  function currentSession(digest, at) {
     const session = sessions.get(digest);
     if (!session || at >= session.expiresAt || at - session.lastUsedAt >= idleMs ||
         accounts.get(session.accountId)?.revoked !== false) unauthenticated();
-    return { digest, session };
+    return session;
+  }
+
+  function freshSession(accountId, at, expiresAt) {
+    const sessionId = sessionPrefix + randomUUID();
+    const csrf = linkOrigin ? randomUUID() : null;
+    return {
+      digest: hash(sessionId),
+      record: { accountId, lastUsedAt: at, expiresAt, csrf },
+      result: { accountId, sessionId, expiresAt },
+    };
   }
 
   function signIn(proof, replaceSessionId) {
@@ -98,15 +127,14 @@ export function createOfficeAccountFixture({
     if (previous && previous.session.accountId !== existing) unauthenticated();
 
     const accountId = existing ?? "account-syn-" + randomUUID();
-    const sessionId = sessionPrefix + randomUUID();
-    const expiresAt = previous?.session.expiresAt ?? at + maxSessionMs;
+    const next = freshSession(accountId, at, previous?.session.expiresAt ?? at + maxSessionMs);
     if (!existing) {
       identities.set(identity, accountId);
       accounts.set(accountId, { revoked: false });
     }
-    sessions.set(hash(sessionId), { accountId, lastUsedAt: at, expiresAt });
+    sessions.set(next.digest, next.record);
     if (previous) sessions.delete(previous.digest);
-    return { accountId, sessionId, expiresAt };
+    return next.result;
   }
 
   function readWorkspace(sessionId, officeId, roomId) {
@@ -128,16 +156,81 @@ export function createOfficeAccountFixture({
     sessions.delete(activeSession(sessionId, time()).digest);
   }
 
+  function linkSession(sessionId, request) {
+    requireEnabled();
+    const { origin, csrf } = request ?? {};
+    const at = time();
+    const { digest, session } = activeSession(sessionId, at);
+    if (!linkOrigin || origin !== linkOrigin || typeof csrf !== "string" || csrf !== session.csrf) deny();
+    return { digest, session, at };
+  }
+
+  function liveLink(handle, at) {
+    const link = linkTransactions.get(handle);
+    if (!link || at >= link.expiresAt) deny();
+    return link;
+  }
+
+  function beginLink(sessionId, request) {
+    const { digest, session, at } = linkSession(sessionId, request);
+    const handle = Object.freeze(Object.create(null));
+    linkTransactions.set(handle, { digest, accountId: session.accountId, expiresAt: at + linkMs });
+    return handle;
+  }
+
+  function completeLink(sessionId, request, handle, existingProof, newProof) {
+    const { digest, session, at } = linkSession(sessionId, request);
+    const link = liveLink(handle, at);
+    if (link.digest !== digest || link.accountId !== session.accountId) deny();
+
+    const existing = linkProofs.get(existingProof);
+    const incoming = linkProofs.get(newProof);
+    if (existing?.link !== link || incoming?.link !== link ||
+        at >= existing.expiresAt || at >= incoming.expiresAt ||
+        existing.provider === incoming.provider ||
+        identities.get(existing.identity) !== link.accountId ||
+        identities.has(incoming.identity)) deny();
+
+    const next = freshSession(link.accountId, at, session.expiresAt);
+    // No yielding or external calls during the in-memory commit.
+    linkTransactions.delete(handle);
+    linkProofs.delete(existingProof);
+    linkProofs.delete(newProof);
+    identities.set(incoming.identity, link.accountId);
+    sessions.set(next.digest, next.record);
+    sessions.delete(digest);
+    return next.result;
+  }
+
   const setup = Object.freeze({
     // Mint one-use opaque capabilities from already trusted synthetic results.
     // The model's signIn accepts only capabilities minted by this fixture.
     trustIdentity(result) {
-      if (result?.synthetic !== true || result.environment !== environment) {
+      if (result?.synthetic !== true || result.environment !== environment ||
+          (result.purpose !== undefined && result.purpose !== "login")) {
         throw new TypeError("Expected an environment-bound synthetic identity");
       }
       const identity = identityKey(result);
       const proof = Object.freeze(Object.create(null));
       proofs.set(proof, { identity, expiresAt: time() + proofMs });
+      return proof;
+    },
+    // Test harness stands in for the session-bound CSRF cookie and the two
+    // fresh reauthentication providers. These controls are outside the model.
+    linkCsrf(sessionId) {
+      return activeSession(sessionId, time()).session.csrf;
+    },
+    trustLinkIdentity(handle, result) {
+      requireEnabled();
+      if (result?.synthetic !== true || result.environment !== environment || result.purpose !== "link") {
+        throw new TypeError("Expected an environment-bound synthetic link proof");
+      }
+      const identity = identityKey(result);
+      const at = time();
+      const link = liveLink(handle, at);
+      if (currentSession(link.digest, at).accountId !== link.accountId) deny();
+      const proof = Object.freeze(Object.create(null));
+      linkProofs.set(proof, { link, identity, provider: result.provider, expiresAt: at + proofMs });
       return proof;
     },
     seedRoom({ officeId, roomId, title, status, revision, synthetic }) {
@@ -168,5 +261,5 @@ export function createOfficeAccountFixture({
     },
   });
 
-  return Object.freeze({ setup, model: Object.freeze({ signIn, signOut, readWorkspace }) });
+  return Object.freeze({ setup, model: Object.freeze({ signIn, signOut, readWorkspace, beginLink, completeLink }) });
 }
