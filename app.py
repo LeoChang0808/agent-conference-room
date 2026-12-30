@@ -7,6 +7,7 @@ from pathlib import Path
 from connections import states, start_login, call_claude
 from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
+import summary
 
 AGENTS = ("GPT", "Claude", "Grok")
 PHASES = ("proposal", "review", "revision")
@@ -169,7 +170,17 @@ class Store:
 
 def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details):
     token=secrets.token_urlsafe(32)
-    html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text())
+    notebook=summary.Notebook(store.path.with_name(store.path.stem+".summaries.json"))
+    cloud_snapshot={"ref":None,"data":None}
+    def summary_scope(d):
+        source,ref=d.get("source"),d.get("ref")
+        if not isinstance(ref,str): raise ValueError("議題未選擇")
+        if source=="local": snap=summary.snapshot(store.get(ref),"local")
+        elif source=="cloud" and cloud_snapshot["ref"]==ref and cloud_snapshot["data"]:
+            snap=summary.snapshot(cloud_snapshot["data"],"cloud")
+        else: raise ValueError("議題或雲端快照不符，請重新讀取")
+        return source+":"+ref,snap
+    html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text())
     for key in ("dot","duet","grok"):
         placeholder="__AVATAR_"+key.upper()+"__"
         for occurrence in ("seat", "connection"):
@@ -205,7 +216,12 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                 origin=self.headers.get("Origin")
                 if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") or (origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}")):
                     return self.respond(403,{"error":"Origin not allowed"})
-                return self.respond(200,cloud_status_reader() if self.path=="/cloud-status" else cloud_details_reader())
+                if self.path=="/cloud-status": return self.respond(200,cloud_status_reader())
+                details=cloud_details_reader()
+                with store.lock:
+                    ref=summary.cloud_ref(details)
+                    cloud_snapshot.update(ref=ref,data=details if ref else None)
+                return self.respond(200,{**details,"summary_ref":ref})
             with store.lock:
                 if self.path=="/rooms":
                     return self.respond(200,list(store.rooms.values()))
@@ -216,13 +232,26 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
             if not self.check_host() or self.headers.get("X-Room-Token")!=token:
                 return self.respond(403,{"error":"Local session required"})
             origin=self.headers.get("Origin")
-            if origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}"):
+            if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") or (origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}")):
                 return self.respond(403,{"error":"Origin not allowed"})
             try:
                 length=int(self.headers.get("Content-Length",0))
                 if not 0<length<=MAX_HTTP: raise ValueError("資料過大或無效")
                 d=json.loads(self.rfile.read(length))
                 with store.lock:
+                    if self.path in ("/summary/read","/summary/write","/summary/export","/summary/followup"):
+                        key,snap=summary_scope(d)
+                        record=notebook.read(key)
+                        if self.path=="/summary/write":
+                            record=notebook.write(key,d.get("kind"),d.get("text"))
+                        report=summary.report(snap,record)
+                        if self.path=="/summary/export": return self.respond(200,{"markdown":summary.markdown(report)})
+                        if self.path=="/summary/followup":
+                            if d.get("confirm") is not True: raise ValueError("請確認只建立本機議題，不自動外傳")
+                            title,context=summary.followup_context(report,d.get("note_id"))
+                            room=new_room(title,context);store.rooms[room["id"]]=room;store.save()
+                            return self.respond(200,room)
+                        return self.respond(200,report)
                     if self.path=="/oauth/start":
                         if d.get("confirm") is not True: raise ValueError("請確認啟動官方登入流程")
                         return self.respond(200,start_login(d["agent"],store.path.parent))
