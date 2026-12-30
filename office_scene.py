@@ -124,7 +124,7 @@ class Office:
         for i in range(13):
             x=20+i*99
             self.add(f'<path d="M{x} 805L{x+560} 490" opacity=".30"/>')
-        self.add('</g><text x="28" y="29" fill="#7e9bb6" font-size="11" font-weight="650" letter-spacing="2.8">ROUND TABLE / WORKSPACE 01</text><text x="1133" y="29" text-anchor="end" fill="#7e9bb6" font-size="11" letter-spacing="1.6">ISOMETRIC OFFICE</text>')
+        self.add('</g>')
     def architecture(self):
         self.poly([(0,-.1,-15),(W+.4,-.1,-15),(W+.4,D+.55,-15),(-.2,D+.55,-15)],"#000814",extra='opacity=".85" filter="url(#roomSoft)"')
         self.box(0,0,W,D,-17,17,"#b78251","#8e5633","#684731","#573e35")
@@ -427,9 +427,9 @@ class Office:
         self.box(x+.15,y+.14,1.0,.80,80,4,"#8196a5","#43566a","#34475a")
         self.pot(x+.65,y+.43,.45,z=84)
     def finish(self):
-        # Floor-front trim and decorative lower legend, not a state display.
-        self.add('<g transform="translate(32 757)"><rect width="226" height="33" rx="6" fill="#0c1d30" stroke="#30445a"/><circle cx="14" cy="11" r="3" fill="#e781a3"/><text x="24" y="14.7" fill="#b8cada" font-size="9">DOT</text><circle cx="70" cy="11" r="3" fill="#d98a65"/><text x="80" y="14.7" fill="#b8cada" font-size="9">DUET</text><circle cx="141" cy="11" r="3" fill="#a5b5d9"/><text x="151" y="14.7" fill="#b8cada" font-size="9">GROK</text><text x="14" y="26" fill="#7389a3" font-size="8">PHASE ANIMATION · NOT PRESENCE</text></g>')
-        self.add('<text x="1128" y="771" text-anchor="end" fill="#93b0c4" font-size="11" letter-spacing="1.4" font-weight="600">VIRTUAL CONFERENCE · <tspan id="scene-source">LOCAL SESSION</tspan></text></svg>')
+        # The status board and avatar labels carry the actual state; the
+        # scene corners intentionally remain clean.
+        self.add('</svg>')
     def render(self):
         self.start();self.architecture()
         # Depth ordering: back fixtures, stations, left dining/conference, then front lounge.

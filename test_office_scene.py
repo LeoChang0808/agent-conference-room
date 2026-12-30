@@ -62,7 +62,7 @@ class OfficeTests(unittest.TestCase):
                 self.assertNotIn('fill="#f7f1e8"',badge)
                 self.assertNotIn('fill="#11141a"',badge)
                 self.assertEqual(avatar_badge(key,"seat"),avatar_badge(key,"connection"))
-        self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids);self.assertIn("agent-characters",ids)
+        self.assertIn("svg-stage",ids);self.assertNotIn("scene-source",ids);self.assertIn("agent-characters",ids)
         self.assertEqual(len({r[0] for r in AGENT_ROUTES.values()}),3);self.assertEqual(len({r[-1] for r in AGENT_ROUTES.values()}),3)
         self.assertEqual(len({r[-1] for r in LOUNGE_ROUTES.values()}),3)
         for x,y in (r[-1] for r in LOUNGE_ROUTES.values()):
@@ -89,7 +89,7 @@ class OfficeTests(unittest.TestCase):
             try:
                 with urllib.request.urlopen(base+"/") as r:
                     html=r.read().decode()
-                    self.assertIn("ISOMETRIC OFFICE",html);self.assertIn("Cloudflare 測試",html)
+                    self.assertNotIn("ISOMETRIC OFFICE",html);self.assertNotIn("ROUND TABLE / WORKSPACE 01",html);self.assertNotIn("VIRTUAL CONFERENCE ·",html);self.assertNotIn("PHASE ANIMATION · NOT PRESENCE",html);self.assertIn("Cloudflare 測試",html)
                     self.assertNotIn("__OFFICE_SCENE__",html);self.assertNotIn("__OFFICE_MOTION__",html)
                     self.assertIn("officeMotion.setPhase(valid?(d.open?d.phase:\"idle\"):null)",html)
                     self.assertIn("officeMotion.setPhase(room?.phase||\"idle\")",html)
