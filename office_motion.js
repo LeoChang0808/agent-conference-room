@@ -257,79 +257,51 @@
   function createAvatarBubble(svg,items,raf,cancel){
     const scene=svg.parentElement,doc=svg.ownerDocument;
     const bubble=scene.querySelector(".avatar-bubble");
-    const windowFrame=svg.querySelector(".office-window-bounds");
     const name=bubble.querySelector("span"),dot=bubble.querySelector(".scene-status");
-    const hits=new Map(items.map(({trigger})=>[trigger,trigger.querySelector(".avatar-hit")]));
+    const portraits=new Map(items.map(({trigger,track})=>[trigger,{track,hit:trigger.querySelector(".avatar-hit")}]));
+    const inTransit=({track})=>track.needsMotion&&track.location==="aisle";
     const events=new AbortController();
     const {signal}=events;
-    let hovered=null,focused=null,tapped=null,active=null,frame=null,preferFocus=false;
+    let hovered=null,focused=null,tapped=null,active=null,frame=null,preferFocus=false,lifted=false,tucked=false;
 
     function position(){
       if(!active)return;
       const room=scene.getBoundingClientRect(),canvas=svg.getBoundingClientRect();
-      const head=hits.get(active).getBoundingClientRect();
+      const own=portraits.get(active),head=own.hit.getBoundingClientRect();
       const center=head.left+head.width/2;
       const {width,height}=bubble.getBoundingClientRect();
-      const edge=6,gap=5,idealTop=head.top-height-gap,minLeft=canvas.left+edge;
-      const matrix=windowFrame.getScreenCTM();
-      const [bottomLeft,bottomRight,,topLeft]=Array.from(windowFrame.points,point=>point.matrixTransform(matrix));
-      const slope=(bottomRight.y-bottomLeft.y)/(bottomRight.x-bottomLeft.x);
-      const neighbors=[...hits].filter(([trigger])=>trigger!==active)
-        .map(([,hit])=>hit.getBoundingClientRect()).sort((a,b)=>b.right-a.right);
-      const centered=Math.max(minLeft,Math.min(center-width/2,canvas.right-width-edge));
-
-      function belowWindow(y){
-        let left=centered;
-        const from=Math.max(left,bottomLeft.x),to=Math.min(left+width,bottomRight.x);
-        if(from<to&&y+height+gap>=topLeft.y+slope*(from-topLeft.x)-2
-          &&y<=bottomLeft.y+slope*(to-bottomLeft.x)+2){
-          // The projected sill drops toward the right. Move left until the
-          // whole bubble clears it, keeping the tail toward the portrait.
-          const rightLimit=Math.max(bottomLeft.x,bottomLeft.x+(y-bottomLeft.y-3)/slope);
-          left=Math.min(left,rightLimit-width-2);
-        }
-        return left;
-      }
-
-      function clearPortraits(left,y){
-        for(const other of neighbors){
-          const rx=other.width/2+1,ry=other.height/2+1;
-          const x=other.left+other.width/2,cy=other.top+other.height/2;
-          const dy=Math.max(y-cy,cy-y-height,0)/ry;
-          if(dy>=1)continue;
-          const reach=rx*Math.sqrt(1-dy*dy);
-          if(left<x+reach&&left+width>x-reach)left=x-reach-width;
-        }
-        return left;
-      }
-
-      let top=idealTop,left=clearPortraits(belowWindow(idealTop),idealTop),best=Infinity;
-      // Try the portrait's own height first. Lifting above a neighbor is
-      // useful only if that keeps the label closer than shifting aside.
-      for(const y of [idealTop,...neighbors.map(other=>other.top-height-gap)]){
-        if(y>idealTop||y<canvas.top+edge)continue;
-        const x=clearPortraits(belowWindow(y),y);
-        if(x<minLeft)continue;
-        const distance=Math.max(x+9-center,center-x-width+9,0)+(idealTop-y)*1.3;
-        if(distance<best){left=x;top=y;best=distance}
-      }
-      // On wider views the glazing itself can fit the whole bubble between
-      // its perimeter rails, without the longer offset around the sill.
-      const trim=4;
-      const minGlassLeft=bottomLeft.x+trim,maxGlassLeft=bottomRight.x-width-trim;
-      if(minGlassLeft<=maxGlassLeft){
-        const x=Math.max(minGlassLeft,Math.min(centered,maxGlassLeft));
-        const y=Math.min(idealTop,bottomLeft.y+slope*(x-bottomLeft.x)-height-gap-trim);
-        const topRail=topLeft.y+slope*(x+width-topLeft.x)+trim;
-        const distance=Math.max(x+9-center,center-x-width+9,0)+(idealTop-y)*1.3;
-        if(y>=topRail&&y>=canvas.top+edge&&clearPortraits(x,y)===x&&distance<best){
-          left=x;
-          top=y;
+      const edge=6,gap=8;
+      // Stay centered over the head; only the canvas edge may shift the bubble.
+      const left=Math.max(canvas.left+edge,Math.min(center-width/2,canvas.right-width-edge));
+      const rest=head.top-height-gap;
+      let top=rest;
+      // Lift above any other portrait in the way, nearest first, never aside.
+      // Once lifted, need extra clearance to drop so idle bobbing cannot flicker it.
+      const reach=lifted?1.4:1;
+      let passing=false;
+      lifted=false;
+      const neighbors=[...portraits.values()].filter(portrait=>portrait!==own)
+        .map(portrait=>({portrait,box:portrait.hit.getBoundingClientRect()})).sort((a,b)=>b.box.top-a.box.top);
+      for(const {portrait,box:other} of neighbors){
+        const rx=other.width/2+1,ry=other.height/2+1;
+        const x=other.left+other.width/2,y=other.top+other.height/2;
+        const dx=Math.max(left-x,x-left-width,0)/rx;
+        const dy=Math.max(top-y,y-top-height-gap,0)/ry;
+        if(dx*dx+dy*dy<reach){
+          top=other.top-height-gap;
+          lifted=true;
+          passing||=inTransit(own)||inTransit(portrait);
         }
       }
-      left=Math.max(minLeft,left);
-      bubble.style.transform="translate("+(left-room.left)+"px,"+(Math.max(canvas.top+edge,top)-room.top)+"px)";
-      bubble.style.setProperty("--bubble-tail",Math.max(9,Math.min(center-left,width-9))+"px");
+      // While portraits pass each other, hide rather than float far off the head.
+      // The bubble returns by itself once a short lift is enough again.
+      tucked=passing&&rest-top>(tucked?12:20);
+      bubble.dataset.tucked=String(tucked);
+      top=Math.max(canvas.top+edge,top);
+      bubble.style.transform="translate("+(left-room.left)+"px,"+(top-room.top)+"px)";
+      // Keep the tail on the head, but off the rounded ends after an edge shift.
+      const inset=height/2+4;
+      bubble.style.setProperty("--bubble-tail",Math.max(inset,Math.min(center-left,width-inset))+"px");
     }
     function follow(){
       frame=null;
@@ -345,6 +317,7 @@
       if(next===active)return;
       active?.setAttribute("aria-expanded","false");
       active=next;
+      lifted=tucked=false;
       if(active){
         active.setAttribute("aria-expanded","true");
         name.textContent=active.getAttribute("aria-label");
@@ -466,6 +439,8 @@
       apply();
       if(items.some(it=>it.track.needsMotion))frame=raf(tick);
       else last=null;
+      // Reposition after the walk step so the bubble never trails by a frame.
+      bubble.refresh();
     }
     function syncFrame(){
       if(!doc.hidden&&items.some(it=>it.track.needsMotion)){

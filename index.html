@@ -105,9 +105,10 @@ button{background:#236f91;color:#eaf7ff}button.secondary{background:#1c3249;bord
 .avatar-trigger[aria-expanded="true"] .avatar-ring{stroke:#9fd3e6aa;stroke-width:1.5px}
 .avatar-trigger:focus-visible .avatar-ring{stroke:#b9e7f3;stroke-width:2px}
 .avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
-.avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 9px;border:1px solid #63809a;border-radius:8px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
-.avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-4px) rotate(45deg);width:6px;height:6px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
+.avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 13px;border:1px solid #63809a;border-radius:999px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
+.avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-5px) rotate(45deg);width:9px;height:9px;border-bottom-right-radius:1px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
 .avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
+.avatar-bubble[data-tucked="true"] .avatar-bubble-body{opacity:0;transition:none}
 .room-scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
 .room-scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
 @media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
@@ -153,6 +154,8 @@ html[lang="en"] .seat{grid-template-columns:8px minmax(0,1fr)}html[lang="en"] .s
 .scene-controls .office-lite[aria-pressed="true"]{background:#244e61;border-color:#7bb9cc;color:#edfaff}
 .room-scene:has(> [data-office-reduced="true"]) .cloud-refresh-icon svg{animation:none}
 @media(max-width:570px){
+  /* Reserve a strip for the controls, continuing the scene's own top edge color. */
+  .room-scene{padding-top:50px;background:linear-gradient(90deg,#142638,#071525 116%)}
   .scene-controls{top:8px;right:10px}
   .scene-controls button{height:36px}
   .scene-controls .cloud-refresh-icon{width:36px}

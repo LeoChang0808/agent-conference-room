@@ -444,18 +444,18 @@ async function assertBubble(page,agent,name){
     const canvas=el.parentElement.querySelector("svg").getBoundingClientRect();
     const own=el.ownerDocument.querySelector(id).getBoundingClientRect();
     const others=[...el.ownerDocument.querySelectorAll(".avatar-hit")].filter(hit=>!hit.matches(id));
-    const windowFrame=el.parentElement.querySelector(".office-window-bounds");
-    const matrix=windowFrame.getScreenCTM();
-    const [sillStart,sillEnd,,topStart]=Array.from(windowFrame.points,p=>p.matrixTransform(matrix));
-    const from=Math.max(panel.left,sillStart.x),to=Math.min(panel.right,sillEnd.x);
-    const slope=(sillEnd.y-sillStart.y)/(sillEnd.x-sillStart.x);
+    const body=el.querySelector(".avatar-bubble-body"),style=getComputedStyle(body);
+    const center=own.left+own.width/2,edge=6;
+    const expected=Math.max(canvas.left+edge,Math.min(center-panel.width/2,canvas.right-panel.width-edge));
+    const controls=el.parentElement.querySelector(".scene-controls").getBoundingClientRect();
+    const tail=panel.left+parseFloat(getComputedStyle(body,"::after").left);
     return {
       above:panel.bottom<own.top,
-      clearWindow:from>=to||panel.top>sillStart.y+slope*(to-sillStart.x)
-        ||panel.bottom<topStart.y+slope*(from-topStart.x)
-        ||(panel.left>sillStart.x&&panel.right<sillEnd.x
-          &&panel.top>topStart.y+slope*(panel.right-topStart.x)
-          &&panel.bottom<sillStart.y+slope*(panel.left-sillStart.x)),
+      centered:Math.abs(panel.left-expected)<1,
+      tailOnHead:Math.abs(tail-center)<2,
+      pill:parseFloat(style.borderTopLeftRadius)>=panel.height/2,
+      clearControls:panel.right<=controls.left||panel.left>=controls.right
+        ||panel.top>=controls.bottom||panel.bottom<=controls.top,
       fits:panel.left>=canvas.left&&panel.right<=canvas.right&&panel.top>=canvas.top,
       clear:others.every(hit=>{
         const other=hit.getBoundingClientRect();
@@ -467,7 +467,7 @@ async function assertBubble(page,agent,name){
       })
     };
   },hit(agent));
-  assert.deepEqual(bounds,{above:true,clearWindow:true,fits:true,clear:true});
+  assert.deepEqual(bounds,{above:true,centered:true,tailOnHead:true,pill:true,clearControls:true,fits:true,clear:true});
   assert.equal(await css(page,bubble,"pointer-events"),"none");
 }
 async function assertBubbleClosed(page){
@@ -528,8 +528,7 @@ test("desktop avatars reveal only on hover or keyboard focus, follow movement, a
     positions.push({head:head.y,label:label.y,gap:head.y-label.y-label.height});
   }
   assert(Math.abs(positions[0].head-positions[1].head)>1,JSON.stringify(positions));
-  // A fixed rail can pin Y when the head bobs beside it. The tracked
-  // horizontal position still follows the head, and the bubble never drops into it.
+  // The bubble keeps following the bobbing head and never drops into it.
   assert(positions.every(position=>position.gap>0),JSON.stringify(positions));
   await bob.evaluate(el=>el.getAnimations()[0].play());
   const before=await page.locator(bubble).boundingBox();
@@ -601,3 +600,117 @@ test("touch toggles a bobbing portrait without reduced motion on a compact scree
     else await assertBubbleClosed(page);
   }
 });
+
+test("bubbles stay centered above every seat across phone, tablet, and desktop widths",async t=>{
+  await Promise.all([[320,700],[768,1030],[1440,1030]].map(async([width,height])=>{
+    const {page,requests}=await openRoom(t,{viewport:{width,height},reducedMotion:"reduce"});
+    for(const [phase,location] of [["proposal","desk"],["review","conference"],["awaiting_human","lounge"]]){
+      requests.phase=phase;
+      await page.evaluate(()=>document.querySelector("#cloud-refresh").click());
+      await ready(page);
+      for(const [agent,name] of portraits){
+        assert.equal(await page.locator("#avatar-"+agent).getAttribute("data-location"),location);
+        await page.locator(hit(agent)).hover();
+        await assertBubble(page,agent,name);
+        await capture(page,["bubble",width,location,agent].join("-"));
+      }
+    }
+  }));
+});
+
+test("idle bobbing beside a neighbor does not make a seated bubble jump",async t=>{
+  const {page}=await openRoom(t,{viewport:{width:768,height:1030}});
+  await page.locator(trigger("Claude")).evaluate(el=>
+    el.dispatchEvent(new PointerEvent("pointerenter",{pointerType:"mouse"})));
+  const gaps=[];
+  for(let time=0;time<6600;time+=110){
+    await page.evaluate(value=>{
+      for(const el of document.querySelectorAll(".avatar-body-bob")){
+        const animation=el.getAnimations()[0];
+        animation.pause();
+        animation.currentTime=value;
+      }
+    },time);
+    await page.clock.runFor(32);
+    gaps.push(await page.evaluate(([head,label])=>
+      document.querySelector(head).getBoundingClientRect().top
+        -document.querySelector(label).getBoundingClientRect().bottom,[hit("Claude"),bubble]));
+  }
+  // The first pass may lift the bubble once; after that it must hold steady.
+  const jumps=gaps.slice(1).filter((gap,i)=>Math.abs(gap-gaps[i])>4);
+  assert(jumps.length<=1,JSON.stringify(gaps));
+});
+
+// Record every painted frame of the real walk: desk to conference to lounge.
+async function recordWalk(page,requests,agent){
+  // Skip painting static scenery for speed; portrait geometry is unaffected.
+  await page.addStyleTag({content:".room-scene > svg > :not(#agent-characters){visibility:hidden}"});
+  await page.locator(trigger(agent)).evaluate(el=>
+    el.dispatchEvent(new PointerEvent("pointerenter",{pointerType:"mouse"})));
+  await page.evaluate(id=>{
+    const label=document.querySelector(".avatar-bubble"),body=label.firstElementChild;
+    const own=document.querySelector(id),avatar=own.closest(".agent-avatar");
+    const others=[...document.querySelectorAll(".avatar-hit")].filter(hit=>hit!==own);
+    const controls=document.querySelector(".scene-controls").getBoundingClientRect();
+    window.walkFrames=[];
+    requestAnimationFrame(function step(){
+      requestAnimationFrame(step);
+      setTimeout(()=>{
+        const head=own.getBoundingClientRect(),panel=label.getBoundingClientRect();
+        const overlap=Math.max(0,Math.min(panel.right,controls.right)-Math.max(panel.left,controls.left))
+          *Math.max(0,Math.min(panel.bottom,controls.bottom)-Math.max(panel.top,controls.top));
+        window.walkFrames.push({
+          shown:label.dataset.open==="true"&&label.dataset.tucked!=="true",
+          opacity:getComputedStyle(body).opacity,
+          walking:avatar.dataset.motion==="walking",location:avatar.dataset.location,overlap,
+          gap:head.top-panel.bottom,offset:Math.abs(panel.left+panel.width/2-head.left-head.width/2),
+          covers:others.some(hit=>{
+            const other=hit.getBoundingClientRect(),rx=other.width/2,ry=other.height/2;
+            const x=other.left+rx,y=other.top+ry;
+            return (Math.max(panel.left-x,x-panel.right,0)/rx)**2+(Math.max(panel.top-y,y-panel.bottom,0)/ry)**2<1;
+          })
+        });
+      },0);
+    });
+  },hit(agent));
+  for(const [phase,duration] of [["review",9000],["awaiting_human",27000]]){
+    requests.phase=phase;
+    await page.evaluate(()=>document.querySelector("#cloud-refresh").click());
+    await ready(page);
+    await page.clock.runFor(duration);
+  }
+  return page.evaluate(()=>window.walkFrames);
+}
+for(const [width,height] of [[320,700],[1440,1030]]){
+  test("walking bubbles stay close, clear faces and controls, and return after hiding at "+width+"px",async t=>{
+    const walks=await Promise.all(portraits.map(async([agent,name])=>{
+      const {page,requests}=await openRoom(t,{viewport:{width,height}});
+      return {page,agent,name,frames:await recordWalk(page,requests,agent)};
+    }));
+    const max=(list,key)=>Math.max(...list.map(frame=>frame[key]));
+    const results=walks.map(({page,agent,name,frames})=>{
+      const shown=frames.filter(frame=>frame.shown),walking=shown.filter(frame=>frame.walking);
+      const tucks=frames.filter((frame,i)=>!frame.shown&&(i===0||frames[i-1].shown)).length;
+      t.diagnostic(JSON.stringify({width,agent,frames:frames.length,hidden:frames.length-shown.length,tucks,
+        walkingGap:+max(walking,"gap").toFixed(1),offset:+max(shown,"offset").toFixed(2),
+        controls:+max(frames,"overlap").toFixed(1),covers:shown.filter(frame=>frame.covers).length}));
+      return {page,agent,name,frames,shown,walking,tucks};
+    });
+    for(const {page,agent,name,frames,shown,walking,tucks} of results){
+      assert(walking.length>100);
+      // 8px resting gap plus a short lift of at most 20px, with subpixel slack.
+      assert(max(walking,"gap")<=29,agent+" floats too far from its head");
+      assert(Math.min(...shown.map(frame=>frame.gap))>0);
+      // CSS bobbing runs in real time beside the paused clock, so allow its drift.
+      assert(max(shown,"offset")<3);
+      assert.equal(max(frames,"overlap"),0);
+      assert(shown.every(frame=>!frame.covers));
+      assert(frames.filter(frame=>!frame.shown).every(frame=>frame.opacity==="0"));
+      if(width===1440&&agent==="Grok")assert(tucks>0,"The crossing should hide the bubble");
+      assert(tucks<=4,"The bubble must not blink while passing");
+      assert.equal(frames.at(-1).location,"lounge");
+      assert.equal(frames.at(-1).shown,true);
+      await assertBubble(page,agent,name);
+    }
+  });
+}
