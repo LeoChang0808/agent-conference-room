@@ -1,3 +1,4 @@
+import { beginAccountLink, completeAccountLink, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider } from "./account-google-oidc.mjs";
 
@@ -279,12 +280,59 @@ function loggedIn(issued) {
   return response;
 }
 
+const LINK_COOKIE = "__Host-office-link-test";
+
+async function accountLink(request, env, complete) {
+  if (env.ACCOUNT_LINK_ENABLED !== "1") return reply(404, { error: "not_found" });
+  if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "POST" });
+  const token = sessionToken(request);
+  if (!token) return reply(401, { error: "unauthenticated" });
+  const csrf = request.headers.get("X-Account-CSRF") ?? "";
+  const forbidden = () => reply(403, { error: "forbidden" });
+  if (request.headers.get("Origin") !== FIXTURE_ORIGIN || !OPAQUE.test(csrf)) return forbidden();
+
+  const binding = { environment: ENVIRONMENT, session: await digest(token), csrf: await digest(csrf) };
+  const db = env.ACCOUNT_DB;
+  if (!complete) {
+    const link = random(), browser = random();
+    const ok = await beginAccountLink(db, {
+      ...binding, browser: await digest(browser), link: await digest(link), at: Date.now(),
+    });
+    return ok ? reply(201, { link }, { "Set-Cookie": cookie(LINK_COOKIE, browser, LINK_MS / 1000) }) : forbidden();
+  }
+
+  const link = request.headers.get("X-Account-Link") ?? "";
+  const browser = sessionToken(request, LINK_COOKIE);
+  if (!browser || !OPAQUE.test(link)) return forbidden();
+  const next = random(), nextCsrf = random();
+  const at = Date.now();
+  const result = await completeAccountLink(db, {
+    ...binding, browser: await digest(browser), link: await digest(link),
+    next: await digest(next), nextCsrf: await digest(nextCsrf), at,
+  });
+  if (!result) return forbidden();
+  const seconds = Math.max(0, Math.floor((result.expires_at - Date.now()) / 1000));
+  const response = reply(204, null);
+  response.headers.append("Set-Cookie", cookie(COOKIE, next, seconds));
+  response.headers.append("Set-Cookie", cookie(CSRF_COOKIE, nextCsrf, seconds, false));
+  response.headers.append("Set-Cookie", cookie(LINK_COOKIE, "", 0));
+  return response;
+}
+
 export function createAccountWorker({ transport, deliverEmail } = {}) {
   return { async fetch(request, env) {
     const url = new URL(request.url);
     if (env.ACCOUNT_ENABLED !== "1" || env.ACCOUNT_LOCAL_FIXTURE !== "synthetic" ||
         env.ACCOUNT_ENVIRONMENT !== ENVIRONMENT || url.origin !== FIXTURE_ORIGIN) {
       return reply(404, { error: "not_found" });
+    }
+
+    if (url.pathname === "/auth/link/start" || url.pathname === "/auth/link/complete") {
+      try {
+        return await accountLink(request, env, url.pathname.endsWith("/complete"));
+      } catch {
+        return reply(503, { error: "unavailable" });
+      }
     }
 
     if (url.pathname === "/auth/email/start" || url.pathname === "/auth/email/verify") {
