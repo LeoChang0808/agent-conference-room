@@ -26,7 +26,7 @@ const html = `<!doctype html>
 <p id="status" role="status" aria-live="polite" data-copy="loading">正在載入…</p>
 <div id="signed-out" hidden>
 <button id="google" class="google" type="button" data-copy="google">使用 Google 登入</button>
-<div class="divider"><span data-copy="or">或使用 Email</span></div>
+<div id="email-options"><div class="divider"><span data-copy="or">或使用 Email</span></div>
 <form id="email-form">
 <label for="email" data-copy="email">合成 Email 地址</label>
 <input id="email" type="email" placeholder="viewer@account.invalid" autocomplete="email" required>
@@ -37,6 +37,7 @@ const html = `<!doctype html>
 <input id="otp" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" required>
 <button type="submit" data-copy="verify">驗證並登入</button>
 </form>
+</div>
 </div>
 <div id="workspace" class="workspace" hidden>
 <p id="room-title"></p>
@@ -122,7 +123,7 @@ const copy = {
   zh: {
     brand:"AI 辦公室", test:"合成 Test", heading:"帳號與工作區", intro:"登入後，查看你有權限存取的合成工作區。",
     loadingTitle:"檢查登入狀態", loading:"正在載入…", signIn:"登入工作區", signInText:"請使用合成 Test 帳號。",
-    google:"使用 Google 登入", or:"或使用 Email", email:"合成 Email 地址", send:"發送驗證碼", resend:"重新發送",
+    googleTestOnly:"請使用獲准的 Google 測試帳號。工作區僅顯示合成資料。", google:"使用 Google 登入", or:"或使用 Email", email:"合成 Email 地址", send:"發送驗證碼", resend:"重新發送",
     otp:"八位數驗證碼", verify:"驗證並登入", sent:"若地址符合條件，將收到驗證碼。", working:"正在處理…",
     oauthFailed:"Google 登入未完成，請重試。", failed:"操作未完成，請重試。", otpFailed:"驗證碼無法使用，請重試。",
     pending:"等待工作區核准", pendingText:"已登入。核准後可在此重新檢查。",
@@ -135,7 +136,7 @@ const copy = {
   en: {
     brand:"AI Office", test:"Synthetic Test", heading:"Account & workspace", intro:"Sign in to view your approved synthetic workspace.",
     loadingTitle:"Checking sign-in", loading:"Loading…", signIn:"Sign in", signInText:"Use a synthetic Test account.",
-    google:"Continue with Google", or:"or use Email", email:"Synthetic email address", send:"Send verification code", resend:"Resend code",
+    googleTestOnly:"Use an approved Google Test account. The workspace contains synthetic data only.", google:"Continue with Google", or:"or use Email", email:"Synthetic email address", send:"Send verification code", resend:"Resend code",
     otp:"Eight-digit verification code", verify:"Verify and sign in", sent:"If the address is eligible, a code will be sent.", working:"Working…",
     oauthFailed:"Google sign-in did not complete. Try again.", failed:"The request did not complete. Try again.", otpFailed:"The code could not be verified. Try again.",
     pending:"Waiting for workspace approval", pendingText:"You’re signed in. Check again after approval.",
@@ -164,7 +165,7 @@ function render() {
   document.querySelectorAll("[data-copy]").forEach(el => { el.textContent = copy[language][el.dataset.copy]; });
   document.querySelectorAll("[data-lang]").forEach(el => el.setAttribute("aria-pressed", String(el.dataset.lang === language)));
   const titles = { loading:"loadingTitle", signedOut:"signIn", pending:"pending", workspace:"room", error:"loadingTitle" };
-  const messages = { loading:"loading", signedOut:"signInText", pending:"pendingText", workspace:"readOnly", error:"failed" };
+  const messages = { loading:"loading", signedOut:document.body.dataset.profile === "configured-test" ? "googleTestOnly" : "signInText", pending:"pendingText", workspace:"readOnly", error:"failed" };
   $("panel-title").textContent = copy[language][titles[state]];
   $("status").textContent = copy[language][busy ? "working" : (notice || messages[state])];
   $("signed-out").hidden = state !== "signedOut";
@@ -278,7 +279,7 @@ function goGoogle(locationValue) {
 }
 
 async function refreshLink() {
-  if (state !== "pending" && state !== "workspace") {
+  if (document.body.dataset.profile === "configured-test" || (state !== "pending" && state !== "workspace")) {
     linkStatus = undefined;
     otpLink = undefined;
     return;
@@ -394,14 +395,17 @@ document.querySelectorAll("[data-lang]").forEach(button => button.addEventListen
 void refresh();
 `;
 
-export function accountUi(path) {
+export function accountUi(path, fixture = true) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
     "/account/app.js": [script, "text/javascript"],
   }[path];
   if (!asset) return null;
-  return new Response(asset[0], { headers: {
+  const body = path === "/account" && !fixture ? asset[0]
+    .replace("<body>", '<body data-profile="configured-test">')
+    .replace('<div id="email-options">', '<div id="email-options" hidden>') : asset[0];
+  return new Response(body, { headers: {
     "Content-Type": asset[1] + "; charset=utf-8",
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",

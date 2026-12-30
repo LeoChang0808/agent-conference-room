@@ -1,3 +1,4 @@
+import { resolveAccountTestProfile } from "./account-test-profile.mjs";
 import { accountUi } from "./account-ui.mjs";
 import { createEmailLink } from "./account-email-link.mjs";
 import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, accountLinkStatus, cancelAccountLink, LINK_MS } from "./account-link.mjs";
@@ -86,9 +87,9 @@ async function workspace(db, auth, url) {
   });
 }
 
-async function logout(db, auth, request) {
+async function logout(db, auth, request, origin) {
   const csrf = request.headers.get("X-Account-CSRF") ?? "";
-  if (request.headers.get("Origin") !== FIXTURE_ORIGIN || !OPAQUE.test(csrf)) {
+  if (request.headers.get("Origin") !== origin || !OPAQUE.test(csrf)) {
     return reply(403, { error: "forbidden" });
   }
   const result = await db.prepare(REVOKE)
@@ -131,12 +132,12 @@ async function loginBrowser(request, db) {
   }
 }
 
-async function loginStart(request, db, provider) {
+async function loginStart(request, db, provider, origin) {
   if (request.method === "GET") return loginBrowser(request, db);
   const browser = sessionToken(request, LOGIN_COOKIE);
   const at = Date.now();
   if (request.method !== "POST") return reply(405, { error: "method_not_allowed" }, { Allow: "GET, POST" });
-  if (!browser || request.headers.get("Origin") !== FIXTURE_ORIGIN ||
+  if (!browser || request.headers.get("Origin") !== origin ||
       request.headers.get("X-Account-CSRF") !== browser) return reply(403, { error: "forbidden" });
 
   const state = random(), nonce = random(), verifier = random();
@@ -446,24 +447,24 @@ async function emailLink(request, env, deliver, verify) {
   }
 }
 
-export function createAccountWorker({ transport, deliverEmail } = {}) {
+function accountWorker(resolveProfile, { transport, deliverEmail } = {}) {
   return { async fetch(request, env) {
     const url = new URL(request.url);
-    if (env.ACCOUNT_ENABLED !== "1" || env.ACCOUNT_LOCAL_FIXTURE !== "synthetic" ||
-        env.ACCOUNT_ENVIRONMENT !== ENVIRONMENT || url.origin !== FIXTURE_ORIGIN) {
+    const profile = resolveProfile(env);
+    if (!profile || url.origin !== profile.origin) {
       return reply(404, { error: "not_found" });
     }
 
     if (["/account", "/account/style.css", "/account/app.js"].includes(url.pathname)) {
-      return request.method === "GET" ? accountUi(url.pathname) :
+      return request.method === "GET" ? accountUi(url.pathname, profile.fixture) :
         reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
     }
 
-    if (url.pathname === "/auth/link/email/start" || url.pathname === "/auth/link/email/verify") {
+    if (profile.fixture && (url.pathname === "/auth/link/email/start" || url.pathname === "/auth/link/email/verify")) {
       return await emailLink(request, env, deliverEmail, url.pathname.endsWith("/verify"));
     }
 
-    if ([LINK_GOOGLE_START, LINK_GOOGLE_CALLBACK, LINK_GOOGLE_READY].includes(url.pathname)) {
+    if (profile.fixture && ([LINK_GOOGLE_START, LINK_GOOGLE_CALLBACK, LINK_GOOGLE_READY].includes(url.pathname))) {
       try {
         return await googleLink(request, url, env, transport);
       } catch {
@@ -471,7 +472,7 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       }
     }
 
-    if (["/auth/link/start", "/auth/link/complete", "/auth/link/cancel", "/auth/link/status"].includes(url.pathname)) {
+    if (profile.fixture && (["/auth/link/start", "/auth/link/complete", "/auth/link/cancel", "/auth/link/status"].includes(url.pathname))) {
       try {
         return await (url.pathname.endsWith("/status") ? linkStatus(request, env) :
           accountLink(request, env, url.pathname.split("/").at(-1)));
@@ -480,7 +481,7 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       }
     }
 
-    if (url.pathname === "/auth/email/start" || url.pathname === "/auth/email/verify") {
+    if (profile.fixture && (url.pathname === "/auth/email/start" || url.pathname === "/auth/email/verify")) {
       try {
         return await emailLogin(request, env, deliverEmail, url.pathname.endsWith("/verify"));
       } catch {
@@ -496,10 +497,10 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       try {
         const provider = createGoogleOidcProvider({
           clientId: env.ACCOUNT_GOOGLE_CLIENT_ID, clientSecret: env.ACCOUNT_GOOGLE_CLIENT_SECRET,
-          redirectUri: FIXTURE_ORIGIN + CALLBACK, transport,
+          redirectUri: profile.origin + CALLBACK, transport: profile.fixture ? transport : undefined,
         });
         return await (url.pathname === CALLBACK ?
-          loginCallback(request, url, env.ACCOUNT_DB, provider) : loginStart(request, env.ACCOUNT_DB, provider));
+          loginCallback(request, url, env.ACCOUNT_DB, provider) : loginStart(request, env.ACCOUNT_DB, provider, profile.origin));
       } catch {
         return url.pathname === CALLBACK ?
           (wantsHtml(request) ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed()) :
@@ -517,11 +518,17 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       const hash = await digest(token);
       const at = Date.now();
       const auth = [ENVIRONMENT, hash, at, at];
-      return await (method === "GET" ? workspace(env.ACCOUNT_DB, auth, url) : logout(env.ACCOUNT_DB, auth, request));
+      return await (method === "GET" ? workspace(env.ACCOUNT_DB, auth, url) : logout(env.ACCOUNT_DB, auth, request, profile.origin));
     } catch {
       return reply(503, { error: "unavailable" });
     }
   } };
 }
 
+export function createAccountWorker(options) {
+  return accountWorker(env => env.ACCOUNT_ENABLED === "1" && env.ACCOUNT_LOCAL_FIXTURE === "synthetic" &&
+    env.ACCOUNT_ENVIRONMENT === ENVIRONMENT ? { origin: FIXTURE_ORIGIN, fixture: true } : null, options);
+}
+
+export const accountTestWorker = accountWorker(resolveAccountTestProfile);
 export default createAccountWorker();

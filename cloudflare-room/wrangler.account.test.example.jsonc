@@ -1,0 +1,17 @@
+{
+  "name": "ai-office-account-test",
+  "main": "src/account-test-worker.mjs",
+  "compatibility_date": "2026-12-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "ACCOUNT_PROFILE": "configured-test",
+    "ACCOUNT_ENVIRONMENT": "test",
+    "ACCOUNT_ENABLED": "0",
+    "ACCOUNT_TEST_ORIGIN": ""
+  }
+  // After separate approval, configure the exact custom-domain route and the
+  // dedicated Test D1 binding ACCOUNT_DB (migrations_dir: migrations/account).
+  // Supply ACCOUNT_GOOGLE_CLIENT_ID and ACCOUNT_GOOGLE_CLIENT_SECRET through
+  // approved environment bindings. No fixture, Room DO, or operator binding.
+}
