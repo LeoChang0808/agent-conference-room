@@ -1,0 +1,21 @@
+{
+  "name": "tri-agent-cloudflare-room",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "wrangler deploy --dry-run --config wrangler.auth.jsonc --outdir /tmp/tri-auth-check && wrangler deploy --dry-run --config wrangler.mcp.jsonc --outdir /tmp/tri-mcp-check",
+    "test:integration": "node test/worker.integration.mjs && node test/auth.integration.mjs",
+    "test:all": "npm test && npm run check && npm run test:integration"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.5.0",
+    "agents": "0.38.1",
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,70 @@
+import {Miniflare,convertV4MiniflareOptions} from "miniflare";
+import assert from "node:assert/strict";
+import {dirname} from "node:path";
+const bundle=process.env.TEST_MCP_BUNDLE||"/tmp/tri-mcp-check/mcp.js";
+const mcpUrl="http://localhost/mcp", admin="mock-admin-secret-not-a-real-secret-123";
+const mockAuth=`import {WorkerEntrypoint} from "cloudflare:workers";
+export default class MockAuth extends WorkerEntrypoint {
+ async validateToken(resource,token){
+  const seat={dot:"dot",claude:"claude",grok:"grok",read:"dot",wrong:"dot"}[token];
+  if(!seat) return null;
+  const id={dot:"1",claude:"2",grok:"3",read:"4",wrong:"5"}[token];
+  return { audience: token==="wrong"?"http://localhost/other":resource, scope:token==="read"?["room:read"]:["room:read","room:submit"], clientId:"synthetic-mock-client",userId:"123",expiresAt:Math.floor(Date.now()/1000)+900,props:{seat,userId:"123",grantId:"00000000-0000-0000-0000-00000000000"+id,approvedAt:1700000000000+Date.now()-1700000000000} };
+ }
+}`;
+// A stable fixture timestamp per identity; not regenerated for each use.
+const fixtureTime=Date.now();const mock=mockAuth.replace("1700000000000+Date.now()-1700000000000",String(fixtureTime));
+const mf=new Miniflare(convertV4MiniflareOptions({workers:[
+ {name:"mcp",modules:true,rootPath:dirname(bundle),scriptPath:bundle,compatibilityDate:"2026-12-30",compatibilityFlags:["nodejs_compat"],
+  bindings:{MCP_SERVER_URL:mcpUrl,AUTH_SERVER_URL:"http://localhost:8799",OPERATOR_SECRET:admin},
+  serviceBindings:{AUTH_SERVER:"auth"},durableObjects:{ROOM:{className:"Room",useSQLite:true}}},
+ {name:"auth",modules:true,script:mock,compatibilityDate:"2026-12-30"}
+]}));
+let n=0;
+async function rpc(token,method,params={}){
+ const headers={"Content-Type":"application/json","Accept":"application/json, text/event-stream"};
+ if(token)headers.Authorization="Bearer "+token;
+ const response=await mf.dispatchFetch(mcpUrl,{method:"POST",headers,body:JSON.stringify({jsonrpc:"2.0",id:++n,method,params})});
+ const raw=await response.text();let j;try{j=JSON.parse(raw)}catch{const data=raw.split("\n").find(x=>x.startsWith("data: "));if(data)j=JSON.parse(data.slice(6))}
+ return {status:response.status,j,raw,headers:response.headers};
+}
+async function tool(token,name,args={}){
+ const r=await rpc(token,"tools/call",{name,arguments:args});
+ assert.equal(r.status,200,r.raw);
+ assert.ok(r.j?.result,r.raw);return r.j.result;
+}
+async function op(action,grantId,credential=admin){
+ const r=await mf.dispatchFetch("http://localhost/operator",{method:"POST",headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json"},body:JSON.stringify({action,grantId})});
+ return {status:r.status,body:await r.json()};
+}
+const body=r=>JSON.parse(r.content[0].text);
+try {
+ let r=await rpc(null,"initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"smoke",version:"1"}});
+ assert.equal(r.status,401);assert.ok(r.headers.get("WWW-Authenticate")?.includes("resource_metadata"));assert.equal((await rpc("wrong","tools/list")).status,401);
+ const metadata=await mf.dispatchFetch("http://localhost/.well-known/oauth-protected-resource/mcp");assert.equal(metadata.status,200);assert.equal((await metadata.json()).resource,mcpUrl);
+ r=await rpc("dot","initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"smoke",version:"1"}});
+ assert.equal(r.status,200,r.raw);assert.ok(r.j?.result?.serverInfo,r.raw);
+ const notification=await mf.dispatchFetch(mcpUrl,{method:"POST",headers:{Authorization:"Bearer dot","Content-Type":"application/json",Accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"})});assert.equal(notification.status,202);
+ r=await rpc("dot","tools/list");assert.equal(r.status,200,r.raw);assert.deepEqual(r.j.result.tools.map(x=>x.name).sort(),["get_packet","request_access","submit"]);
+ r=await rpc("read","tools/list");assert.deepEqual(r.j.result.tools.map(x=>x.name).sort(),["get_packet","request_access"]);
+ assert.equal((await op("status",null,"not-authorized")).status,403);
+ assert.equal((await op("open")).status,200);
+ for(const token of ["dot","claude","grok"]){
+  const pending=body(await tool(token,"request_access"));assert.equal(pending.status,"pending");
+  assert.equal((await tool(token,"get_packet")).isError,true);
+  assert.equal((await op("approve",pending.session)).status,200);
+ }
+ for(const phase of ["proposal","review","revision"]){
+  for(const token of ["dot","claude","grok"]){
+   const packet=body(await tool(token,"get_packet"));assert.equal(packet.phase,phase);assert.equal(packet.previousRounds[phase],undefined);
+  }
+  const attempts=await Promise.all(["dot","dot","claude","grok"].map(token=>tool(token,"submit",{roomId:"synthetic-v1",phase,text:token+" synthetic "+phase})));
+  assert.equal(attempts.filter(x=>!x.isError&&body(x).accepted).length,3);
+  assert.equal(attempts.filter(x=>x.isError).length,1);
+ }
+ const result=await op("export");assert.equal(result.body.phase,"awaiting_human");
+ assert.equal(Object.values(result.body.rounds).flatMap(Object.values).length,9);
+ assert.equal((await op("close")).status,200);
+ assert.equal((await tool("dot","get_packet")).isError,true);
+ console.log("Real Workers SDK OAuthResourceServer + MCP transport + SQLite DO: auth challenge, metadata, wrong audience, initialize, notification, tools/list, tool calls, concurrent duplicate rejection, 9 submissions, protected operator approval, and close PASS (mock authorization service only).");
+} finally {await mf.dispose();}
