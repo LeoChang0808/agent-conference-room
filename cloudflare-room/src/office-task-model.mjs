@@ -1,0 +1,353 @@
+// S1 contract prototype for docs/ai-office-next-spec.md sections 4 and 10.
+// Synthetic and local only: nothing here is imported by a Worker, and this file
+// has no imports, network access, real credentials, scopes or notifications.
+
+export const LEADS=["grok","claude"];
+export const AGENTS=["dot",...LEADS];
+export const TERMINAL=["closed","cancelled"];
+export const LIMIT_NAMES=["maxIdLength","maxTextLength","maxListItems","maxRequestLength","maxPageSize","maxAuditEntries"];
+const ENVIRONMENTS=["test","production"]; // Partition labels only.
+const MAX_DEPTH=12; // Structural recursion guard; every contract below is shallower.
+const CREDENTIAL=/(?:\bBearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-|xai-|gh[pousr]_)[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/i;
+
+export class OfficeTaskError extends Error{
+ constructor(code,status,details={}){super(code);this.name="OfficeTaskError";this.code=code;this.status=status;Object.assign(this,details)}
+}
+const fail=(code,status,details)=>{throw new OfficeTaskError(code,status,details)};
+const need=(condition,code="E_INVALID_REQUEST",status=400,details)=>{if(!condition)fail(code,status,details)};
+const isObject=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
+const integer=(value,min)=>Number.isSafeInteger(value)&&value>=min;
+
+// from:null means no state change; messages are allowed in any non-terminal state.
+const RULES={
+ "task.created":{by:"host",from:[],to:"assigned",requires:"acknowledgement"},
+ "task.acknowledged":{by:"assignee",from:["assigned","needs_work"],to:"acknowledged"},
+ "task.started":{by:"assignee",from:["acknowledged"],to:"in_progress"},
+ "task.blocked":{by:"assignee",from:["in_progress"],to:"blocked",requires:"attention"},
+ "task.unblocked":{by:"assignee",from:["blocked"],to:"in_progress"},
+ "task.reported":{by:"assignee",from:["in_progress"],to:"reported",requires:"verification"},
+ "task.verified":{by:"host",from:["reported"],to:"verified"},
+ "task.needs_work":{by:"host",from:["reported"],to:"needs_work",requires:"acknowledgement"},
+ "task.closed":{by:"host",from:["verified"],to:"closed"},
+ "task.cancelled":{by:"host",from:["assigned","acknowledged","in_progress","blocked","reported","verified","needs_work"],to:"cancelled",requires:"attention"},
+ "question.asked":{by:"participant",from:null,requires:"answer"},
+ "question.answered":{by:"participant",from:null},
+ "progress.posted":{by:"assignee",from:null},
+ "handoff.proposed":{by:"assignee",from:null,requires:"attention"},
+ "next_step.set":{by:"participant",from:null,requires:"attention"},
+ "event.corrected":{by:"participant",from:null}
+};
+export const EVENT_TYPES=Object.keys(RULES);
+
+/** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
+function plain(value,depth=0){
+ need(depth<=MAX_DEPTH);
+ if(value===null||typeof value==="string"||typeof value==="boolean")return value;
+ if(typeof value==="number"){need(Number.isFinite(value));return value}
+ need(typeof value==="object");
+ if(Array.isArray(value))return Array.from(value,item=>plain(item,depth+1));
+ need([Object.prototype,null].includes(Object.getPrototypeOf(value)));
+ const copy={};
+ for(const key of Reflect.ownKeys(value)){
+  const property=Object.getOwnPropertyDescriptor(value,key);
+  need(typeof key==="string"&&key!=="__proto__"&&property.enumerable&&Object.hasOwn(property,"value"));
+  copy[key]=plain(property.value,depth+1);
+ }
+ return copy;
+}
+function canonical(value){
+ if(Array.isArray(value))return "["+value.map(canonical).join(",")+"]";
+ if(isObject(value))return "{"+Object.keys(value).sort().map(key=>JSON.stringify(key)+":"+canonical(value[key])).join(",")+"}";
+ return JSON.stringify(value);
+}
+async function digest(value){
+ const bytes=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(canonical(value))));
+ return Array.from(bytes,byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+
+/** Explicit in-memory stand-in for one serialized Durable Object. Not durable storage. */
+export function createMemoryTransactionFixture({beforePut}={}){
+ let committed=new Map(),tail=Promise.resolve();
+ return {
+  transaction(work){
+   const run=tail.then(async()=>{
+    const staged=new Map();
+    const result=await work({
+     async get(key){return structuredClone(staged.has(key)?staged.get(key):committed.get(key))},
+     async put(key,value){beforePut?.(key);staged.set(key,structuredClone(value))}
+    });
+    // One synchronous swap: a throw above leaves every committed key untouched.
+    committed=new Map([...committed,...staged]);
+    return structuredClone(result);
+   });
+   tail=run.then(()=>{},()=>{});
+   return run;
+  },
+  snapshot(){return structuredClone(Object.fromEntries(committed))}
+ };
+}
+
+const prefixOf=(environment,officeId)=>`office:v1:${environment}:${officeId}:`;
+const SAFE_ID=/^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const recipientOf=principal=>principal.kind==="operator"?"operator":principal.seat;
+const isHost=principal=>["operator","dot"].includes(recipientOf(principal));
+
+/** Test setup only. This records synthetic data; it does not issue a token or a real grant. */
+export async function putSyntheticGrant(store,grant){
+ const {environment,officeId,grantRef,kind,seat,expiresAt,revoked=false}=grant;
+ if(!ENVIRONMENTS.includes(environment)||!SAFE_ID.test(officeId)||!/^grant-syn-[A-Za-z0-9._-]+$/.test(grantRef)
+  ||!(kind==="operator"?seat===null:kind==="agent"&&AGENTS.includes(seat))||!Number.isFinite(expiresAt)||typeof revoked!=="boolean")
+  throw new TypeError("Synthetic grant requires explicit, valid fields");
+ await store.transaction(tx=>tx.put(prefixOf(environment,officeId)+"grant:"+grantRef,{kind,seat,expiresAt,revoked}));
+ return {environment,officeId,grantRef,kind,seat};
+}
+
+function payloadValidators(limits){
+ const text=value=>need(typeof value==="string"&&value.trim()&&value.length<=limits.maxTextLength);
+ const id=value=>need(typeof value==="string"&&value.length<=limits.maxIdLength&&SAFE_ID.test(value));
+ const oneOf=(...values)=>value=>need(values.includes(value));
+ const list=(check,min=0)=>value=>{need(Array.isArray(value)&&value.length>=min&&value.length<=limits.maxListItems);value.forEach(check)};
+ const shape=(required,optional={})=>value=>{
+  need(isObject(value)&&Object.keys(required).every(key=>Object.hasOwn(value,key)));
+  for(const key of Object.keys(value)){
+   const check=Object.hasOwn(required,key)?required[key]:Object.hasOwn(optional,key)?optional[key]:null;
+   need(check);check(value[key]);
+  }
+ };
+ const unique=(check,key)=>value=>{check(value);need(new Set(value.map(item=>item[key])).size===value.length)};
+ const label={subAgentLabel:text},note={note:text};
+ const checks=unique(list(shape({criterionId:id,result:oneOf("pass","fail","unknown"),method:text},note),1),"criterionId");
+ return {id,types:{
+  "task.created":shape({title:text,assignee:value=>need(LEADS.includes(value),"E_INVALID_ASSIGNEE"),
+   acceptance:unique(list(shape({id,check:text,evidence:text}),1),"id"),
+   dependsOn:unique(list(shape({taskId:id,needs:text})),"taskId")},{supersedes:id}),
+  "task.acknowledged":shape({},{...note,...label}),
+  "task.started":shape({},{...note,...label}),
+  "task.blocked":shape({reason:text,needs:text},label),
+  "task.unblocked":shape({},{...note,...label}),
+  "task.reported":shape({checklist:unique(list(shape({criterionId:id,selfReported:oneOf("pass","fail","unknown"),inlineEvidence:text}),1),"criterionId"),limitations:list(text)},label),
+  "task.verified":shape({schema:oneOf("ai-office.verification.v1"),synthetic:oneOf(true),reportEventId:id,checks}),
+  "task.needs_work":shape({reason:text,reportEventId:id},{checks}),
+  "task.closed":shape({},note),
+  "task.cancelled":shape({reason:text}),
+  "question.asked":shape({to:oneOf("operator",...AGENTS),text,blocking:oneOf(true,false)},label),
+  "question.answered":shape({question:shape({attempt:value=>need(integer(value,1)),eventId:id}),text},label),
+  "progress.posted":shape({done:text,current:text,nextCheckpoint:text},label),
+  "handoff.proposed":shape({done:text,remaining:text,output:text,risks:text,suggestedAssignee:oneOf(...LEADS)},label),
+  "next_step.set":shape({action:text,owner:oneOf("operator",...AGENTS),trigger:text},label),
+  "event.corrected":shape({corrects:shape({attempt:value=>need(integer(value,1)),eventId:id}),text},label)
+ }};
+}
+
+/**
+ * All policy values are explicit. Missing limits are an error, never an approved default.
+ * rateGate is null or (principal)=>boolean; staleAfterMs is null while undecided.
+ */
+export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,enabled=false}){
+ if(!ENVIRONMENTS.includes(environment)||typeof officeId!=="string"||!SAFE_ID.test(officeId)||typeof now!=="function"||typeof store?.transaction!=="function")throw new TypeError("Explicit environment, office, clock and store required");
+ if(!isObject(limits)||LIMIT_NAMES.some(name=>!integer(limits[name],1)))throw new TypeError("Undecided limit: provide every limit explicitly");
+ if(rateGate!==null&&typeof rateGate!=="function")throw new TypeError("Undecided rate gate: provide a function or null");
+ if(staleAfterMs!==null&&!integer(staleAfterMs,1))throw new TypeError("Undecided stale period: provide a number or null");
+ limits=Object.freeze({...limits});
+ const root=prefixOf(environment,officeId),validators=payloadValidators(limits);
+ const keyOf=ref=>`${root}idem:${ref.taskId}:${ref.attempt}:${ref.eventId}`;
+ const mint=kind=>kind+"_"+crypto.randomUUID();
+
+ async function authorize(tx,principal){
+  const fields=["environment","officeId","grantRef","kind","seat"];
+  if(!isObject(principal)||Object.keys(principal).length!==fields.length||fields.some(key=>!Object.hasOwn(principal,key))
+   ||principal.environment!==environment||principal.officeId!==officeId||typeof principal.grantRef!=="string")return false;
+  const grant=await tx.get(root+"grant:"+principal.grantRef);
+  return !!grant&&!grant.revoked&&now()<grant.expiresAt&&grant.kind===principal.kind&&grant.seat===principal.seat;
+ }
+ async function count(tx,name){const key=root+"audit-count:"+name;await tx.put(key,(await tx.get(key)??0)+1)}
+ async function audit(tx,principal,key,code,contentHash){
+  const last=await tx.get(root+"audit-seq")??0;
+  if(last>=limits.maxAuditEntries)return count(tx,"overflow");
+  await tx.put(root+"audit-seq",last+1);
+  await tx.put(root+"audit:"+(last+1),{auditSeq:last+1,at:new Date(now()).toISOString(),principal:{kind:principal.kind,seat:principal.seat,grantRef:principal.grantRef},key,code,contentHash});
+ }
+ /** Shared boundary: domain rejections commit only audit data; storage faults commit nothing. */
+ async function perform(principal,input,work){
+  if(enabled!==true)fail("E_FEATURE_DISABLED",403);
+  let request,malformed=null,contentHash=null;
+  try{
+   principal=plain(principal);
+  }catch(error){if(!(error instanceof OfficeTaskError))throw error;principal=null}
+  try{
+   request=plain(input);
+   need(JSON.stringify(request).length<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
+   contentHash=await digest(isObject(request)&&Object.hasOwn(request,"type")
+    ?{principal:{kind:principal?.kind,seat:principal?.seat},type:request.type,payload:request.payload??null}:request);
+  }catch(error){if(!(error instanceof OfficeTaskError))throw error;malformed=error}
+  const outcome=await store.transaction(async tx=>{
+   if(!await authorize(tx,principal)){await count(tx,"unauthenticated");return {rejected:{code:"E_FORBIDDEN",status:403}}}
+   let eventKey=null;
+   try{
+    if(rateGate&&rateGate(structuredClone(principal))!==true)fail("E_RATE_LIMITED",429);
+    if(malformed)throw malformed;
+    return {result:await work(tx,principal,request,contentHash,key=>{eventKey=key})};
+   }catch(error){
+    if(!(error instanceof OfficeTaskError))throw error;
+    await audit(tx,principal,eventKey,error.code,contentHash);
+    const {code,status,currentVersion}=error;
+    return {rejected:{code,status,...(currentVersion===undefined?{}:{currentVersion})}};
+   }
+  });
+  if(outcome.rejected){const {code,status,...details}=outcome.rejected;fail(code,status,details)}
+  return outcome.result;
+ }
+
+ function validateWrite(request){
+  const fields=["schema","synthetic","taskId","attempt","eventId","expectedVersion","type","payload"];
+  need(isObject(request)&&Object.keys(request).length===fields.length&&fields.every(key=>Object.hasOwn(request,key)));
+  need(request.schema==="ai-office.write.v1"&&request.synthetic===true);
+  validators.id(request.taskId);validators.id(request.eventId);
+  need(integer(request.attempt,1)&&integer(request.expectedVersion,0)&&Object.hasOwn(RULES,request.type));
+ }
+ /** Leads learn nothing about tasks that are missing or assigned to somebody else. */
+ function visibleTo(task,principal){
+  if(isHost(principal)){need(task,"E_TASK_NOT_FOUND",404);return}
+  need(task?.assignee===principal.seat,"E_FORBIDDEN",403);
+ }
+ async function relatedEvent(tx,taskId,ref){
+  const found=await tx.get(keyOf({taskId,...ref}));need(found,"E_EVENT_NOT_FOUND",409);
+  return found.result.event;
+ }
+ const covers=(task,items)=>items.length===task.acceptance.length&&task.acceptance.every(({id})=>items.some(item=>item.criterionId===id));
+
+ /** Stateful checks that a payload schema cannot express. */
+ async function checkReferences(tx,task,request,principal){
+  const {type,payload}=request,me=recipientOf(principal);
+  if(type==="task.created"){
+   // Dependencies must already exist and never change, so the graph cannot contain a cycle.
+   for(const dependency of payload.dependsOn)need(await tx.get(root+"task:"+dependency.taskId),"E_DEPENDENCY_NOT_FOUND",409);
+   if(payload.supersedes)need(TERMINAL.includes((await tx.get(root+"task:"+payload.supersedes))?.state),"E_SUPERSEDES_NOT_TERMINAL",409);
+  }
+  if(type==="task.started")for(const dependency of task.dependsOn)
+   need(["verified","closed"].includes((await tx.get(root+"task:"+dependency.taskId)).state),"E_DEPENDENCY_NOT_READY",409);
+  if(type==="task.reported")need(covers(task,payload.checklist),"E_CHECKLIST_MISMATCH",409);
+  if(["task.verified","task.needs_work"].includes(type)){
+   need(payload.reportEventId===task.reportEventId,"E_REPORT_MISMATCH",409);
+   if(payload.checks)need(payload.checks.every(item=>task.acceptance.some(({id})=>id===item.criterionId)),"E_CHECKLIST_MISMATCH",409);
+  }
+  if(type==="task.verified")need(covers(task,payload.checks)&&payload.checks.every(item=>item.result==="pass"),"E_VERIFICATION_INCOMPLETE",409);
+  const target=type==="question.asked"?payload.to:type==="next_step.set"?payload.owner:null;
+  if(target)need(["dot","operator",task.assignee].includes(target)&&(type!=="question.asked"||target!==me),"E_FORBIDDEN",403);
+  if(type==="question.answered"){
+   const question=await relatedEvent(tx,request.taskId,payload.question);
+   need(question.type==="question.asked"&&question.payload.to===me,"E_FORBIDDEN",403);
+  }
+  if(type==="event.corrected"){
+   const original=await relatedEvent(tx,request.taskId,payload.corrects);
+   need(recipientOf(original.actor)===me,"E_FORBIDDEN",403);
+  }
+ }
+ async function recipientsFor(tx,task,request,principal){
+  const {type,payload}=request,me=recipientOf(principal);
+  let recipients;
+  if(type==="question.asked")recipients=[payload.to];
+  else if(type==="next_step.set")recipients=[payload.owner];
+  else if(type==="question.answered")recipients=[recipientOf((await relatedEvent(tx,request.taskId,payload.question)).actor)];
+  else recipients=me===task.assignee?["dot"]:me==="dot"?[task.assignee]:[task.assignee,"dot"];
+  return recipients.filter(recipient=>recipient!==me);
+ }
+
+ function write(principal,input){return perform(principal,input,async(tx,actor,request,contentHash,setKey)=>{
+  validateWrite(request);
+  const {taskId,attempt,eventId,type,payload}=request,ref={taskId,attempt,eventId};
+  setKey(ref);
+  const taskKey=root+"task:"+taskId,task=await tx.get(taskKey),creating=type==="task.created"&&!task;
+  if(creating)need(isHost(actor),"E_FORBIDDEN",403);else visibleTo(task,actor);
+  const previous=await tx.get(keyOf(ref));
+  if(previous){need(previous.contentHash===contentHash,"E_IDEMPOTENCY_MISMATCH",409);return previous.result}
+  validators.types[type](payload);
+  need(!CREDENTIAL.test(JSON.stringify(payload)),"E_CREDENTIAL_CONTENT");
+  need(!task||!TERMINAL.includes(task.state),"E_TASK_TERMINAL",409);
+  need(attempt===(task?.attempt??1),"E_STALE_ATTEMPT",409);
+  const currentVersion=task?.version??0;
+  need(request.expectedVersion===currentVersion,"E_VERSION_CONFLICT",409,{currentVersion});
+  const rule=RULES[type],me=recipientOf(actor);
+  need(rule.by==="host"?isHost(actor):rule.by==="assignee"?me===task.assignee:true,"E_FORBIDDEN",403);
+  need(creating||rule.from===null||rule.from.includes(task.state),"E_INVALID_TRANSITION",409);
+  await checkReferences(tx,task,request,actor);
+
+  const committedAt=new Date(now()).toISOString(),seq=(await tx.get(root+"seq")??0)+1;
+  const next=creating?{schema:"ai-office.task.v1",synthetic:true,taskId,attempt:1,...payload,reportEventId:null}:{...task};
+  next.version=currentVersion+1;next.lastEventAt=committedAt;
+  if(rule.to)next.state=rule.to;
+  if(type==="task.reported")next.reportEventId=eventId;
+  if(type==="task.needs_work"){next.attempt++;next.reportEventId=null}
+  const event={schema:"ai-office.event.v1",synthetic:true,seq,...ref,version:next.version,type,
+   actor:{kind:actor.kind,seat:actor.seat,grantRef:actor.grantRef},committedAt,payload};
+  const result={event,task:{taskId,state:next.state,attempt:next.attempt,version:next.version}};
+  await tx.put(root+"seq",seq);
+  await tx.put(root+"event:"+seq,event);
+  await tx.put(taskKey,next);
+  await tx.put(keyOf(ref),{contentHash,result});
+  for(const recipient of await recipientsFor(tx,next,request,actor)){
+   const boxKey=root+"inbox:"+recipient,box=await tx.get(boxKey)??{last:0,delivered:0,highWater:0};
+   box.last++;
+   await tx.put(boxKey,box);
+   // Dot's copy of an operator decision is for information; only the assignee must respond.
+   const requires=recipient==="dot"&&rule.by==="host"?null:rule.requires??null;
+   await tx.put(boxKey+":"+box.last,{eventRef:ref,seq,requires});
+   // A future wake transport may see only this opaque reference and recipient.
+   await tx.put(root+"outbox:"+seq+":"+recipient,{outboxRef:mint("out"),recipient,status:"pending"});
+  }
+  return result;
+ })}
+
+ async function resolveCursor(tx,recipient,cursor,kind){
+  need(typeof cursor==="string"&&/^(?:ack|page)_[0-9a-f-]{36}$/.test(cursor),"E_CURSOR_REJECTED",403);
+  const found=await tx.get(root+"cursor:"+cursor);
+  // Unknown, altered, wrong-purpose and out-of-scope values are deliberately indistinguishable.
+  need(found?.recipient===recipient&&found.kind===kind,"E_CURSOR_REJECTED",403);
+  return found.position;
+ }
+ async function cursorFor(tx,recipient,position,kind){
+  const itemKey=root+"inbox:"+recipient+":"+position,item=await tx.get(itemKey);
+  if(!item[kind]){
+   item[kind]=mint(kind);await tx.put(itemKey,item);
+   await tx.put(root+"cursor:"+item[kind],{recipient,position,kind});
+  }
+  return item[kind];
+ }
+ function readInbox(principal,input){return perform(principal,input,async(tx,actor,request)=>{
+  need(isObject(request)&&Object.keys(request).length===2&&Object.hasOwn(request,"cursor")&&integer(request.limit,1)&&request.limit<=limits.maxPageSize);
+  const recipient=recipientOf(actor),boxKey=root+"inbox:"+recipient,box=await tx.get(boxKey)??{last:0,delivered:0,highWater:0};
+  const requested=request.cursor===null?0:await resolveCursor(tx,recipient,request.cursor,"page");
+  const start=Math.max(requested,box.highWater),end=Math.min(box.last,start+request.limit),items=[];
+  for(let position=start+1;position<=end;position++){
+   const ackCursor=await cursorFor(tx,recipient,position,"ack"),{eventRef,seq,requires}=await tx.get(boxKey+":"+position);
+   items.push({eventRef,seq,requires,ackCursor});
+  }
+  const hasMore=end<box.last,nextCursor=hasMore?await cursorFor(tx,recipient,end,"page"):null;
+  if(end>box.delivered)await tx.put(boxKey,{...box,delivered:end});
+  return {schema:"ai-office.inbox-page.v1",synthetic:true,recipient,items,nextCursor,hasMore};
+ })}
+ function ackInbox(principal,input){return perform(principal,input,async(tx,actor,request)=>{
+  need(isObject(request)&&Object.keys(request).length===1&&Object.hasOwn(request,"ackCursor"));
+  const recipient=recipientOf(actor),position=await resolveCursor(tx,recipient,request.ackCursor,"ack");
+  const boxKey=root+"inbox:"+recipient,box=await tx.get(boxKey);
+  need(position<=box.delivered,"E_CURSOR_REJECTED",403);
+  const advanced=position>box.highWater;
+  if(advanced){box.highWater=position;await tx.put(boxKey,box)}
+  return {schema:"ai-office.inbox-ack.v1",synthetic:true,recipient,advanced,
+   progressCursor:await cursorFor(tx,recipient,box.highWater,"ack"),pending:box.last-box.highWater};
+ })}
+ function readTask(principal,input){return perform(principal,input,async(tx,actor,request)=>{
+  need(isObject(request)&&Object.keys(request).length===1);validators.id(request.taskId);
+  const task=await tx.get(root+"task:"+request.taskId);visibleTo(task,actor);
+  // A read-time hint only. It is null while the period is undecided and is never stored.
+  const stale=staleAfterMs===null?null:!TERMINAL.includes(task.state)&&now()-Date.parse(task.lastEventAt)>staleAfterMs;
+  return {...task,stale};
+ })}
+ function readEvent(principal,input){return perform(principal,input,async(tx,actor,request)=>{
+  need(isObject(request)&&Object.keys(request).length===3&&integer(request.attempt,1));
+  validators.id(request.taskId);validators.id(request.eventId);
+  visibleTo(await tx.get(root+"task:"+request.taskId),actor);
+  const {taskId,...ref}=request;return relatedEvent(tx,taskId,ref);
+ })}
+ return Object.freeze({write,readInbox,ackInbox,readTask,readEvent});
+}
