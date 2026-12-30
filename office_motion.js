@@ -114,6 +114,126 @@
       return true;
     }
   }
+  // Ambient art uses real browser-local time, but a wholly synthetic weather
+  // model. Stable local four-hour slots means polling/reloading cannot flicker
+  // conditions. No geolocation, networking, or agent state is used.
+  const SEASONS={
+    winter:{sunrise:7,sunset:17,sunRadius:10,weights:[.61,.15,.06,.18]},
+    spring:{sunrise:6,sunset:18.5,sunRadius:13,weights:[.70,.17,.13,0]},
+    summer:{sunrise:5.5,sunset:19.5,sunRadius:19,weights:[.78,.12,.10,0]},
+    autumn:{sunrise:6.5,sunset:18,sunRadius:12,weights:[.72,.16,.12,0]}
+  };
+  const SKY={
+    night:["#111d38","#263a5b","#4f6580"],
+    twilight:["#3a4c78","#bd8496","#f4c193"],
+    day:["#254d7c","#79abc8","#c8dce1"],
+    summer:["#205c9c","#75bce4","#d5edf2"],
+    winter:["#355d85","#8cb3cc","#dce7ed"],
+    cloudy:["#555e76","#879caa","#c5cfce"],
+    rain:["#283b51","#587482","#9aaeb6"],
+    snow:["#65798e","#9eabb9","#d9e5eb"]
+  };
+  const CITY_DAY=["#587b96","#6c90a5","#4e6c85","#8eb1bf"];
+  const CITY_NIGHT=["#23374d","#2d425a","#182b41","#394c65"];
+  const clamp=x=>Math.max(0,Math.min(1,x));
+  const smooth=x=>{x=clamp(x);return x*x*(3-2*x)};
+  const mix=(a,b,t)=>"#"+[1,3,5].map(i=>Math.round(parseInt(a.slice(i,i+2),16)*(1-t)+parseInt(b.slice(i,i+2),16)*t).toString(16).padStart(2,"0")).join("");
+  const paletteMix=(a,b,t)=>a.map((value,i)=>mix(value,b[i],t));
+  function seasonOf(month){
+    // Stylized northern-hemisphere office seasons, not a geographic inference.
+    return month===11||month<2?"winter":month<5?"spring":month<8?"summer":"autumn";
+  }
+  function weatherSlot(date){return [date.getFullYear(),date.getMonth()+1,date.getDate(),Math.floor(date.getHours()/4)].join("-")}
+  function weatherRoll(key){
+    let n=0x811c9dc5;
+    for(let i=0;i<key.length;i++)n=Math.imul(n^key.charCodeAt(i),0x01000193);
+    n^=n>>>16;n=Math.imul(n,0x85ebca6b);n^=n>>>13;n=Math.imul(n,0xc2b2ae35);n^=n>>>16;
+    return (n>>>0)/0x100000000;
+  }
+  function selectWeather(season,roll){
+    const weights=SEASONS[season].weights;
+    return roll<weights[0]?"clear":roll<weights[0]+weights[1]?"cloudy":roll<1-weights[3]?"rain":"snow";
+  }
+  function clockAngles(date){
+    const sec=date.getSeconds(),minute=date.getMinutes()+sec/60,hour=date.getHours()%12+minute/60;
+    return {hour:hour*30,minute:minute*6,second:sec*6};
+  }
+  function atmosphereAt(date,roll=weatherRoll(weatherSlot(date))){
+    const season=seasonOf(date.getMonth()),cfg=SEASONS[season];
+    const time=date.getHours()+date.getMinutes()/60+date.getSeconds()/3600;
+    const weather=selectWeather(season,roll);
+    // Sunrise/sunset are approximate art-direction choices, not local forecasts.
+    // Gradual twilight over about an hour on either side of sunrise/sunset,
+    // with continuous palette interpolation and a seasonal arc.
+    const sunProgress=clamp((time-cfg.sunrise)/(cfg.sunset-cfg.sunrise));
+    const intoDay=smooth((time-cfg.sunrise+1)/2);
+    const outOfDay=smooth((cfg.sunset-time+1)/2);
+    const day=Math.min(intoDay,outOfDay);
+    const twilight=(1-Math.abs(day*2-1))*.84;
+    const clear=season==="summer"?SKY.summer:season==="winter"?SKY.winter:SKY.day;
+    const daySky=weather==="clear"?clear:SKY[weather];
+    const nightSky=weather==="clear"?SKY.night:paletteMix(SKY.night,daySky,.12);
+    const sky=paletteMix(paletteMix(nightSky,daySky,day),SKY.twilight,twilight*(weather==="clear"?.84:.30));
+    const cloudOpacity=weather==="clear"?0:weather==="cloudy"?.85:.98;
+    return {season,weather,slot:weatherSlot(date),day,sky,
+      sunOpacity:weather==="clear"?day:0,
+      sunX:30+sunProgress*430,sunY:104-71*Math.sin(sunProgress*Math.PI),sunRadius:cfg.sunRadius,
+      moonOpacity:weather==="clear"?1-day:0,
+      starOpacity:weather==="clear"?1-day:0,
+      cloudOpacity,cloudFill:mix("#43516b",weather==="rain"?"#9aabb5":"#dae5ed",day),
+      daylight:day*(weather==="clear"?(season==="summer"?1.35:1):.26),
+      city:paletteMix(CITY_NIGHT,CITY_DAY,day),cityLight:mix("#ffdc94","#c3d4d4",day),
+      cityLightOpacity:.85+.15*day};
+  }
+  function createAtmosphere(svg,options={}){
+    const clock=svg.querySelector("#office-clock");
+    if(!clock)return {stop(){}};
+    const query=id=>svg.querySelector("#office-"+id);
+    const layers=["sky-top","sky-middle","sky-bottom","stars","sun","sun-core","moon","clouds","rain","snow","clock-title","clock-hour","clock-minute","clock-second"].reduce((m,id)=>(m[id]=query(id),m),{});
+    const buildings=Array.from(svg.querySelectorAll(".office-city-building"));
+    const cityLights=Array.from(svg.querySelectorAll(".office-city-light"));
+    const daylight=Array.from(svg.querySelectorAll(".office-daylight"));
+    const snowCaps=Array.from(svg.querySelectorAll(".office-snow-cap"));
+    let lastMinute=null,lastSecond=null,lastDate=null,timer=null,stopped=false;
+    const dateNow=options.dateNow||(()=>new Date());
+    const schedule=options.schedule||((fn,delay)=>window.setTimeout(fn,delay));
+    const unschedule=options.unschedule||((id)=>window.clearTimeout(id));
+    const doc=options.document||svg.ownerDocument;
+    function tick(){
+      if(stopped)return;
+      if(timer!==null){unschedule(timer);timer=null}
+      const date=dateNow(),stamp=date.getTime(),sec=Math.floor(stamp/1000),localKey=weatherSlot(date);
+      // Clock uses the wall's unprojected local plane. Projected transform stays
+      // on the parent; hands remain aligned with its twelve hour markers.
+      if(sec!==lastSecond){
+        for(const [hand,angle] of Object.entries(clockAngles(date)))setAttr(layers["clock-"+hand],"transform",`rotate(${angle.toFixed(2)})`);
+        lastSecond=sec;
+      }
+      const key=[Math.floor(stamp/60000),date.getTimezoneOffset(),localKey].join(":");
+      if(key!==lastMinute||lastDate!==doc.documentElement.lang){
+        const a=atmosphereAt(date);
+        setAttr(svg,"data-office-weather",a.weather);
+        setAttr(svg,"data-office-season",a.season);
+        for(const [i,name] of ["sky-top","sky-middle","sky-bottom"].entries())setAttr(layers[name],"stop-color",a.sky[i]);
+        for(const [name,value] of [["stars",a.starOpacity],["sun",a.sunOpacity],["moon",a.moonOpacity],["clouds",a.cloudOpacity],["rain",a.weather==="rain"?.84:0],["snow",a.weather==="snow"?1:0]])setAttr(layers[name],"opacity",value.toFixed(3));
+        setAttr(layers.sun,"transform",`translate(${a.sunX.toFixed(2)} ${a.sunY.toFixed(2)})`);
+        setAttr(layers["sun-core"],"r",String(a.sunRadius));
+        setAttr(layers.clouds,"fill",a.cloudFill);
+        for(const node of buildings)setAttr(node,"fill",a.city[Number(node.dataset.cityTone)]);
+        for(const node of cityLights){setAttr(node,"fill",a.cityLight);setAttr(node,"opacity",a.cityLightOpacity.toFixed(2))}
+        for(const node of daylight)setAttr(node,"opacity",(Number(node.dataset.daylight)*a.daylight).toFixed(3));
+        for(const node of snowCaps)setAttr(node,"opacity",a.weather==="snow"?".86":"0");
+        const lang=doc.documentElement.lang,zh=String(lang).startsWith("zh");
+        // No announcement loop; the title is inspectable without a live region.
+        layers["clock-title"].textContent=(zh?"本機時間 ":"Local time ")+date.toLocaleTimeString(zh?"zh-TW":"en",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+        lastMinute=key;lastDate=lang;
+      }
+      if(!doc.hidden)timer=schedule(tick,Math.max(40,1000-(stamp%1000)+12));
+    }
+    if(doc.addEventListener)doc.addEventListener("visibilitychange",tick);
+    tick();
+    return {stop(){stopped=true;if(timer!==null)unschedule(timer);if(doc.removeEventListener)doc.removeEventListener("visibilitychange",tick)}};
+  }
   const agents=["GPT","Claude","Grok"];
   const conferenceLabel={GPT:[-31,8],Claude:[17,-103],Grok:[43,8]};
   const loungeLabel={GPT:[-12,8],Claude:[0,-104],Grok:[30,8]};
@@ -122,6 +242,7 @@
     if(!svg)return {setPhase(){}};
     const layer=svg.querySelector("#agent-characters");
     if(!layer)return {setPhase(){}};
+    const atmosphere=createAtmosphere(svg,options.atmosphere);
     const media=options.media||window.matchMedia("(prefers-reduced-motion: reduce)");
     const now=options.now||(()=>performance.now());
     const raf=options.raf||window.requestAnimationFrame.bind(window);
@@ -184,7 +305,7 @@
     if(media.addEventListener)media.addEventListener("change",motionPref);
     else if(media.addListener)media.addListener(motionPref);
     apply();
-    return {setPhase:phase=>sync(phase), stop:()=>{if(frame!==null)cancel(frame);frame=null;last=null}};
+    return {setPhase:phase=>sync(phase), stop:()=>{if(frame!==null)cancel(frame);frame=null;last=null;atmosphere.stop()}};
   }
-  return {project,routeMetrics,sample,phaseDestination,Track,create};
+  return {project,routeMetrics,sample,phaseDestination,Track,create,seasonOf,weatherSlot,weatherRoll,selectWeather,clockAngles,atmosphereAt,createAtmosphere};
 });

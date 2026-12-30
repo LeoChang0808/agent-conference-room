@@ -100,8 +100,8 @@ class Office:
         self.slab(x+.1,y+.1,w,d,.4,"#080d16",extra=f'opacity="{opacity}" filter="url(#softShadow)"')
     def wallleft(self,y,d,z,h,fill,stroke=None):
         self.poly([(.015,y,z),(.015,y+d,z),(.015,y+d,z+h),(.015,y,z+h)],fill,stroke)
-    def wallright(self,x,w,z,h,fill,stroke=None):
-        self.poly([(x,.015,z),(x+w,.015,z),(x+w,.015,z+h),(x,.015,z+h)],fill,stroke)
+    def wallright(self,x,w,z,h,fill,stroke=None,extra=""):
+        self.poly([(x,.015,z),(x+w,.015,z),(x+w,.015,z+h),(x,.015,z+h)],fill,stroke,extra)
     def left_text(self,y,z,text,size=10,color="#c3d1e3",weight=500,ident=""):
         X,Y=self.p(.04,y,z)
         self.add(f'<text transform="matrix(1,-.508,0,1,{X:.1f},{Y:.1f})" font-size="{size}" font-weight="{weight}" fill="{color}" {ident}>{escape(text)}</text>')
@@ -111,13 +111,25 @@ class Office:
     def start(self):
         self.add('''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 810" role="img" aria-label="深藍色等角辦公室，三個 AI 專屬工作站、會議桌與休憩區">
         <defs><linearGradient id="bgOffice" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#142638"/><stop offset=".58" stop-color="#071525"/><stop offset="1" stop-color="#050d1b"/></linearGradient>
-        <linearGradient id="skyGlass" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#254d7c"/><stop offset=".62" stop-color="#79abc8"/><stop offset="1" stop-color="#c8dce1"/></linearGradient>
+        <linearGradient id="skyGlass" x1="0" y1="0" x2="0" y2="1"><stop id="office-sky-top" stop-color="#254d7c"/><stop id="office-sky-middle" offset=".62" stop-color="#79abc8"/><stop id="office-sky-bottom" offset="1" stop-color="#c8dce1"/></linearGradient>
         <linearGradient id="wallLeft" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4c5364"/><stop offset="1" stop-color="#303a4e"/></linearGradient>
         <linearGradient id="monitorGlass" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#254969"/><stop offset="1" stop-color="#102539"/></linearGradient>
         <radialGradient id="warmLamp"><stop stop-color="#ffc57c" stop-opacity=".43"/><stop offset="1" stop-color="#ffc57c" stop-opacity="0"/></radialGradient>
         <radialGradient id="blueGlow"><stop stop-color="#61baf4" stop-opacity=".3"/><stop offset="1" stop-color="#61baf4" stop-opacity="0"/></radialGradient>
         <filter id="softShadow" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
         <filter id="roomSoft" x="-35%" y="-35%" width="170%" height="180%"><feGaussianBlur stdDeviation="13"/></filter>
+        <pattern id="office-rain-pattern" width="44" height="57" patternUnits="userSpaceOnUse"><path d="M5 5l-4 12m24 9l-4 12m18 6l-4 12" stroke="#c2dce9" stroke-width="1.3" stroke-linecap="round" opacity=".67"/></pattern>
+        <pattern id="office-snow-pattern" width="52" height="64" patternUnits="userSpaceOnUse"><g fill="#f3f8fc" opacity=".85"><circle cx="7" cy="9" r="1.7"/><circle cx="38" cy="21" r="2.3"/><circle cx="19" cy="37" r="1.2"/><circle cx="45" cy="52" r="1.5"/><circle cx="4" cy="59" r="1.1"/></g></pattern>
+        <style>
+        #office-sky-top,#office-sky-middle,#office-sky-bottom{transition:stop-color 2s ease}
+        .office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building{transition:opacity 1.8s ease,fill 1.8s ease}
+        #office-rain-motion,#office-snow-motion{animation-play-state:paused}
+        [data-office-weather="rain"] #office-rain-motion{animation:officeRain .8s linear infinite}
+        [data-office-weather="snow"] #office-snow-motion{animation:officeSnow 6.5s linear infinite}
+        @keyframes officeRain{to{transform:translate(-44px,57px)}}
+        @keyframes officeSnow{to{transform:translate(52px,64px)}}
+        @media(prefers-reduced-motion:reduce){#office-sky-top,#office-sky-middle,#office-sky-bottom,.office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building{transition:none!important}#office-rain-motion,#office-snow-motion{animation:none!important}}
+        </style>
         </defs>
         <rect width="1160" height="810" fill="url(#bgOffice)"/>
         <g opacity=".24" stroke="#263e53" stroke-width="1">''')
@@ -158,16 +170,37 @@ class Office:
         # Full-height city windows, subtle reflected lights and skyline silhouettes.
         self.wallright(.25,W-.5,11,192,"#14243a","#101e31")
         self.wallright(.38,W-.76,20,179,"url(#skyGlass)")
+        # Sky/window layers use the right wall's local plane; the clip confines
+        # every decorative cloud, sun, star and precipitation particle to glass.
+        # A separate RNG keeps the existing floor, skyline and furniture unchanged.
+        gx,gy=self.p(.38,.015,199)
+        width=(W-.76)*SX
+        self.add(f'<g transform="matrix(1,.508108,0,1,{gx:.2f},{gy:.2f})" aria-hidden="true" pointer-events="none"><clipPath id="office-window-clip"><rect width="{width:.2f}" height="179"/></clipPath><g clip-path="url(#office-window-clip)">')
+        star_rng=random.Random(8531)
+        self.add('<g id="office-stars" class="office-weather-layer" opacity="0" fill="#dbeafd">')
+        for i in range(39):
+            self.add(f'<circle cx="{star_rng.uniform(8,width-8):.1f}" cy="{star_rng.uniform(8,135):.1f}" r="{star_rng.uniform(.6,1.65):.1f}" opacity="{star_rng.uniform(.32,.94):.2f}"/>')
+        self.add('</g><g id="office-sun" class="office-weather-layer" transform="translate(385 45)">')
+        self.add('<g transform="matrix(1,-.508108,0,1,0,0)"><circle r="23" fill="#fbe5ac" opacity=".18"/><circle id="office-sun-core" r="12" fill="#ffe9ae" opacity=".89"/></g></g>')
+        self.add('<g id="office-moon" class="office-weather-layer" opacity="0" transform="translate(360 38)"><g transform="matrix(1,-.508108,0,1,0,0)"><circle r="19" fill="#c6dcf6" opacity=".11"/><path d="M7 -11A13 13 0 1 0 11 9A12.5 12.5 0 0 1 7 -11Z" fill="#e0edf9" opacity=".95"/></g></g>')
+        self.add('<g id="office-clouds" class="office-weather-layer" opacity="0" fill="#c3d4df">')
+        for x,y,scale in ((25,31,.85),(139,51,1.26),(273,20,.97),(401,58,1.12)):
+            self.add(f'<path d="M-27 12C-30 4-23-3-14-3C-13-16 8-18 14-5C30-10 43 3 36 12Z" transform="translate({x} {y}) scale({scale})" opacity=".72"/>')
+        self.add('</g></g></g>')
         for i in range(26):
             x=.42+i*.50+self.rng.random()*.12
             w=.20+self.rng.random()*.28
             h=15+self.rng.random()*46
-            self.wallright(x,w,20,h,self.rng.choice(["#587b96","#6c90a5","#4e6c85","#8eb1bf"]))
+            colors=["#587b96","#6c90a5","#4e6c85","#8eb1bf"]
+            fill=self.rng.choice(colors)
+            self.wallright(x,w,20,h,fill,extra=f'class="office-city-building" data-city-tone="{colors.index(fill)}"')
+            self.wallright(x,w,20+h-1.8,1.8,"#e9f2f7",extra='class="office-snow-cap" opacity="0"')
             for _ in range(2):
                 zz=24+self.rng.random()*max(1,h-9)
-                self.wallright(x+.04,min(.10,w-.04),zz,3,"#c3d4d4")
-        sunx,suny=self.p(11.65,.03,158)
-        self.add(f'<ellipse cx="{sunx:.1f}" cy="{suny:.1f}" rx="23" ry="26" fill="#fbe5ac" opacity=".18"/><ellipse cx="{sunx:.1f}" cy="{suny:.1f}" rx="12" ry="14" fill="#ffe9ae" opacity=".89"/>')
+                self.wallright(x+.04,min(.10,w-.04),zz,3,"#c3d4d4",extra='class="office-city-light"')
+        self.add(f'<g transform="matrix(1,.508108,0,1,{gx:.2f},{gy:.2f})" aria-hidden="true" pointer-events="none"><g clip-path="url(#office-window-clip)">')
+        self.add(f'<g id="office-rain" class="office-weather-layer" opacity="0"><g id="office-rain-motion"><rect x="-44" y="-57" width="{width+132:.1f}" height="293" fill="url(#office-rain-pattern)"/></g></g>')
+        self.add(f'<g id="office-snow" class="office-weather-layer" opacity="0"><g id="office-snow-motion"><rect x="-104" y="-64" width="{width+156:.1f}" height="307" fill="url(#office-snow-pattern)"/></g></g></g></g>')
         for x in (.42,2.65,4.90,7.15,9.40,11.65,13.56):
             self.wallright(x,.105,12,188,"#192b40")
             self.wallright(x+.01,.026,12,188,"#516c86")
@@ -176,8 +209,8 @@ class Office:
         self.wallright(.25,W-.5,12,8,"#243d54")
         # Angular patches of reflected daylight on the plank surface.
         for x in (.62,2.9,5.15,7.40,9.65,11.9):
-            self.poly([(x,.25,.6),(x+1.65,.25,.6),(x+2.0,3.24,.6),(x+.25,3.24,.6)],"#b5daf4",extra='opacity=".10"')
-            self.line((x,.25,.7),(x+.25,3.24,.7),"#c5e3ee",1,extra='opacity=".15"')
+            self.poly([(x,.25,.6),(x+1.65,.25,.6),(x+2.0,3.24,.6),(x+.25,3.24,.6)],"#b5daf4",extra='class="office-daylight" data-daylight=".10" opacity=".10"')
+            self.line((x,.25,.7),(x+.25,3.24,.7),"#c5e3ee",1,extra='class="office-daylight" data-daylight=".15" opacity=".15"')
         self.wallleft(.55,.10,12,190,"#364255")
         for y in (3.2,6.4,9.7):
             self.wallleft(y,.035,10,195,"#657181")
@@ -196,7 +229,7 @@ class Office:
             self.wallleft(y,.51,115.5,3.8,"#7dafc2")
         # Clock and framed color print.
         cx,cy=self.p(.04,7.85,172)
-        self.add(f'<g transform="translate({cx:.1f} {cy:.1f}) matrix(.82,-.42,0,1,0,0)"><circle r="17" fill="#afb3ac"/><circle r="14.5" fill="#e9e4d5"/><circle r="1.8" fill="#354052"/><path d="M0 0L0 -10M0 0L7 5" stroke="#374053" stroke-width="2.2" stroke-linecap="round"/>')
+        self.add(f'<g id="office-clock" transform="translate({cx:.1f} {cy:.1f}) matrix(.82,-.42,0,1,0,0)"><title id="office-clock-title">Local time</title><circle r="17" fill="#afb3ac"/><circle r="14.5" fill="#e9e4d5"/><path id="office-clock-hour" d="M0 0L0 -7.5" stroke="#374053" stroke-width="2.3" stroke-linecap="round"/><path id="office-clock-minute" d="M0 0L0 -10.5" stroke="#374053" stroke-width="1.65" stroke-linecap="round"/><path id="office-clock-second" d="M0 3L0 -11.8" stroke="#ad5f54" stroke-width=".85" stroke-linecap="round"/><circle r="1.55" fill="#354052"/>')
         for j in range(12):
             a=j*math.tau/12
             self.add(f'<circle cx="{math.cos(a)*11:.1f}" cy="{math.sin(a)*11:.1f}" r=".9" fill="#65717b"/>')
