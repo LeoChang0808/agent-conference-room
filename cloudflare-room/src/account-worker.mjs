@@ -1,3 +1,4 @@
+import { accountUi } from "./account-ui.mjs";
 import { createEmailLink } from "./account-email-link.mjs";
 import { beginAccountLink, completeAccountLink, beginGoogleLinkAuth, claimGoogleLinkAuth, storeVerifiedLinkProof, LINK_MS } from "./account-link.mjs";
 import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
@@ -147,6 +148,7 @@ async function loginStart(request, db, provider) {
       AND state_hash IS NULL AND claimed = 0 AND session_hash IS NULL`)
     .bind(await digest(state), nonce, verifier, prior && await digest(prior), ENVIRONMENT, await digest(browser), at).run();
   if (opened.meta.changes !== 1) return reply(409, { error: "login_in_progress" });
+  if (request.headers.get("Accept") === "application/json") return reply(200, { location });
   return reply(303, null, { Location: location });
 }
 
@@ -193,10 +195,12 @@ async function issueLogin(db, login, identity) {
 
 async function loginCallback(request, url, db, provider) {
   if (request.method !== "GET") return reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
+  const html = wantsHtml(request);
+  const fail = () => html ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed();
   const browser = sessionToken(request, LOGIN_COOKIE);
   const state = url.searchParams.get("state"), code = url.searchParams.get("code");
   if (!browser || !OPAQUE.test(state ?? "") || !code || url.searchParams.getAll("state").length !== 1 ||
-      url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return loginFailed();
+      url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error")) return fail();
 
   const browserHash = await digest(browser);
   const stateHash = await digest(state);
@@ -206,7 +210,7 @@ async function loginCallback(request, url, db, provider) {
       AND expires_at > ? AND claimed = 0
     RETURNING browser_hash, state_hash, nonce, verifier, expires_at, prior_hash`)
     .bind(ENVIRONMENT, browserHash, stateHash, old && await digest(old), Date.now()).first();
-  if (!login) return loginFailed();
+  if (!login) return fail();
 
   let issued;
   try {
@@ -214,9 +218,9 @@ async function loginCallback(request, url, db, provider) {
     try {
       identity = await provider.exchangeAndVerify({ code, verifier: login.verifier, nonce: login.nonce });
     } catch {
-      return loginFailed();
+      return fail();
     }
-    if (Date.now() >= login.expires_at) return loginFailed();
+    if (Date.now() >= login.expires_at) return fail();
     issued = await issueLogin(db, login, identity);
   } finally {
     // Failed verification permits a fresh state. Completed generations retain
@@ -228,8 +232,8 @@ async function loginCallback(request, url, db, provider) {
         .bind(ENVIRONMENT, browserHash, stateHash).run().catch(() => {});
     }
   }
-  if (!issued) return loginFailed();
-  return loggedIn(issued);
+  if (!issued) return fail();
+  return loggedIn(issued, html ? "/account" : "/api/workspace");
 }
 
 async function emailLogin(request, env, deliver, verify) {
@@ -259,7 +263,7 @@ async function emailLogin(request, env, deliver, verify) {
     let issued;
     try {
       issued = await issueLogin(db, login, { provider: "email", issuer: "email", sub: email });
-      return issued ? loggedIn(issued) : denied();
+      return issued ? loggedIn(issued, "/api/workspace", request.headers.get("Accept") === "application/json") : denied();
     } finally {
       if (!issued) {
         await db.prepare(`UPDATE account_google_logins SET state_hash = NULL, prior_hash = NULL, claimed = 0
@@ -272,8 +276,12 @@ async function emailLogin(request, env, deliver, verify) {
   }
 }
 
-function loggedIn(issued) {
-  const response = reply(303, null, { Location: "/api/workspace" });
+function wantsHtml(request) {
+  return (request.headers.get("Accept") ?? "").split(",").some(value => value.trim() === "text/html");
+}
+
+function loggedIn(issued, location = "/api/workspace", json = false) {
+  const response = json ? reply(200, { signedIn: true }) : reply(303, null, { Location: location });
   response.headers.append("Set-Cookie", cookie(COOKIE, issued.token, 43_200));
   response.headers.append("Set-Cookie", cookie(LOGIN_COOKIE, "", 0));
   // Expose logout CSRF through a same-origin-only cookie, separate from the session.
@@ -419,6 +427,11 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
       return reply(404, { error: "not_found" });
     }
 
+    if (["/account", "/account/style.css", "/account/app.js"].includes(url.pathname)) {
+      return request.method === "GET" ? accountUi(url.pathname) :
+        reply(405, { error: "method_not_allowed" }, { Allow: "GET" });
+    }
+
     if (url.pathname === "/auth/link/email/start" || url.pathname === "/auth/link/email/verify") {
       return await emailLink(request, env, deliverEmail, url.pathname.endsWith("/verify"));
     }
@@ -460,7 +473,9 @@ export function createAccountWorker({ transport, deliverEmail } = {}) {
         return await (url.pathname === CALLBACK ?
           loginCallback(request, url, env.ACCOUNT_DB, provider) : loginStart(request, env.ACCOUNT_DB, provider));
       } catch {
-        return url.pathname === CALLBACK ? loginFailed() : reply(503, { error: "unavailable" });
+        return url.pathname === CALLBACK ?
+          (wantsHtml(request) ? reply(303, null, { Location: "/account?signin=failed" }) : loginFailed()) :
+          reply(503, { error: "unavailable" });
       }
     }
 

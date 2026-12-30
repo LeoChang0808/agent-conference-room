@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { build } from "esbuild";
@@ -452,6 +454,140 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     const id = subject => db.prepare("SELECT account_id FROM account_identities WHERE subject=?").bind(subject).first("account_id");
     assert.equal(await id("new-google-subject"), await id("two-devices@account.invalid"));
     assert.equal(await id("known"), "viewer");
+  });
+
+  await t.test("Account UI assets, Google JSON navigation, and clean HTML callback", async () => {
+    for (const [path, contentType] of [["/account", "text/html"], ["/account/style.css", "text/css"], ["/account/app.js", "text/javascript"]]) {
+      const asset = await call(path);
+      assert.equal(asset.status, 200);
+      assert.match(asset.headers.get("Content-Type"), new RegExp("^" + contentType));
+      assert.equal(asset.headers.get("Cache-Control"), "no-store");
+      assert.match(asset.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+    }
+    const page = await (await call("/account")).text();
+    assert.match(page, /合成 Test/);
+    assert.match(page, /id="otp"/);
+    assert.doesNotMatch(page, /synthetic-only|client_secret|operator_secret/);
+    const initial = await call(path);
+    const { csrf } = await initial.json();
+    const headers = { Cookie: firstCookie(initial), Origin: origin, "X-Account-CSRF": csrf, Accept: "application/json" };
+    const started = await call(path, headers, "POST");
+    assert.equal(started.status, 200);
+    const google = new URL((await started.json()).location);
+    assert.equal(google.origin + google.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
+    const callback = suffix => "/auth/google/callback?" + new URLSearchParams({
+      state: google.searchParams.get("state") + suffix,
+      code: ["known", google.searchParams.get("nonce"), google.searchParams.get("code_challenge")].join("."),
+    });
+    headers.Accept = "text/html,application/xhtml+xml";
+    const failedPage = await call(callback("bad"), headers);
+    assert.equal(failedPage.headers.get("Location"), "/account?signin=failed");
+    assert.deepEqual(failedPage.headers.getSetCookie(), []);
+    const successPage = await call(callback(""), headers);
+    assert.equal(successPage.headers.get("Location"), "/account");
+    assert.equal(successPage.headers.get("Referrer-Policy"), "no-referrer");
+  });
+
+  // Optional visual acceptance using the already installed Playwright package.
+  // NODE_PATH may point to the existing browser tools. No public OTP API exists.
+  if (process.env.ACCOUNT_UI_BROWSER === "1") await t.test("desktop Google and mobile Email in Chromium", async t => {
+    const { chromium } = createRequire(import.meta.url)("playwright");
+    const browser = await chromium.launch({ headless: process.env.ACCOUNT_UI_HEADED !== "1" });
+    t.after(() => browser.close());
+    const screenshots = process.env.ACCOUNT_UI_SCREENSHOTS;
+    if (screenshots) await mkdir(screenshots, { recursive: true });
+
+    const visited = [];
+    async function pageFor(viewport) {
+      const context = await browser.newContext({ viewport });
+      // Each synthetic navigation starts a fresh top-level request so the
+      // Playwright interceptor handles every hop instead of resolving DNS.
+      const navigate = (route, url) => route.fulfill({
+        contentType: "text/html",
+        body: "<script>location.replace(" + JSON.stringify(url).replaceAll("<", "\\u003c") + ")</script>",
+      });
+      await context.route("**/*", async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin === "https://accounts.google.com" && url.pathname === "/o/oauth2/v2/auth") {
+          const params = url.searchParams;
+          const next = new URL(params.get("redirect_uri"));
+          assert.equal(next.origin + next.pathname, origin + "/auth/google/callback");
+          next.search = new URLSearchParams({
+            state: params.get("state"),
+            code: ["known", params.get("nonce"), params.get("code_challenge")].join("."),
+          }).toString();
+          return navigate(route, next.href);
+        }
+        if (url.origin !== origin) return route.abort();
+        const headers = await request.allHeaders();
+        const response = await entry.fetch(url.href, {
+          method: request.method(), headers, body: request.postDataBuffer() ?? undefined, redirect: "manual",
+        });
+        visited.push([request.method(), url.pathname, response.status]);
+        // Preserve multiple Set-Cookie values over Playwright's object-shaped
+        // route headers and model the HTTPS host without a system hosts/CA edit.
+        for (const value of response.headers.getSetCookie()) {
+          const [field, ...attributes] = value.split("; ");
+          const equal = field.indexOf("=");
+          const maxAge = attributes.find(attr => attr.startsWith("Max-Age="));
+          await context.addCookies([{
+            name: field.slice(0, equal), value: field.slice(equal + 1), url: origin,
+            secure: attributes.includes("Secure"), httpOnly: attributes.includes("HttpOnly"), sameSite: "Lax",
+            ...(maxAge ? { expires: Date.now() / 1000 + Number(maxAge.slice(8)) } : {}),
+          }]);
+        }
+        if (request.isNavigationRequest() && response.status === 303) {
+          return navigate(route, new URL(response.headers.get("Location"), url).href);
+        }
+        const outputHeaders = Object.fromEntries(response.headers);
+        delete outputHeaders["set-cookie"];
+        delete outputHeaders["content-length"];
+        return route.fulfill({ status: response.status, headers: outputHeaders, body: await response.text() });
+      });
+      const page = await context.newPage();
+      await page.goto(origin + "/account");
+      return page;
+    }
+    const desktop = await pageFor({ width: 1366, height: 850 });
+    await desktop.getByRole("button", { name: "使用 Google 登入" }).waitFor();
+    if (screenshots) await desktop.screenshot({ path: join(screenshots, "account-desktop.png") });
+    await desktop.getByRole("button", { name: "使用 Google 登入" }).click();
+    await desktop.getByRole("heading", { name: "合成工作區" }).waitFor({ timeout: 5000 }).catch(error => {
+      throw new Error(JSON.stringify(visited), { cause: error });
+    });
+    assert.equal(await desktop.locator("#revision").textContent(), "5");
+    if (screenshots) await desktop.screenshot({ path: join(screenshots, "account-workspace.png") });
+    await desktop.getByRole("button", { name: "登出" }).click();
+    await desktop.getByRole("heading", { name: "登入工作區" }).waitFor();
+
+    await db.prepare("UPDATE account_email_limits SET window=-1").run();
+    const mobile = await pageFor({ width: 390, height: 844 });
+    await mobile.getByRole("button", { name: "English" }).click();
+    await mobile.getByRole("heading", { name: "Sign in" }).waitFor();
+    const email = "browser-ui@account.invalid";
+    await mobile.getByLabel("Synthetic email address").fill(email);
+    await mobile.getByRole("button", { name: "Send verification code" }).click();
+    await mobile.getByLabel("Eight-digit verification code").waitFor();
+    assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    if (screenshots) await mobile.screenshot({ path: join(screenshots, "account-mobile.png") });
+    const code = await newest(email);
+    await mobile.getByLabel("Eight-digit verification code").fill(code === "00000000" ? "11111111" : "00000000");
+    await mobile.getByRole("button", { name: "Verify and sign in" }).click();
+    await mobile.getByText("The code could not be verified. Try again.").waitFor();
+    await mobile.getByLabel("Eight-digit verification code").fill(code);
+    await mobile.getByRole("button", { name: "Verify and sign in" }).click();
+    await mobile.getByRole("heading", { name: "Waiting for workspace approval" }).waitFor();
+    await db.prepare(`INSERT INTO account_memberships
+      SELECT environment,'office',account_id,'viewer',NULL FROM account_identities
+      WHERE environment='test' AND provider='email' AND issuer='email' AND subject=?`).bind(email).run();
+    await mobile.getByRole("button", { name: "Check again" }).click();
+    await mobile.getByRole("heading", { name: "Synthetic workspace" }).waitFor();
+    assert.equal(await mobile.locator("#revision").textContent(), "5");
+    if (process.env.ACCOUNT_UI_HEADED === "1") {
+      // Local visual preview: inspect the two windows, then close them to finish.
+      await Promise.all([desktop, mobile].map(page => page.isClosed() ? undefined : page.waitForEvent("close", { timeout: 0 })));
+    }
   });
 
   await t.test("D1 failure rolls back account and identity and issues no cookie", async () => {
