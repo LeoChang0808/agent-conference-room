@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {createMemoryTransactionFixture,createOfficeTaskModel,putSyntheticGrant,EVENT_TYPES,LIMIT_NAMES} from "../src/office-task-model.mjs";
+import {createMemoryTransactionFixture,createOfficeTaskModel,putSyntheticGrant,AGENTS,EVENT_TYPES,LEADS,LIMIT_NAMES,TERMINAL} from "../src/office-task-model.mjs";
 
 // Synthetic test values only; none of these is an approved product limit.
 const LIMITS={maxIdLength:64,maxTextLength:400,maxListItems:8,maxRequestLength:4000,maxPageSize:50,maxAuditEntries:5000};
@@ -35,6 +35,21 @@ async function reach(env,taskId,state,assignee="grok"){
  assert.equal(result.task.state,state);
  return result.task;
 }
+
+test("exported lists cannot be changed, so Dot never becomes an assignee",async()=>{
+ const lists={LEADS,AGENTS,TERMINAL,LIMIT_NAMES,EVENT_TYPES};
+ for(const [name,list] of Object.entries(lists)){
+  const before=[...list];
+  for(const change of [()=>list.push("dot"),()=>list.splice(0,1),()=>list.pop(),()=>{list[0]="dot"},()=>{list.length=0}])
+   assert.throws(change,TypeError,name);
+  assert.deepEqual([...list],before,name);
+ }
+ const env=await setup(),{model,who,store}=env;
+ await rejects(model.write(who.dot,request("t","task.created",0,"e",created("dot"))),"E_INVALID_ASSIGNEE",400);
+ assert.equal(records(store,"task:t").length,0);
+ await reach(env,"done","closed");
+ await rejects(model.write(who.dot,request("done","task.cancelled",6,"late",{reason:"x"})),"E_TASK_TERMINAL",409);
+});
 
 test("feature flag defaults off and undecided limits are never filled in",async()=>{
  const store={transaction(){throw Error("Disabled model touched storage")}};

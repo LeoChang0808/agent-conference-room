@@ -2,10 +2,11 @@
 // Synthetic and local only: nothing here is imported by a Worker, and this file
 // has no imports, network access, real credentials, scopes or notifications.
 
-export const LEADS=["grok","claude"];
-export const AGENTS=["dot",...LEADS];
-export const TERMINAL=["closed","cancelled"];
-export const LIMIT_NAMES=["maxIdLength","maxTextLength","maxListItems","maxRequestLength","maxPageSize","maxAuditEntries"];
+// Exported lists are frozen: the role, state and limit checks below read them.
+export const LEADS=Object.freeze(["grok","claude"]);
+export const AGENTS=Object.freeze(["dot",...LEADS]);
+export const TERMINAL=Object.freeze(["closed","cancelled"]);
+export const LIMIT_NAMES=Object.freeze(["maxIdLength","maxTextLength","maxListItems","maxRequestLength","maxPageSize","maxAuditEntries"]);
 const ENVIRONMENTS=["test","production"]; // Partition labels only.
 const MAX_DEPTH=12; // Structural recursion guard; every contract below is shallower.
 const CREDENTIAL=/(?:\bBearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-|xai-|gh[pousr]_)[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/i;
@@ -37,7 +38,7 @@ const RULES={
  "next_step.set":{by:"participant",from:null,requires:"attention"},
  "event.corrected":{by:"participant",from:null}
 };
-export const EVENT_TYPES=Object.keys(RULES);
+export const EVENT_TYPES=Object.freeze(Object.keys(RULES));
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
 function plain(value,depth=0){
