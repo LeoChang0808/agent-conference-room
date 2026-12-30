@@ -32,7 +32,8 @@ export function createOfficeAccountOidcFixture({
       !clientId.startsWith("syn-" + environment + "-") || !syntheticOrigin(origin) ||
       typeof now !== "function" || !Number.isSafeInteger(transactionMs) || transactionMs < 1 ||
       typeof provider?.exchange !== "function" || typeof provider?.verify !== "function" ||
-      typeof account?.setup?.trustIdentity !== "function" || typeof account?.model?.signIn !== "function") {
+      typeof account?.setup?.trustIdentity !== "function" || typeof account?.model?.signIn !== "function" ||
+      typeof account?.model?.signOut !== "function") {
     throw new TypeError("Expected explicit synthetic OIDC fixture settings");
   }
 
@@ -57,7 +58,10 @@ export function createOfficeAccountOidcFixture({
       const state = opaqueValue();
       const nonce = opaqueValue();
       const verifier = opaqueValue();
-      transactions.set(state, { browser, nonce, verifier, environment, clientId, redirectUri, expiresAt: at + transactionMs });
+      transactions.set(state, {
+        browser, previousSession: context.session, nonce, verifier, environment, clientId,
+        redirectUri, expiresAt: at + transactionMs,
+      });
 
       const url = new URL(AUTHORIZATION_URL);
       url.search = new URLSearchParams({
@@ -98,10 +102,27 @@ export function createOfficeAccountOidcFixture({
           !Number.isSafeInteger(claims.exp) || verifiedAt >= claims.exp ||
           typeof claims.sub !== "string" || !/^syn-[a-z0-9-]+$/.test(claims.sub)) rejectLogin();
 
+      // The account fixture is synchronous. Only a transaction started against
+      // this browser's current session may commit after the provider await.
+      const previous = transaction.previousSession;
+      if (context.session !== previous) rejectLogin();
+
       const proof = account.setup.trustIdentity({
         synthetic: true, environment, provider: "google", issuer: GOOGLE_IDENTITY_ISSUER, sub: claims.sub,
       });
-      context.session = account.model.signIn(proof);
+      const next = account.model.signIn(proof);
+      if (previous) {
+        try {
+          account.model.signOut(previous.sessionId);
+        } catch (error) {
+          // An expired or already revoked session is already unusable.
+          if (error?.code !== "E_UNAUTHENTICATED" || error.status !== 401) {
+            account.model.signOut(next.sessionId);
+            throw error;
+          }
+        }
+      }
+      context.session = next;
       return { redirectTo: "/workspace" };
     } catch {
       rejectLogin();

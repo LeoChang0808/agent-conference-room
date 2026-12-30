@@ -17,7 +17,7 @@ function fixture(options = {}) {
   const codes = new Map();
   const envelopes = new WeakMap();
   const calls = { exchange: 0, verify: 0 };
-  let signIns = 0;
+  const minted = [];
   const provider = {
     async exchange(binding) {
       calls.exchange++;
@@ -44,8 +44,12 @@ function fixture(options = {}) {
   const { setup, model } = createOfficeAccountOidcFixture({
     environment: "test", clientId, origin, now: () => clock.at, transactionMs: 50, provider,
     account: { setup: account.setup, model: { signIn(proof) {
-      signIns++;
-      return account.model.signIn(proof);
+      const session = account.model.signIn(proof);
+      minted.push(session);
+      return session;
+    }, signOut(sessionId) {
+      options.beforeSignOut?.(sessionId);
+      account.model.signOut(sessionId);
     } } },
     enabled: true, ...options.config,
   });
@@ -64,7 +68,7 @@ function fixture(options = {}) {
     });
     return { code, state: url.searchParams.get("state") };
   }
-  return { setup, model, start, issue, account, clock, calls, get signIns() { return signIns; } };
+  return { setup, model, start, issue, account, clock, calls, minted, get signIns() { return minted.length; } };
 }
 
 test("default off, fixed authorization and return targets, same-origin browser-bound CSRF", () => {
@@ -191,4 +195,66 @@ test("clock rollback, exact expiry and expiry during provider exchange all fail 
   assert.equal(slow.calls.exchange, 1);
   assert.equal(slow.signIns, 0);
   assert.equal(slow.setup.sessionFor(other.browser), undefined);
+});
+
+const invalidSession = { code: "E_UNAUTHENTICATED", status: 401 };
+
+test("same-browser re-login and account switch revoke the old session, failed reauth preserves it", async () => {
+  const f = fixture();
+  const device = f.setup.createBrowser();
+  const login = options => f.model.callback(device.browser, f.issue(f.start(device), options));
+  await login();
+  const first = f.setup.sessionFor(device.browser);
+  await assert.rejects(login({ validSignature: false }), rejection);
+  assert.deepEqual(f.setup.sessionFor(device.browser), first);
+
+  await login();
+  const second = f.setup.sessionFor(device.browser);
+  assert.equal(second.accountId, first.accountId);
+  assert.notEqual(second.sessionId, first.sessionId);
+  assert.throws(() => f.account.model.signOut(first.sessionId), invalidSession);
+
+  await login({ claims: { sub: "syn-switch" } });
+  const third = f.setup.sessionFor(device.browser);
+  assert.notEqual(third.accountId, second.accountId);
+  assert.throws(() => f.account.model.signOut(second.sessionId), invalidSession);
+
+  f.clock.at += 100;
+  assert.throws(() => f.account.model.signOut(third.sessionId), invalidSession);
+  await login();
+  assert.equal(f.setup.sessionFor(device.browser).accountId, first.accountId);
+});
+
+test("distinct concurrent callbacks on one browser mint at most one session", async () => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const f = fixture({ beforeExchange: () => f.calls.exchange === 1 ? wait : undefined });
+  const device = f.setup.createBrowser();
+  const slow = f.model.callback(device.browser, f.issue(f.start(device)));
+  try {
+    await f.model.callback(device.browser, f.issue(f.start(device)));
+  } finally {
+    release();
+  }
+  await assert.rejects(slow, rejection);
+  assert.equal(f.calls.verify, 2);
+  assert.equal(f.signIns, 1);
+  assert.deepEqual(f.setup.sessionFor(device.browser), f.minted[0]);
+});
+
+test("unexpected revocation error aborts completion and rolls back the tentative session", async () => {
+  let failFor;
+  const f = fixture({ beforeSignOut: id => {
+    if (id === failFor) throw new Error("Synthetic revocation fault");
+  } });
+  const device = f.setup.createBrowser();
+  const login = () => f.model.callback(device.browser, f.issue(f.start(device)));
+  await login();
+  const original = f.setup.sessionFor(device.browser);
+  failFor = original.sessionId;
+  await assert.rejects(login(), rejection);
+  assert.deepEqual(f.setup.sessionFor(device.browser), original);
+  assert.equal(f.minted.length, 2);
+  assert.throws(() => f.account.model.signOut(f.minted[1].sessionId), invalidSession);
+  f.account.model.signOut(original.sessionId);
 });
