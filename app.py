@@ -4,6 +4,7 @@ import argparse, json, os, secrets, threading, urllib.request, urllib.error, uui
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from connections import states, start_login, call_claude
 
 AGENTS = ("GPT", "Claude", "Grok")
 PHASES = ("proposal", "review", "revision")
@@ -160,6 +161,8 @@ def server(store,port=8765):
             with store.lock:
                 if self.path=="/rooms":
                     return self.respond(200,list(store.rooms.values()))
+                if self.path=="/connections":
+                    return self.respond(200,states())
             return self.respond(404,{"error":"Not found"})
         def do_POST(self):
             if not self.check_host() or self.headers.get("X-Room-Token")!=token:
@@ -172,6 +175,9 @@ def server(store,port=8765):
                 if not 0<length<=MAX_HTTP: raise ValueError("資料過大或無效")
                 d=json.loads(self.rfile.read(length))
                 with store.lock:
+                    if self.path=="/oauth/start":
+                        if d.get("confirm") is not True: raise ValueError("請確認啟動官方登入流程")
+                        return self.respond(200,start_login(d["agent"],store.path.parent))
                     if self.path=="/create":
                         room=new_room(d["title"],d["context"]);store.rooms[room["id"]]=room
                     else:
@@ -186,6 +192,13 @@ def server(store,port=8765):
                             if d.get("packet")!=p: raise ValueError("封包已變更，請重新預覽")
                             content,model=call_api(d["agent"],p)
                             submit(room,d["agent"],d["phase"],content,"api",model)
+                        elif self.path=="/cli/claude":
+                            if d.get("confirm") is not True: raise ValueError("請確認外傳與訂閱用量")
+                            if d.get("agent")!="Claude": raise ValueError("本入口只接受 Claude")
+                            p=packet(room,"Claude",d["phase"])
+                            if p!=d.get("packet"): raise ValueError("封包已變更，請重新產生")
+                            content,model=call_claude(p)
+                            submit(room,"Claude",d["phase"],content,"claude_cli",model)
                         elif self.path=="/decision":
                             decision(room,d["text"],d["dissent"],d["status"])
                         elif self.path=="/export":
