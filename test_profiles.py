@@ -1,5 +1,6 @@
 import json,re,subprocess,tempfile,threading,unittest,urllib.request
 from pathlib import Path
+from unittest.mock import patch
 from app import Store,server
 from i18n import tr
 from cloud_operator import CloudOperator,OperatorError
@@ -72,6 +73,19 @@ class ProfileTests(unittest.TestCase):
         put(p['secret'],PS);d=json.loads(p['auth'].read_text());d['kv_namespaces'][0]['id']=TK;put(p['auth'],d);r=Runner();o=CloudOperator(profile='production',profile_dir=root,runner=r)
         with self.assertRaises(OperatorError):o.list()
         self.assertEqual(r.calls,[])
+ def test_production_keychain_is_bound_to_its_resource(self):
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp);p,_=fixture(root);p['secret'].unlink()
+        command=['/usr/bin/security','find-generic-password','-s','com.tri-agent-room.production.operator','-a',RESOURCE,'-w']
+        with patch('profiles.subprocess.run',return_value=subprocess.CompletedProcess(command,0,PS+'\n','')) as keychain:
+            o=CloudOperator(profile='production',profile_dir=root,runner=Runner())
+            self.assertEqual(o.list()['environment'],'production')
+            keychain.assert_called_once_with(command,capture_output=True,text=True,timeout=5)
+        with patch('profiles.subprocess.run',return_value=subprocess.CompletedProcess(command,0,TS+'\n','')):
+            with self.assertRaises(ValueError):production_secret(root,resource=RESOURCE)
+        with patch('profiles.subprocess.run') as keychain:
+            with self.assertRaises(ValueError):production_secret(root,resource=TEST_MCP)
+            keychain.assert_not_called()
  def test_profile_default_and_production_fail_closed_http(self):
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp);calls=[];op=CloudOperator(profile='production',profile_dir=root,runner=lambda *a,**k:calls.append(a))

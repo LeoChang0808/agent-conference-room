@@ -3,6 +3,7 @@ import json,os,re,subprocess
 from pathlib import Path
 from cloud_status import CONFIG_DIR, _read_private, _read_origin, _read_secret, _MCP_URL
 PROFILES=('test','production')
+PRODUCTION_OPERATOR_KEYCHAIN_SERVICE = 'com.tri-agent-room.production.operator'
 
 def paths(profile='test',directory=CONFIG_DIR):
     if profile not in PROFILES:raise ValueError('Unknown environment profile')
@@ -45,8 +46,29 @@ def production_boundary(directory=CONFIG_DIR,read_path=None,write_path=None,secr
     if write and read_production_optin(write_path or prod['write'])!=(auth,resource):raise ValueError('Production write opt-in mismatch')
     return auth,resource
 
-def production_secret(directory=CONFIG_DIR,path=None):
-    prod=paths('production',directory);test=paths('test',directory);secret=_read_secret(path or prod['secret'])
+def _read_keychain_secret(resource):
+    if not resource or not _MCP_URL.fullmatch(resource) or not resource.startswith('https://tri-room-prod-mcp.'):
+        raise ValueError('A canonical Production resource is required for the Keychain lookup')
+    try:
+        result = subprocess.run(
+            ['/usr/bin/security', 'find-generic-password', '-s', PRODUCTION_OPERATOR_KEYCHAIN_SERVICE,
+             '-a', resource, '-w'],
+            capture_output=True, text=True, timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError('Production operator Keychain lookup timed out') from None
+    secret = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', secret):
+        raise ValueError('Production operator Keychain entry unavailable or invalid')
+    return secret
+
+
+def production_secret(directory=CONFIG_DIR,path=None,*,resource=None):
+    prod=paths('production',directory);test=paths('test',directory)
+    try:
+        secret = _read_secret(path or prod['secret'])
+    except FileNotFoundError:
+        secret = _read_keychain_secret(resource)
     if test['secret'].exists() and _read_secret(test['secret'])==secret:raise ValueError('Production must use an independent operator secret')
     return secret
 
@@ -66,8 +88,9 @@ if __name__=='__main__':
     parser.add_argument('--check-local-secrets',action='store_true',help='Check explicit write opt-in and separate operator secret without printing it')
     args=parser.parse_args()
     try:
-        production_boundary(write=args.check_local_secrets)
-        if args.check_local_secrets:production_secret()
+        _, resource = production_boundary(write=args.check_local_secrets)
+        if args.check_local_secrets:
+            production_secret(resource=resource)
         print('Production local configuration valid; remote identity and deployment remain unverified.')
     except (OSError,ValueError,TypeError,KeyError,UnicodeError):
         print('Production local configuration missing, unsafe, or not isolated. No network request made.',file=sys.stderr);sys.exit(1)

@@ -44,7 +44,7 @@ class CloudOperator:
             if self.profile=='production':
                 auth,resource=production_boundary(self.profile_dir,self.config,self.write_config,write=write)
                 verify_production(auth,resource,self.runner)
-                origin=resource.removesuffix('/mcp');secret=production_secret(self.profile_dir,self.secret)
+                origin=resource.removesuffix('/mcp');secret=production_secret(self.profile_dir,self.secret,resource=resource)
             else:
                 origin=_read_origin(self.config)
                 if write and _read_origin(self.write_config)!=origin:raise OperatorError('Operator write permission disabled')
