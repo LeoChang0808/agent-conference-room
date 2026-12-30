@@ -31,4 +31,4 @@ Anthropic 已於 2026-12-10 宣布 Claude Duet 結束研究預覽，Pro/Max/Ultr
 - https://support.claude.com/en/articles/17631495-get-started-with-claude-duet
 
 ## 已部署測試狀態的唯讀視圖
-實際 Cloudflare 合成測試房間與本機 room store 分開。選擇上方 Cloudflare 測試視圖才讀取 owner 以 0600、ignored 本機 opt-in 檔案明確設定的固定 MCP origin operator status，沒有任何遠端寫入、模型呼叫、席位批准或匯出。核准狀態和三輪提交數量分開顯示；status 不提供各席的提交身份，因此不推斷已提交席位。原生 App/CLI 狀態僅描述本機接入能力，不能證明遠端連線。
+實際 Cloudflare 合成測試房間與本機 room store 分開。選擇上方 Cloudflare 測試視圖才讀取 owner 以 0600、ignored 本機 opt-in 檔案明確設定的固定 MCP origin 的人類 operator status/export，沒有任何遠端寫入、模型呼叫或席位批准。Cloudflare 模式使用單一唯讀 export 過濾後的快照同時呈現核准狀態、三輪提交數量與各席回覆和時間，移除 grant/session/user ID、audit、token 和憑證內容，不傳出原始 export。下方本機工作區在雲端模式隱藏及停用，切回恢復本機內容。人類可同輪審閱，MCP Agent 原有同輪隔離不變。原生 App/CLI 狀態僅描述本機接入能力，不能證明遠端連線。

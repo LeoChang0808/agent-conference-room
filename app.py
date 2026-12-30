@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from connections import states, start_login, call_claude
-from cloud_status import read_status
+from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 
 AGENTS = ("GPT", "Claude", "Grok")
@@ -167,7 +167,7 @@ class Store:
         if rid not in self.rooms: raise ValueError("議題不存在")
         return self.rooms[rid]
 
-def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR):
+def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details):
     token=secrets.token_urlsafe(32)
     html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office())
     for key in ("dot","duet","grok"):
@@ -199,11 +199,11 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                 self.end_headers();self.wfile.write(data)
                 return
             if self.headers.get("X-Room-Token")!=token: return self.respond(403,{"error":"請重新整理頁面"})
-            if self.path=="/cloud-status":
+            if self.path in ("/cloud-status","/cloud-details"):
                 origin=self.headers.get("Origin")
-                if origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}"):
+                if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") or (origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}")):
                     return self.respond(403,{"error":"Origin not allowed"})
-                return self.respond(200,cloud_status_reader())
+                return self.respond(200,cloud_status_reader() if self.path=="/cloud-status" else cloud_details_reader())
             with store.lock:
                 if self.path=="/rooms":
                     return self.respond(200,list(store.rooms.values()))

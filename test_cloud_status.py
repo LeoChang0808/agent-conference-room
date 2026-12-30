@@ -52,7 +52,7 @@ class CloudStatusTests(unittest.TestCase):
                 self.assertIn(TEST_ORIGIN+"/operator",kwargs["input"])
                 self.assertIn('data = "{\\"action\\":\\"status\\"}"',kwargs["input"])
                 self.assertIn("--max-redirs",args);self.assertNotIn("--location",args)
-                return subprocess.CompletedProcess(args,0,json.dumps(fixture()),"")
+                return subprocess.CompletedProcess(args,0,json.dumps(fixture())+"\n200","")
             result=read_status(path,runner=fake,config_path=cfg)
             self.assertTrue(result["available"])
             self.assertNotIn("PRIVATE",json.dumps(result))

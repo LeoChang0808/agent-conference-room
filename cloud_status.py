@@ -1,4 +1,4 @@
-"""Read-only Cloudflare synthetic-room metadata; never returns credentials, IDs or text."""
+"""Read-only synthetic-room dashboard. No identifiers, credentials, audit or raw export."""
 import json
 import os
 import re
@@ -19,6 +19,7 @@ SEATS = ("dot", "claude", "grok")
 PHASES = ("proposal", "review", "revision")
 TTL_MS = 12 * 60 * 60 * 1000
 MAX_RESPONSE = 65536
+MAX_EXPORT = 1024 * 1024
 
 
 def _read_private(path, limit):
@@ -87,28 +88,112 @@ def sanitize(payload, now_ms=None):
             "checked_at": datetime.fromtimestamp(now_ms / 1000, timezone.utc).isoformat()}
 
 
-def read_status(path=SECRET_PATH, runner=subprocess.run, config_path=CONFIG_PATH):
+def sanitize_details(payload, now_ms=None, sensitive_values=()):
+    """Select only human-visible synthetic discussion text and timestamps.
+    Counts and phase are derived from the very same export snapshot; no raw data returned.
+    """
+    if not isinstance(payload, dict) or payload.get("id") != "synthetic-v1":
+        raise ValueError("Unexpected room")
+    raw_rounds = payload.get("rounds")
+    topic, context = payload.get("topic"), payload.get("context")
+    if (not isinstance(topic, str) or not topic.startswith("[SYNTHETIC]") or len(topic)>200
+            or not isinstance(context,str) or not context.strip() or len(context)>12000
+            or not isinstance(raw_rounds,dict) or set(raw_rounds)!=set(PHASES)):
+        raise ValueError("Unexpected synthetic content")
+    grants=payload.get("grants")
+    if not isinstance(grants,dict) or len(grants)>30:
+        raise ValueError("Unexpected grant metadata")
+    # Known identifiers are never copied into the returned result, even if quoted in a response.
+    identifiers={s for s in sensitive_values if isinstance(s,str) and 0<len(s)<=256}
+    for grant_id,grant in grants.items():
+        if isinstance(grant_id,str) and 0<len(grant_id)<=256:
+            identifiers.add(grant_id)
+        if isinstance(grant,dict):
+            for key in ("userId","grantId","session","sessionId","accessToken","refreshToken","token","secret"):
+                value=grant.get(key)
+                if isinstance(value,str) and 0<len(value)<=256:
+                    identifiers.add(value)
+    def redact(value):
+        # Strip complete credential patterns before identifiers, so no token suffix is exposed.
+        value=re.sub(r"(?i)\b(?:bearer\s+)[A-Za-z0-9._~+/:=\-]{16,}","Bearer [redacted]",value)
+        value=re.sub(r"(?<![A-Za-z0-9])\d+:[A-Za-z0-9_-]{10,}:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])","[credential redacted]",value)
+        for literal in sensitive_values:
+            if isinstance(literal,str) and literal:
+                value=value.replace(literal,"[redacted]")
+        for identifier in sorted(identifiers,key=len,reverse=True):
+            value=re.sub(r"(?<![A-Za-z0-9])"+re.escape(identifier)+r"(?![A-Za-z0-9])","[redacted]",value)
+        value=re.sub(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b","[redacted]",value)
+        value=re.sub(r"(?i)\b(?:access[_ -]?token|refresh[_ -]?token|operator[_ -]?secret|client[_ -]?secret|api[_ -]?key)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9._~+/:=\-]{8,}","[credential redacted]",value)
+        value=re.sub(r"\b(?:sk-|xai-|gh[pousr]_)[A-Za-z0-9_-]{16,}","[credential redacted]",value)
+        return value
+    details={}
+    for phase in PHASES:
+        records=raw_rounds[phase]
+        if not isinstance(records,dict) or any(seat not in SEATS for seat in records):
+            raise ValueError("Unexpected round seats")
+        details[phase]={}
+        for seat,item in records.items():
+            if not isinstance(item,dict) or item.get("seat")!=seat:
+                raise ValueError("Unexpected seat record")
+            body,at=item.get("text"),item.get("at")
+            if not isinstance(body,str) or not body.strip() or len(body)>6000 or not isinstance(at,str) or len(at)>40:
+                raise ValueError("Unexpected round content")
+            parsed=datetime.fromisoformat(at.replace("Z","+00:00"))
+            if parsed.tzinfo is None:
+                raise ValueError("Missing timestamp offset")
+            details[phase][seat]={"text":redact(body),"at":parsed.astimezone(timezone.utc).isoformat()}
+    counts={p:len(details[p]) for p in PHASES}
+    phase=payload.get("phase")
+    if phase in PHASES:
+        idx=PHASES.index(phase)
+        if (any(counts[p]!=3 for p in PHASES[:idx]) or counts[phase]==3
+                or any(counts[p]!=0 for p in PHASES[idx+1:])):
+            raise ValueError("Inconsistent round progress")
+    elif phase=="awaiting_human" and sum(counts.values())!=9:
+        raise ValueError("Inconsistent final progress")
+    elif phase=="closed" and (counts["review"] and counts["proposal"]!=3 or counts["revision"] and counts["review"]!=3):
+        raise ValueError("Inconsistent closed-room progress")
+    if "counts" in payload and payload["counts"]!=counts:
+        raise ValueError("Inconsistent aggregate")
+    snapshot=sanitize({"id":payload["id"],"phase":phase,"open":payload.get("open"),"counts":counts,"grants":grants},now_ms)
+    snapshot.update({"topic":redact(topic),"context":redact(context),"rounds":details})
+    return snapshot
+
+
+def _read_remote(action,path,runner,config_path):
+    # Only internal fixed read actions may use the operator credential; never from HTTP input.
+    if action not in ("status","export"):
+        raise ValueError("Unsupported dashboard read")
     try:
         origin = _read_origin(config_path)
         secret = _read_secret(path)
     except (OSError, ValueError, UnicodeError):
         return {"source": "cloudflare", "available": False, "reason": "not_configured"}
-    # The bearer is supplied only via stdin to curl; no argv, environment, redirects or raw logs.
-    # --disable must be first to ignore local .curlrc. Only this fixed endpoint/action is permitted.
+    limit=MAX_RESPONSE if action=="status" else MAX_EXPORT
     config = ('url = "' + origin + '/operator"\n'
               'request = "POST"\n'
               'header = "Authorization: Bearer ' + secret + '"\n'
               'header = "Content-Type: application/json"\n'
-              'data = "{\\"action\\":\\"status\\"}"\n')
+              'data = "{\\"action\\":\\"' + action + '\\"}"\n')
     try:
         response = runner(["/usr/bin/curl", "--disable", "--config", "-", "--proto", "=https",
                            "--tlsv1.2", "--max-redirs", "0", "--connect-timeout", "5",
-                           "--max-time", "12", "--max-filesize", str(MAX_RESPONSE), "--fail",
-                           "--silent", "--show-error"],
+                           "--max-time", "12", "--max-filesize", str(limit), "--fail",
+                           "--silent", "--show-error", "--write-out", "\n%{http_code}"],
                           input=config, text=True, capture_output=True, timeout=15,
                           env={"PATH": "/usr/bin:/bin"})
-        if response.returncode or len(response.stdout) > MAX_RESPONSE:
-            raise ValueError("Status request failed")
-        return sanitize(json.loads(response.stdout))
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, UnicodeError):
+        body,sep,http_code=response.stdout.rpartition("\n")
+        if response.returncode or not sep or http_code!="200" or len(body.encode("utf-8"))>limit:
+            raise ValueError("Dashboard read failed")
+        data=json.loads(body)
+        return sanitize(data) if action=="status" else sanitize_details(data,sensitive_values=(secret,))
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, UnicodeError, OverflowError):
         return {"source": "cloudflare", "available": False, "reason": "unavailable"}
+
+
+def read_status(path=SECRET_PATH, runner=subprocess.run, config_path=CONFIG_PATH):
+    return _read_remote("status",path,runner,config_path)
+
+
+def read_details(path=SECRET_PATH, runner=subprocess.run, config_path=CONFIG_PATH):
+    return _read_remote("export",path,runner,config_path)

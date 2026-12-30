@@ -55,9 +55,9 @@ python3 -m unittest -v
 
 ## Cloudflare 合成測試唯讀視圖
 
-上方切換「Cloudflare 測試」後，才會呼叫固定測試 origin 的 operator status；30 秒更新一次（頁面可見時），也可手動讀取或切回本機。本機議題工作區始終獨立，不向遠端傳送。
+上方切換「雲端（Cloudflare）」後，才會呼叫固定測試 origin 的人類 operator 唯讀 export；同一快照產生會議室進度及下方每輪的每席已收到回覆、時間與待提交狀態。30 秒更新一次（頁面可見時），也可手動讀取。雲端模式隱藏並停用本機編輯器、手動/API 按鈕；切回本機恢復同一議題選取與未送出輸入。本機議題工作區始終獨立，不向遠端傳送。
 
-測試機需要兩個已忽略版控的本機檔案，皆僅 owner、0600：cloudflare-room/.env.cloud-status.local 明確設定 enabled=true 與 mcp_url（完整 canonical HTTPS，形如 https://room.example.workers.dev/mcp，須為本人已核准的目標），以及既有 cloudflare-room/.env.operator.local。缺少任一、權限不當、非 HTTPS、非 workers.dev 正規網址、非 /mcp 或含 query/fragment/port 都會拒絕，且不發送網路請求。不從 HTTP 或環境參數設定目的地；伺服器透過 curl stdin 傳送 bearer，僅 POST 固定 action=status。不得將憑證交給瀏覽器或 Agent，也不讀 export 或回覆。UI 僅顯示合成房間識別、階段、三輪聚合數量、席位核准/待核准/未申請/撤銷/過期，以及最後查詢時間；核准並不代表 Agent 在線、工作中或各席已提交。讀取失敗清除已知狀態，顯示未確認。沒有設定時不會發送網路請求。
+測試機需要兩個已忽略版控的本機檔案，皆僅 owner、0600：cloudflare-room/.env.cloud-status.local 明確設定 enabled=true 與 mcp_url（完整 canonical HTTPS，形如 https://room.example.workers.dev/mcp，須為本人已核准的目標），以及既有 cloudflare-room/.env.operator.local。缺少任一、權限不當、非 HTTPS、非 workers.dev 正規網址、非 /mcp 或含 query/fragment/port 都會拒絕，且不發送網路請求。不從 HTTP 或環境參數設定目的地；伺服器透過 curl stdin 傳送 bearer，僅允許內部固定 action=status 或 export，拒絕跳轉。不得將憑證交給瀏覽器或 Agent。人類唯讀 dashboard 的 export 在本機 server 嚴格過濾，只提供合成房間題目、背景、階段、聚合數量、席位授權狀態及每席各輪文字與時間；不提供 grant/session/user ID、audit、token 或原始 export，並移除已知識別碼和憑證字串。回覆以不執行的純文字顯示，無 HTML 或可點選的外部連結。人類操作員可同輪審閱，MCP Agent 的原有同輪隔離規則不變。席位核准不證明即時在線或工作中。讀取失敗清除已知狀態，顯示未確認而非零份回覆。沒有設定時不會發送網路請求。
 
 ## Dot 本機 OAuth bridge（Cloudflare 合成測試）
 
