@@ -36,7 +36,9 @@ function weatherDate(month,hour,weather){
   }
   throw Error("Missing test weather slot");
 }
+// Sample within the clear slot when both independent cloud paths are in view.
 const clearDate=weatherDate(6,12,"clear");
+clearDate.setUTCMinutes(4,47);
 
 before(async()=>{
   tmp=await mkdtemp(join(tmpdir(),"tri-agent-office-test-"));
@@ -146,9 +148,25 @@ test("desktop: clear clouds drift independently, stay in phase across reload, an
   assert.equal(await page.locator(scene).getAttribute("data-office-weather"),"clear");
   assert.equal(await css(page,near,"animation-name"),"officeCloudDrift");
   assert.notEqual(await css(page,near,"animation-duration"),await css(page,far,"animation-duration"));
-  const drift=await css(page,near,"transform");
-  await page.waitForTimeout(150);
-  assert.notEqual(await css(page,near,"transform"),drift);
+  for(const selector of [near,far]){
+    const drift=await page.locator(selector).evaluate(cloud=>{
+      const shape=cloud.querySelector("path");
+      const matrix=shape.getCTM();
+      const animation=cloud.getAnimations()[0];
+      animation.pause();
+      animation.effect.updateTiming({delay:0});
+      const position=time=>{
+        animation.currentTime=time;
+        const {e:x,f:y}=cloud.getCTM();
+        return {x,y};
+      };
+      const from=position(animation.effect.getTiming().duration*.30);
+      const to=position(animation.effect.getTiming().duration*.45);
+      return {shear:matrix.b,dx:to.x-from.x,dy:to.y-from.y};
+    });
+    assert(Math.abs(drift.shear)<.001,"the window must not tilt the cloud");
+    assert(drift.dx>40&&Math.abs(drift.dy/drift.dx)<.1,"clouds travel along the horizon ("+JSON.stringify(drift)+")");
+  }
   const animOffset=async()=>parseFloat(await css(page,near,"animation-delay"));
   const offset=await animOffset();
   assert(offset<0);
@@ -165,6 +183,10 @@ test("desktop: clear clouds drift independently, stay in phase across reload, an
   assert.equal(await page.getByRole("button",{name:"Lite mode",exact:true}).getAttribute("title"),"Reduce scene motion and visual effects");
   await assertSceneControls(page);
   await capture(page,"desktop-en-clear");
+  const desktopLite=page.getByRole("button",{name:"Lite mode",exact:true});
+  await desktopLite.click();
+  await capture(page,"desktop-en-lite");
+  await desktopLite.click();
 
   await setTime(page,new Date(clearDate.getTime()+2*3600000),"clear");
   assert.notEqual(await page.locator(sun).getAttribute("transform"),middaySun);
@@ -191,6 +213,7 @@ test("mobile: lite toggle survives reload and clock, manual refresh and 30-secon
     svg.getAnimations({subtree:true}).filter(anim=>anim.effect.getTiming().iterations===Infinity).length
   );
   const standardCount=await infiniteAnimations();
+  await capture(page,"mobile-zh-clear");
   await lite.focus();
   await page.keyboard.press("Space");
   assert.equal(await lite.getAttribute("aria-pressed"),"true");

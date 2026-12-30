@@ -118,6 +118,11 @@ class Office:
         <radialGradient id="blueGlow"><stop stop-color="#61baf4" stop-opacity=".3"/><stop offset="1" stop-color="#61baf4" stop-opacity="0"/></radialGradient>
         <filter id="softShadow" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
         <filter id="roomSoft" x="-35%" y="-35%" width="170%" height="180%"><feGaussianBlur stdDeviation="13"/></filter>
+        <linearGradient id="office-clear-cloud-shade" x2="0" y2="1">
+          <stop stop-color="#fff" stop-opacity=".23"/>
+          <stop offset=".47" stop-color="#fff" stop-opacity="0"/>
+          <stop offset="1" stop-color="#527299" stop-opacity=".45"/>
+        </linearGradient>
         <pattern id="office-rain-pattern" width="44" height="57" patternUnits="userSpaceOnUse"><path d="M5 5l-4 12m24 9l-4 12m18 6l-4 12" stroke="#c2dce9" stroke-width="1.3" stroke-linecap="round" opacity=".67"/></pattern>
         <pattern id="office-snow-pattern" width="52" height="64" patternUnits="userSpaceOnUse"><g fill="#f3f8fc" opacity=".85"><circle cx="7" cy="9" r="1.7"/><circle cx="38" cy="21" r="2.3"/><circle cx="19" cy="37" r="1.2"/><circle cx="45" cy="52" r="1.5"/><circle cx="4" cy="59" r="1.1"/></g></pattern>
         <style>
@@ -125,8 +130,8 @@ class Office:
         .office-weather-layer,.office-snow-cap,.office-daylight,.office-city-light,.office-city-building{transition:opacity 1.8s ease,fill 1.8s ease}
         #office-clear-clouds{display:none}
         [data-office-weather="clear"] #office-clear-clouds{display:inline}
-        #office-clear-cloud-near{transform:translate(327px,0)}
-        #office-clear-cloud-far{transform:translate(519px,0)}
+        #office-clear-cloud-near{transform:translate(305px,0)}
+        #office-clear-cloud-far{transform:translate(505px,0)}
         @media(prefers-reduced-motion:no-preference){
           [data-office-weather="clear"]:not([data-office-reduced="true"]) .office-clear-cloud{
             animation:officeCloudDrift var(--drift-duration) linear var(--drift-delay) infinite
@@ -193,7 +198,8 @@ class Office:
         # A separate RNG keeps the existing floor, skyline and furniture unchanged.
         gx,gy=self.p(.38,.015,199)
         width=(W-.76)*SX
-        self.add(f'<g transform="matrix(1,.508108,0,1,{gx:.2f},{gy:.2f})" aria-hidden="true" pointer-events="none"><clipPath id="office-window-clip"><rect width="{width:.2f}" height="179"/></clipPath><g clip-path="url(#office-window-clip)">')
+        window_shear=f"{SY/SX:.6f}"
+        self.add(f'<g transform="matrix(1,{window_shear},0,1,{gx:.2f},{gy:.2f})" aria-hidden="true" pointer-events="none"><clipPath id="office-window-clip"><rect width="{width:.2f}" height="179"/></clipPath><g clip-path="url(#office-window-clip)">')
         star_rng=random.Random(8531)
         self.add('<g id="office-stars" class="office-weather-layer" opacity="0" fill="#dbeafd">')
         for i in range(39):
@@ -201,13 +207,15 @@ class Office:
         self.add('</g><g id="office-sun" class="office-weather-layer" transform="translate(385 45)">')
         self.add('<g transform="matrix(1,-.508108,0,1,0,0)"><circle r="23" fill="#fbe5ac" opacity=".18"/><circle id="office-sun-core" r="12" fill="#ffe9ae" opacity=".89"/></g></g>')
         self.add('<g id="office-moon" class="office-weather-layer" opacity="0" transform="translate(360 38)"><g transform="matrix(1,-.508108,0,1,0,0)"><circle r="19" fill="#c6dcf6" opacity=".11"/><path d="M7 -11A13 13 0 1 0 11 9A12.5 12.5 0 0 1 7 -11Z" fill="#e0edf9" opacity=".95"/></g></g>')
-        # Two translucent silhouettes in the sky plane. Both ends of each
-        # drift are beyond the glass so the loop never jumps within the clip.
-        self.add('<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb">')
-        self.add('<g transform="translate(-150 56)"><g id="office-clear-cloud-near" class="office-clear-cloud" style="--drift-rise:-6px;--drift-dip:3px">')
-        self.add('<path transform="skewY(-17)" d="M2 12C12 10 15 3 30 4C39-8 51-7 61 0C73-8 85-2 90 5C105 4 112 9 119 13C101 16 76 17 56 16C34 16 18 18 2 12Z"/></g></g>')
-        self.add('<g transform="translate(-150 36)"><g id="office-clear-cloud-far" class="office-clear-cloud" style="--drift-rise:3px;--drift-dip:-4px" opacity=".7">')
-        self.add('<path transform="skewY(-17)" d="M0 8C10 5 17 6 24 2C36-6 45-4 52 0C69-4 73 3 86 5C93 6 97 8 100 10C82 14 67 12 53 13C32 14 16 12 0 8Z"/></g></g></g>')
+        # Clip in the window plane, then undo its shear for both the cloud
+        # geometry and motion so the distant clouds follow the horizon.
+        self.add(f'<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb" transform="matrix(1,-{window_shear},0,1,0,0)">')
+        self.add('<g transform="translate(-150 162)"><g id="office-clear-cloud-near" class="office-clear-cloud" style="--drift-rise:-4px;--drift-dip:2px">')
+        self.add('<path id="office-clear-cloud-near-shape" d="M12 37C3 36-1 32 1 26C3 20 10 17 17 18C19 11 27 7 35 10C40 2 49-1 58 1C66 2 72 7 75 13C83 10 91 14 94 21C101 20 108 24 108 30C108 37 99 41 87 41C74 42 67 39 56 41C44 43 32 40 27 40C21 40 15 40 12 37Z"/>')
+        self.add('<use href="#office-clear-cloud-near-shape" fill="url(#office-clear-cloud-shade)"/></g></g>')
+        self.add('<g transform="translate(-150 215)"><g id="office-clear-cloud-far" class="office-clear-cloud" style="--drift-rise:2px;--drift-dip:-3px" opacity=".76">')
+        self.add('<path id="office-clear-cloud-far-shape" d="M8 27C2 26-1 22 1 17C3 13 9 11 15 12C18 6 24 4 31 6C36 0 44-2 52 2C58 4 61 7 64 12C70 10 76 13 78 17C85 17 90 21 88 26C86 31 79 32 68 32C59 32 54 31 47 32C35 33 29 30 22 30C17 30 11 30 8 27Z"/>')
+        self.add('<use href="#office-clear-cloud-far-shape" fill="url(#office-clear-cloud-shade)"/></g></g></g>')
         self.add('<g id="office-clouds" class="office-weather-layer" opacity="0" fill="#c3d4df">')
         for x,y,scale in ((25,31,.85),(139,51,1.26),(273,20,.97),(401,58,1.12)):
             self.add(f'<path d="M-27 12C-30 4-23-3-14-3C-13-16 8-18 14-5C30-10 43 3 36 12Z" transform="translate({x} {y}) scale({scale})" opacity=".72"/>')
