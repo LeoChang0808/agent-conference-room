@@ -5,9 +5,9 @@ from html import escape
 
 SX, SY, OX, OY = 37, 18.8, 544, 258
 W, D = 14, 11.4
-AGENTS = (("GPT", "dot", "DOT / GPT", "#e781a3"),
-          ("Claude", "duet", "CLAUDE DUET", "#d98a65"),
-          ("Grok", "grok", "GROK BOT", "#a5b5d9"))
+AGENTS = (("GPT", "dot", "Dot / GPT", "#e781a3"),
+          ("Claude", "duet", "Claude Duet", "#d98a65"),
+          ("Grok", "grok", "Grok Bot", "#a5b5d9"))
 # The same physical routes are used in both directions. Waypoints follow open floor,
 # avoid the desk tops, round table, bookcase and lounge, and end at existing chairs.
 AGENT_ROUTES = {
@@ -109,7 +109,7 @@ class Office:
         X,Y=self.p(x,.05,z)
         self.add(f'<text transform="matrix(1,.508,0,1,{X:.1f},{Y:.1f})" font-size="{size}" fill="{color}" font-weight="{weight}">{escape(text)}</text>')
     def start(self):
-        self.add('''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 810" role="img" aria-label="深藍色等角辦公室，三個 AI 專屬工作站、會議桌與休憩區">
+        self.add('''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 810" role="group" aria-label="深藍色等角辦公室，三個 AI 專屬工作站、會議桌與休憩區">
         <defs><linearGradient id="bgOffice" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#142638"/><stop offset=".58" stop-color="#071525"/><stop offset="1" stop-color="#050d1b"/></linearGradient>
         <linearGradient id="skyGlass" x1="0" y1="0" x2="0" y2="1"><stop id="office-sky-top" stop-color="#254d7c"/><stop id="office-sky-middle" offset=".62" stop-color="#79abc8"/><stop id="office-sky-bottom" offset="1" stop-color="#c8dce1"/></linearGradient>
         <linearGradient id="wallLeft" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4c5364"/><stop offset="1" stop-color="#303a4e"/></linearGradient>
@@ -191,7 +191,7 @@ class Office:
         self.poly([(W,0,0),(W,-.08,8),(W,-.08,219),(W,0,213)],"#152338")
         self.wallleft(0,D,0,8,"#1e2939")
         # Full-height city windows, subtle reflected lights and skyline silhouettes.
-        self.wallright(.25,W-.5,11,192,"#14243a","#101e31")
+        self.wallright(.25,W-.5,11,192,"#14243a","#101e31",extra='class="office-window-bounds"')
         self.wallright(.38,W-.76,20,179,"url(#skyGlass)")
         # Sky/window layers use the right wall's local plane; the clip confines
         # every decorative cloud, sun, star and precipitation particle to glass.
@@ -409,15 +409,18 @@ class Office:
         lounge_text=";".join(f"{x},{y}" for x,y in LOUNGE_ROUTES[agent])
         size=70 if key=="dot" else 76
         head_y=-size-9
-        labelw=133 if agent=="Claude" else 115
-        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-lounge-route="{lounge_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
+        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-lounge-route="{lounge_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" data-state="waiting">')
         self.add('<ellipse class="avatar-ground-shadow" cx="0" cy="1" rx="21" ry="7" fill="#0a1220" opacity=".40"/>')
         self.add('<g class="avatar-seat-shift"><g class="avatar-scale"><g class="avatar-lean"><g class="avatar-body-bob">')
+        self.add(f'<g class="avatar-trigger" role="button" tabindex="0" aria-label="{label}" aria-describedby="state-{agent}" aria-expanded="false">')
+        head_circle=f'cx="0" cy="{head_y+size/2:g}" r="{size/2:g}"'
+        self.add(f'<circle class="avatar-hit" {head_circle}/><circle class="avatar-ring" {head_circle}/>')
         self.add(animated_avatar(key,-size/2,head_y,size,agent))
+        self.add('</g>')
         self.add('</g></g></g></g>')
         # Symbolic speech icon (no fabricated chat text); phase-driven, not telemetry.
         self.add(f'<g class="avatar-speech"><path d="M4-101h25a5 5 0 015 5v8a5 5 0 01-5 5H15l-7 5 2-5H4a5 5 0 01-5-5v-8a5 5 0 015-5Z" fill="{color}" stroke="#26374c" stroke-width=".9"/><circle cx="8" cy="-92" r="1.8" fill="#152438"/><circle cx="16" cy="-92" r="1.8" fill="#152438"/><circle cx="24" cy="-92" r="1.8" fill="#152438"/></g>')
-        self.add(f'<g class="scene-tag avatar-label" data-label-width="{labelw}" transform="translate({-labelw/2:.1f} 8)"><rect width="{labelw}" height="23" rx="4" fill="#101e30" stroke="{color}" stroke-width=".8"/><circle id="dot-{agent}" class="scene-status" data-state="waiting" cx="10" cy="11.5" r="4"/><text x="{labelw/2+3}" y="15.2" text-anchor="middle" fill="#e8f0f9" font-size="10.6" font-weight="750" letter-spacing=".45">{label}</text></g></g>')
+        self.add('</g>')
     def lowtable(self,cx,cy,rx,ry,z=32):
         self.ellipse(cx+.1,cy+.12,rx,ry,1,"#10151b",extra='opacity=".38" filter="url(#softShadow)"')
         for dx,dy in ((-.65,.0),(.65,.0),(.0,-.4),(.0,.4)):
@@ -493,8 +496,6 @@ class Office:
         self.box(x+.15,y+.14,1.0,.80,80,4,"#8196a5","#43566a","#34475a")
         self.pot(x+.65,y+.43,.45,z=84)
     def finish(self):
-        # The status board and avatar labels carry the actual state; the
-        # scene corners intentionally remain clean.
         self.add('</svg>')
     def render(self):
         self.start();self.architecture()

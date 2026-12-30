@@ -17,18 +17,24 @@ PNG=(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+
      chunk(b"IDAT",zlib.compress(b"\0\x80\x80\x80"))+chunk(b"IEND",b""))
 
 class OfficeTests(unittest.TestCase):
-    def test_original_scene_stable_status_hook_and_avatar_fallback(self):
+    def test_original_scene_avatar_triggers_and_fallback(self):
         art=render_office()
         self.assertEqual(art,render_office())
         root=ElementTree.fromstring(art)
         ids=[e.attrib["id"] for e in root.iter() if "id" in e.attrib]
         self.assertEqual(len(ids),len(set(ids)))
         for agent,key,*_ in AGENTS:
-            self.assertIn("dot-"+agent,ids)
             self.assertIn("avatar-"+agent,ids)
             node=next(e for e in root.iter() if e.get("id")=="avatar-"+agent)
             self.assertEqual(node.get("data-location"),"desk")
             self.assertEqual(node.get("data-motion"),"idle")
+            self.assertEqual(node.get("data-state"),"waiting")
+            trigger=next(e for e in node.iter() if e.get("class")=="avatar-trigger")
+            self.assertEqual(trigger.get("role"),"button")
+            self.assertEqual(trigger.get("tabindex"),"0")
+            self.assertEqual(trigger.get("aria-describedby"),"state-"+agent)
+            self.assertEqual(trigger.get("aria-expanded"),"false")
+            self.assertNotIn("avatar-label",{e.get("class") for e in node.iter()})
             self.assertEqual(node.get("data-route"),";".join(f"{x},{y}" for x,y in AGENT_ROUTES[agent]))
             self.assertEqual(node.get("data-lounge-route"),";".join(f"{x},{y}" for x,y in LOUNGE_ROUTES[agent]))
             self.assertEqual(LOUNGE_ROUTES[agent][0],AGENT_ROUTES[agent][1])

@@ -66,7 +66,7 @@ after(async()=>{
 async function openRoom(t,options={}){
   const context=await browser.newContext({timezoneId:"UTC",...options});
   t.after(()=>context.close());
-  const requests={details:0,catalog:0,phase:"proposal",external:[]};
+  const requests={details:0,catalog:0,phase:"proposal",seats:{dot:"approved",claude:"pending",grok:"not_requested"},external:[]};
   await context.route("**/*",async route=>{
     const url=new URL(route.request().url());
     if(url.origin!==base){
@@ -87,7 +87,7 @@ async function openRoom(t,options={}){
         room:"synthetic-v1",topic:"Synthetic weather verification",phase:requests.phase,
         checked_at:clearDate.toISOString(),total:0,counts:{proposal:0,review:0,revision:0},
         rounds:{proposal:{},review:{},revision:{}},
-        seats:{dot:"approved",claude:"pending",grok:"not_requested"}
+        seats:requests.seats
       }});
     }
     if(url.pathname==="/cloud/catalog"){
@@ -110,7 +110,7 @@ async function openRoom(t,options={}){
 }
 
 async function ready(page){
-  await page.locator('#meeting-source[data-source="cloud"]').waitFor();
+  await page.locator('#meeting-source[data-source="cloud"]').waitFor({timeout:5000});
   await page.locator('#cloud-refresh[aria-busy="false"]').waitFor();
 }
 async function css(page,selector,property){
@@ -329,4 +329,179 @@ test("OS reduced motion and background visibility control effects independently 
   assert.notEqual(await page.locator(second).getAttribute("transform"),angle);
   assert.equal(requests.details,before+1);
   assert.equal(await css(page,near,"animation-play-state"),"running");
+});
+
+
+const bubble=".avatar-bubble";
+const portraits=[["GPT","Dot / GPT"],["Claude","Claude Duet"],["Grok","Grok Bot"]];
+const hit=agent=>"#avatar-"+agent+" .avatar-hit";
+const trigger=agent=>"#avatar-"+agent+" .avatar-trigger";
+
+async function assertBubble(page,agent,name){
+  const label=page.locator(bubble+'[data-open="true"]');
+  await label.waitFor();
+  assert.equal(await label.locator("span").textContent(),name);
+  assert.equal(await page.locator(trigger(agent)).getAttribute("aria-expanded"),"true");
+  assert.equal(await page.locator(".avatar-trigger[aria-expanded=true]").count(),1);
+  const bounds=await label.evaluate((el,id)=>{
+    const panel=el.getBoundingClientRect();
+    const canvas=el.parentElement.querySelector("svg").getBoundingClientRect();
+    const own=el.ownerDocument.querySelector(id).getBoundingClientRect();
+    const others=[...el.ownerDocument.querySelectorAll(".avatar-hit")].filter(hit=>!hit.matches(id));
+    const windowFrame=el.parentElement.querySelector(".office-window-bounds");
+    const matrix=windowFrame.getScreenCTM();
+    const [sillStart,sillEnd,,topStart]=Array.from(windowFrame.points,p=>p.matrixTransform(matrix));
+    const from=Math.max(panel.left,sillStart.x),to=Math.min(panel.right,sillEnd.x);
+    const slope=(sillEnd.y-sillStart.y)/(sillEnd.x-sillStart.x);
+    return {
+      above:panel.bottom<own.top,
+      clearWindow:from>=to||panel.top>sillStart.y+slope*(to-sillStart.x)
+        ||panel.bottom<topStart.y+slope*(from-topStart.x)
+        ||(panel.left>sillStart.x&&panel.right<sillEnd.x
+          &&panel.top>topStart.y+slope*(panel.right-topStart.x)
+          &&panel.bottom<sillStart.y+slope*(panel.left-sillStart.x)),
+      fits:panel.left>=canvas.left&&panel.right<=canvas.right&&panel.top>=canvas.top,
+      clear:others.every(hit=>{
+        const other=hit.getBoundingClientRect();
+        const rx=other.width/2,ry=other.height/2;
+        const x=other.left+rx,y=other.top+ry;
+        const dx=Math.max(panel.left-x,x-panel.right,0)/rx;
+        const dy=Math.max(panel.top-y,y-panel.bottom,0)/ry;
+        return dx*dx+dy*dy>=1;
+      })
+    };
+  },hit(agent));
+  assert.deepEqual(bounds,{above:true,clearWindow:true,fits:true,clear:true});
+  assert.equal(await css(page,bubble,"pointer-events"),"none");
+}
+async function assertBubbleClosed(page){
+  assert.equal(await page.locator(bubble+'[data-open="true"]').count(),0);
+  assert.equal(await page.locator(".avatar-trigger[aria-expanded=true]").count(),0);
+}
+async function settleBubble(page){
+  await page.locator(".avatar-bubble-body").evaluate(el=>
+    Promise.all(el.getAnimations().map(animation=>animation.finished))
+  );
+}
+
+test("desktop avatars reveal only on hover or keyboard focus, follow movement, and reflect live status",async t=>{
+  const {page,requests}=await openRoom(t,{viewport:{width:1440,height:1030}});
+  await assertBubbleClosed(page);
+  assert.equal(await page.locator(".avatar-label").count(),0);
+  await capture(page,"avatar-desktop-rest");
+  for(const [agent,name] of portraits){
+    // The original portrait bobs continuously, so use the actual current hit target.
+    const head=await page.locator(hit(agent)).boundingBox();
+    await page.mouse.move(head.x+head.width/2,head.y+head.height/2);
+    await assertBubble(page,agent,name);
+    assert.equal(await css(page,".avatar-bubble-body","transition-duration"),"0.15s, 0.15s");
+    if(agent==="GPT"){
+      await settleBubble(page);
+      await capture(page,"avatar-desktop-hover");
+    }
+    await page.mouse.move(0,0);
+    await assertBubbleClosed(page);
+  }
+
+  await page.getByRole("button",{name:"EN",exact:true}).focus();
+  await page.keyboard.press("Tab"); // 中文
+  await page.keyboard.press("Tab"); // First portrait
+  await assertBubble(page,"GPT","Dot / GPT");
+  await page.keyboard.press("Tab");
+  await assertBubble(page,"Claude","Claude Duet");
+  await page.keyboard.press("Tab");
+  await assertBubble(page,"Grok","Grok Bot");
+  await settleBubble(page);
+  await capture(page,"avatar-desktop-focus");
+  await page.keyboard.press("Escape");
+  await assertBubbleClosed(page);
+  await page.keyboard.press("Space");
+  await assertBubble(page,"Grok","Grok Bot");
+  const bob=page.locator("#avatar-Grok .avatar-body-bob");
+  const positions=[];
+  for(const progress of [0,.35]){
+    await bob.evaluate((el,fraction)=>{
+      const animation=el.getAnimations()[0];
+      animation.pause();
+      animation.effect.updateTiming({delay:0});
+      animation.currentTime=animation.effect.getTiming().duration*fraction;
+      el.getBoundingClientRect();
+    },progress);
+    await page.clock.runFor(32);
+    const head=await page.locator(hit("Grok")).boundingBox(),label=await page.locator(bubble).boundingBox();
+    positions.push({head:head.y,label:label.y,gap:head.y-label.y-label.height});
+  }
+  assert(Math.abs(positions[0].head-positions[1].head)>1,JSON.stringify(positions));
+  // A fixed rail can pin Y when the head bobs beside it. The tracked
+  // horizontal position still follows the head, and the bubble never drops into it.
+  assert(positions.every(position=>position.gap>0),JSON.stringify(positions));
+  await bob.evaluate(el=>el.getAnimations()[0].play());
+  const before=await page.locator(bubble).boundingBox();
+
+  requests.phase="review";
+  requests.seats.grok="approved";
+  await page.evaluate(()=>document.querySelector("#cloud-refresh").click());
+  await ready(page);
+  assert.equal(await page.locator(bubble+" .scene-status").getAttribute("data-state"),"approved");
+  assert.equal(await page.locator("#seat-Grok").getAttribute("data-state"),"approved");
+  const desc=await page.locator(trigger("Grok")).getAttribute("aria-describedby");
+  assert.equal(desc,"state-Grok");
+  assert.equal(await page.locator("#"+desc).textContent(),await page.locator("#state-GPT").textContent());
+
+  await page.clock.runFor(1800);
+  assert.equal(await page.locator("#avatar-Grok").getAttribute("data-motion"),"walking");
+  assert.notEqual((await page.locator(bubble).boundingBox()).x,before.x);
+  await assertBubble(page,"Grok","Grok Bot");
+  await page.clock.runFor(7000);
+  assert.equal(await page.locator("#avatar-Grok").getAttribute("data-location"),"conference");
+  assert.equal(await page.locator(trigger("Grok")+":focus").count(),1);
+  await assertBubble(page,"Grok","Grok Bot");
+  await capture(page,"avatar-desktop-table");
+  await page.getByRole("button",{name:"精簡模式",exact:true}).focus();
+  await assertBubbleClosed(page);
+});
+
+test("touch avatars toggle, dismiss outside, and stay readable in every seat with reduced motion",async t=>{
+  const {page,requests}=await openRoom(t,{...devices["iPhone 13"],defaultBrowserType:"chromium",reducedMotion:"reduce"});
+  const lite=page.getByRole("button",{name:"精簡模式",exact:true});
+  for(const [phase,location] of [["proposal","desk"],["review","conference"],["awaiting_human","lounge"]]){
+    requests.phase=phase;
+    if(phase!=="proposal"){
+      await page.locator("#cloud-refresh").tap();
+      await ready(page);
+    }
+    for(const [agent,name] of portraits){
+      assert.equal(await page.locator("#avatar-"+agent).getAttribute("data-location"),location);
+      await page.locator(hit(agent)).tap();
+      await assertBubble(page,agent,name);
+      assert.equal(await css(page,".avatar-bubble-body","transition-duration"),"0s");
+      assert.equal(await css(page,".avatar-bubble-body","font-size"),"12px");
+      if(agent==="Claude")await capture(page,"avatar-mobile-"+location);
+    }
+    await page.locator(hit("Grok")).tap();
+    await assertBubbleClosed(page);
+    await page.locator(hit("GPT")).tap();
+    await assertBubble(page,"GPT","Dot / GPT");
+    const canvas=await page.locator(scene).boundingBox();
+    await page.touchscreen.tap(canvas.x+8,canvas.y+canvas.height/2);
+    await assertBubbleClosed(page);
+  }
+
+  await lite.tap();
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  await page.locator(hit("Claude")).tap();
+  await assertBubble(page,"Claude","Claude Duet");
+  assert.equal(await css(page,".avatar-bubble-body","transition-duration"),"0s");
+});
+
+
+test("touch toggles a bobbing portrait without reduced motion on a compact screen",async t=>{
+  const {page}=await openRoom(t,{...devices["iPhone 13"],defaultBrowserType:"chromium",viewport:{width:320,height:700}});
+  const avatar=page.locator(hit("Claude"));
+  for(const isOpen of [true,false]){
+    const head=await avatar.boundingBox();
+    await page.touchscreen.tap(head.x+head.width/2,head.y+head.height/2);
+    if(isOpen)await assertBubble(page,"Claude","Claude Duet");
+    else await assertBubbleClosed(page);
+  }
 });

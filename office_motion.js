@@ -254,13 +254,171 @@
     return {syncCloudDrift,stop(){stopped=true;if(timer!==null)unschedule(timer);doc.removeEventListener("visibilitychange",visibility)}};
   }
   const agents=["GPT","Claude","Grok"];
-  const conferenceLabel={GPT:[-31,8],Claude:[17,-103],Grok:[43,8]};
-  const loungeLabel={GPT:[-12,8],Claude:[0,-104],Grok:[30,8]};
   function setAttr(node,key,value){if(node.getAttribute(key)!==value)node.setAttribute(key,value)}
+  function createAvatarBubble(svg,items,raf,cancel){
+    const scene=svg.parentElement,doc=svg.ownerDocument;
+    const bubble=scene.querySelector(".avatar-bubble");
+    const windowFrame=svg.querySelector(".office-window-bounds");
+    const name=bubble.querySelector("span"),dot=bubble.querySelector(".scene-status");
+    const hits=new Map(items.map(({trigger})=>[trigger,trigger.querySelector(".avatar-hit")]));
+    const events=new AbortController();
+    const {signal}=events;
+    let hovered=null,focused=null,tapped=null,active=null,frame=null,preferFocus=false;
+
+    function position(){
+      if(!active)return;
+      const room=scene.getBoundingClientRect(),canvas=svg.getBoundingClientRect();
+      const head=hits.get(active).getBoundingClientRect();
+      const center=head.left+head.width/2;
+      const {width,height}=bubble.getBoundingClientRect();
+      const edge=6,gap=5,idealTop=head.top-height-gap,minLeft=canvas.left+edge;
+      const matrix=windowFrame.getScreenCTM();
+      const [bottomLeft,bottomRight,,topLeft]=Array.from(windowFrame.points,point=>point.matrixTransform(matrix));
+      const slope=(bottomRight.y-bottomLeft.y)/(bottomRight.x-bottomLeft.x);
+      const neighbors=[...hits].filter(([trigger])=>trigger!==active)
+        .map(([,hit])=>hit.getBoundingClientRect()).sort((a,b)=>b.right-a.right);
+      const centered=Math.max(minLeft,Math.min(center-width/2,canvas.right-width-edge));
+
+      function belowWindow(y){
+        let left=centered;
+        const from=Math.max(left,bottomLeft.x),to=Math.min(left+width,bottomRight.x);
+        if(from<to&&y+height+gap>=topLeft.y+slope*(from-topLeft.x)-2
+          &&y<=bottomLeft.y+slope*(to-bottomLeft.x)+2){
+          // The projected sill drops toward the right. Move left until the
+          // whole bubble clears it, keeping the tail toward the portrait.
+          const rightLimit=Math.max(bottomLeft.x,bottomLeft.x+(y-bottomLeft.y-3)/slope);
+          left=Math.min(left,rightLimit-width-2);
+        }
+        return left;
+      }
+
+      function clearPortraits(left,y){
+        for(const other of neighbors){
+          const rx=other.width/2+1,ry=other.height/2+1;
+          const x=other.left+other.width/2,cy=other.top+other.height/2;
+          const dy=Math.max(y-cy,cy-y-height,0)/ry;
+          if(dy>=1)continue;
+          const reach=rx*Math.sqrt(1-dy*dy);
+          if(left<x+reach&&left+width>x-reach)left=x-reach-width;
+        }
+        return left;
+      }
+
+      let top=idealTop,left=clearPortraits(belowWindow(idealTop),idealTop),best=Infinity;
+      // Try the portrait's own height first. Lifting above a neighbor is
+      // useful only if that keeps the label closer than shifting aside.
+      for(const y of [idealTop,...neighbors.map(other=>other.top-height-gap)]){
+        if(y>idealTop||y<canvas.top+edge)continue;
+        const x=clearPortraits(belowWindow(y),y);
+        if(x<minLeft)continue;
+        const distance=Math.max(x+9-center,center-x-width+9,0)+(idealTop-y)*1.3;
+        if(distance<best){left=x;top=y;best=distance}
+      }
+      // On wider views the glazing itself can fit the whole bubble between
+      // its perimeter rails, without the longer offset around the sill.
+      const trim=4;
+      const minGlassLeft=bottomLeft.x+trim,maxGlassLeft=bottomRight.x-width-trim;
+      if(minGlassLeft<=maxGlassLeft){
+        const x=Math.max(minGlassLeft,Math.min(centered,maxGlassLeft));
+        const y=Math.min(idealTop,bottomLeft.y+slope*(x-bottomLeft.x)-height-gap-trim);
+        const topRail=topLeft.y+slope*(x+width-topLeft.x)+trim;
+        const distance=Math.max(x+9-center,center-x-width+9,0)+(idealTop-y)*1.3;
+        if(y>=topRail&&y>=canvas.top+edge&&clearPortraits(x,y)===x&&distance<best){
+          left=x;
+          top=y;
+        }
+      }
+      left=Math.max(minLeft,left);
+      bubble.style.transform="translate("+(left-room.left)+"px,"+(Math.max(canvas.top+edge,top)-room.top)+"px)";
+      bubble.style.setProperty("--bubble-tail",Math.max(9,Math.min(center-left,width-9))+"px");
+    }
+    function follow(){
+      frame=null;
+      position();
+      if(active&&!doc.hidden&&svg.dataset.officeReduced!=="true")frame=raf(follow);
+    }
+    function refresh(){
+      if(frame!==null){cancel(frame);frame=null}
+      follow();
+    }
+    function render(){
+      const next=tapped||(preferFocus?focused||hovered:hovered||focused);
+      if(next===active)return;
+      active?.setAttribute("aria-expanded","false");
+      active=next;
+      if(active){
+        active.setAttribute("aria-expanded","true");
+        name.textContent=active.getAttribute("aria-label");
+        dot.dataset.state=active.closest(".agent-avatar").dataset.state;
+      }
+      bubble.dataset.open=String(Boolean(active));
+      refresh();
+    }
+    function dismiss(){
+      hovered=focused=tapped=null;
+      render();
+    }
+    for(const {trigger} of items){
+      trigger.addEventListener("pointerenter",event=>{
+        if(event.pointerType!=="mouse")return;
+        hovered=trigger;
+        tapped=null;
+        preferFocus=false;
+        render();
+      },{signal});
+      trigger.addEventListener("pointerleave",()=>{
+        if(hovered===trigger){hovered=null;render()}
+      },{signal});
+      trigger.addEventListener("focus",()=>{
+        if(!trigger.matches(":focus-visible"))return;
+        focused=trigger;
+        preferFocus=true;
+        render();
+      },{signal});
+      trigger.addEventListener("blur",()=>{
+        if(focused===trigger)focused=null;
+        if(tapped===trigger)tapped=null;
+        render();
+      },{signal});
+      trigger.addEventListener("click",event=>{
+        if(event.pointerType==="mouse"&&event.detail!==0)return;
+        focused=hovered=null;
+        tapped=tapped===trigger?null:trigger;
+        render();
+      },{signal});
+      trigger.addEventListener("keydown",event=>{
+        if(event.key!=="Enter"&&event.key!==" ")return;
+        event.preventDefault();
+        hovered=tapped=null;
+        focused=trigger;
+        preferFocus=true;
+        render();
+      },{signal});
+    }
+    doc.addEventListener("pointerdown",event=>{
+      if(tapped&&!event.target.closest(".avatar-trigger"))dismiss();
+    },{signal,capture:true});
+    doc.addEventListener("keydown",event=>{
+      if(active&&event.key==="Escape")dismiss();
+    },{signal});
+    doc.addEventListener("visibilitychange",refresh,{signal});
+    const resize=new ResizeObserver(position);
+    resize.observe(scene);
+    resize.observe(svg);
+    return {
+      refresh,
+      setState(item,state){
+        item.node.dataset.state=state;
+        if(active===item.trigger)dot.dataset.state=state;
+      },
+      stop(){dismiss();resize.disconnect();events.abort()}
+    };
+  }
+
   function create(svg,options={}){
-    if(!svg)return {setPhase(){},setLite(){}};
+    if(!svg)return {setPhase(){},setLite(){},setAvatarState(){}};
     const layer=svg.querySelector("#agent-characters");
-    if(!layer)return {setPhase(){},setLite(){}};
+    if(!layer)return {setPhase(){},setLite(){},setAvatarState(){}};
     const atmosphere=createAtmosphere(svg,options.atmosphere);
     const media=options.media||window.matchMedia("(prefers-reduced-motion: reduce)");
     const doc=svg.ownerDocument;
@@ -273,8 +431,9 @@
       const node=layer.querySelector("#avatar-"+agent);
       const points=node.dataset.route.split(";").map(p=>p.split(",").map(Number));
       const lounge=node.dataset.loungeRoute.split(";").map(p=>p.split(",").map(Number));
-      return {agent,node,track:new Track(points,i,lounge),label:node.querySelector(".avatar-label"),walking:false};
+      return {agent,node,track:new Track(points,i,lounge),trigger:node.querySelector(".avatar-trigger"),walking:false};
     });
+    const bubble=createAvatarBubble(svg,items,raf,cancel);
     let requestedPhase=null,frame=null,last=null,currentOrder="",initialPlacement=true;
     function apply(){
       for(const it of items){
@@ -284,16 +443,17 @@
         setAttr(it.node,"data-motion",it.walking?"walking":"idle");
         setAttr(it.node,"data-facing",it.walking?t.facing:"front");
         setAttr(it.node,"data-behavior",it.walking?"idle":t.behavior);
-        const w=Number(it.label.dataset.labelWidth);
-        const off=location==="conference"?conferenceLabel[it.agent]:location==="lounge"?loungeLabel[it.agent]:[0,8];
-        const value=`translate(${-w/2+off[0]}px,${off[1]}px)`;
-        if(it.label.style.transform!==value)it.label.style.transform=value;
       }
       // Characters nearer the camera cover those farther away, not vice versa.
       const sorted=items.slice().sort((a,b)=>a.track.current().y-b.track.current().y);
       const order=sorted.map(it=>it.agent).join(",");
       if(order!==currentOrder){
-        for(const it of sorted)layer.appendChild(it.node);
+        // Moving the focused SVG node would drop keyboard focus mid-route.
+        let next=null;
+        for(const {node,trigger} of sorted.reverse()){
+          if(trigger!==doc.activeElement&&node.nextElementSibling!==next)layer.insertBefore(node,next);
+          next=node;
+        }
         currentOrder=order;
       }
     }
@@ -324,6 +484,7 @@
         if(!it.track.needsMotion)it.walking=false;
       }
       apply();
+      bubble.refresh();
       syncFrame();
     }
     function motionPref(){
@@ -341,12 +502,14 @@
     return {
       setPhase:phase=>sync(phase),
       setLite(enabled){lite=enabled;motionPref()},
+      setAvatarState(agent,state){bubble.setState(items.find(item=>item.agent===agent),state)},
       stop(){
         if(frame!==null)cancel(frame);
         frame=null;last=null;
         doc.removeEventListener("visibilitychange",syncFrame);
         if(media.removeEventListener)media.removeEventListener("change",motionPref);
         else if(media.removeListener)media.removeListener(motionPref);
+        bubble.stop();
         atmosphere.stop();
       }
     };

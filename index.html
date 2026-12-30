@@ -21,7 +21,6 @@
 .seat i{width:9px;height:9px;border-radius:3px}.seat b{font-size:14px;color:#183b48}.seat small{font-size:12px;color:#59727d}.seat .seat-state{grid-column:2/4;margin-top:4px;color:#59727d;font-size:12px}
 .seat[data-state="submitted"]{background:#e5f2eb}.seat[data-state="working"]{background:#fff2d9}.seat[data-state="closed"]{background:#e4ecef}
 .seat[data-state="working"] i{animation:working-glow 1.2s infinite alternate}@keyframes working-glow{from{opacity:1}to{opacity:.3}}
-.scene-tag text{font-family:system-ui,sans-serif}
 .scene-status[data-state="submitted"]{fill:#2e9878}.scene-status[data-state="working"]{fill:#e1a03e;animation:working-glow 1.2s infinite alternate}.scene-status[data-state="waiting"]{fill:#a6bcc7}.scene-status[data-state="closed"]{fill:#8096a1}
 .meeting-mode{display:flex;gap:5px;flex-wrap:wrap;align-items:center;justify-content:flex-end}.meeting-mode button[aria-pressed="true"]{background:#176488;color:#fff}.seat[data-state="approved"]{background:#e2edf4}.seat[data-state="pending"]{background:#fff2d9}.scene-status[data-state="approved"]{fill:#527eab}.scene-status[data-state="pending"]{fill:#bd8c42}.scene-status[data-state="unknown"]{fill:#9ba7ac}.live-chip[data-source="cloud"]:before{background:#527eab}.live-chip[data-source="unavailable"]:before{background:#929da3}.meeting-footer{padding:11px 20px;background:#f6fafb;border-top:1px solid #dce8ec;display:flex;gap:14px;align-items:center;flex-wrap:wrap;justify-content:space-between;color:#59717d;font-size:12px}
 @media(max-width:980px){.meeting-main{grid-template-columns:1fr}.board{border-left:0;border-top:1px solid #dbe5eb;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.board-title,.board-stage,.board-topic,.board-progress,.board-count{grid-column:1/-1}.room-scene > svg{max-height:390px}}@media(max-width:570px){main{padding:12px}.meeting-top{padding:15px;align-items:flex-start}.meeting-top h2{font-size:18px}.live-chip{font-size:10px;padding:5px 8px}.board{grid-template-columns:1fr;padding:12px}.room-scene{padding:4px}.meeting-footer{padding:10px 13px}}
@@ -99,7 +98,19 @@ button{background:#236f91;color:#eaf7ff}button.secondary{background:#1c3249;bord
 .agent-avatar[data-location="conference"] .avatar-scale,.agent-avatar[data-location="lounge"] .avatar-scale{transform:scale(.86)}
 .agent-avatar[data-motion="walking"][data-facing="left"] .avatar-lean{transform:rotate(-7deg)}
 .agent-avatar[data-motion="walking"][data-facing="right"] .avatar-lean{transform:rotate(7deg)}
-.avatar-label{transition:transform .36s ease}
+.avatar-trigger{-webkit-tap-highlight-color:transparent}
+.avatar-hit{fill:transparent;stroke:transparent;stroke-width:5px;vector-effect:non-scaling-stroke;pointer-events:visiblePainted;cursor:pointer}
+.avatar-trigger:focus{outline:none}
+.avatar-ring{fill:none;stroke:none;vector-effect:non-scaling-stroke}
+.avatar-trigger[aria-expanded="true"] .avatar-ring{stroke:#9fd3e6aa;stroke-width:1.5px}
+.avatar-trigger:focus-visible .avatar-ring{stroke:#b9e7f3;stroke-width:2px}
+.avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
+.avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 9px;border:1px solid #63809a;border-radius:8px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
+.avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-4px) rotate(45deg);width:6px;height:6px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
+.avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
+.room-scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
+.room-scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
+@media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
 .agent-avatar .avatar-ground-shadow{transition:opacity .25s ease,rx .25s ease}
 .agent-avatar[data-motion="walking"] .avatar-ground-shadow{rx:17;opacity:.32;animation:shadowStep 1s ease-in-out infinite}
 .agent-avatar .avatar-body-bob{transform-origin:0 -12px;animation:avatarIdle 3.4s ease-in-out infinite;animation-delay:var(--avatar-delay)}
@@ -152,7 +163,7 @@ html[lang="en"] .seat{grid-template-columns:8px minmax(0,1fr)}html[lang="en"] .s
 <main><section class="meeting" id="meeting-visual" aria-label="虛擬三方會議室" data-i18n-aria-label="room.aria">
 <div class="meeting-top"><div><div class="meeting-kicker">AGENT CONFERENCE ROOM</div><h2 data-i18n="room.title">虛擬會議室</h2><p class="muted" data-i18n="room.description">三席審議 · 同一議題 · 真實進度</p></div><div class="meeting-mode"><button id="meeting-local" class="secondary" aria-pressed="false" hidden inert data-i18n="room.local">本機議題</button><button id="meeting-cloud" class="secondary" aria-pressed="true" hidden inert title="Cloudflare 測試" data-i18n-title="room.currentStatus" data-i18n="room.cloud">雲端（Cloudflare）</button><span id="meeting-source" class="live-chip" data-source="unavailable">__INITIAL_CLOUD_BADGE__</span></div></div>
 <div class="meeting-main">
-<div class="room-scene" data-awaiting-first-snapshot="true">__OFFICE_SCENE__<div class="scene-controls">
+<div class="room-scene" data-awaiting-first-snapshot="true">__OFFICE_SCENE__<div class="avatar-bubble" aria-hidden="true"><div class="avatar-bubble-body"><svg width="8" height="8" viewBox="0 0 8 8"><circle class="scene-status" data-state="waiting" cx="4" cy="4" r="4"/></svg><span></span></div></div><div class="scene-controls">
 <button id="office-lite" class="secondary office-lite" type="button" aria-pressed="false" data-i18n="room.lite" title="減少場景動畫與視覺效果" data-i18n-title="room.liteHint">精簡模式</button>
 <button id="cloud-refresh" class="secondary cloud-refresh-icon" type="button" aria-label="重新整理" data-i18n-aria-label="common.refresh" title="重新整理" data-i18n-title="common.refresh" aria-description="重新讀取 Cloudflare 議題、席位與總結，不清除草稿" data-i18n-aria-description="room.refreshHint" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20.5 11.5A8.5 8.5 0 0 0 5.9 6L3.5 8.5m0 0V3.8m0 4.7h4.8M3.5 12.5A8.5 8.5 0 0 0 18.1 18l2.4-2.5m0 0v4.7m0-4.7h-4.8"/></svg></button></div></div>
 <div class="board" aria-live="polite"><div class="board-title"><span>MEETING STATUS</span><span data-i18n="room.seats">3 席</span></div><div class="board-stage" id="board-stage" data-i18n="room.waiting">等待議題</div><div class="board-topic" id="board-topic" data-i18n="room.choose">建立或選擇下方議題開始</div><div class="board-progress"><div id="board-progress"></div></div><div class="board-count" id="board-count" data-i18n="room.zero">0 / 9 份回覆</div>
@@ -168,6 +179,11 @@ const liteKey="tri-agent-room.office-lite",liteButton=$("office-lite");
 let lite=false;
 try{lite=localStorage.getItem(liteKey)==="true"}catch{}
 const officeMotion=OfficeMotion.create(document.querySelector(".room-scene > svg"),{lite});
+function setSeatState(agent,state,description){
+ $("seat-"+agent).dataset.state=state;
+ $("state-"+agent).textContent=description;
+ officeMotion.setAvatarState(agent,state);
+}
 liteButton.setAttribute("aria-pressed",String(lite));
 liteButton.onclick=()=>{
  lite=!lite;
@@ -197,7 +213,7 @@ function renderCloudMeeting(){
  $("board-count").textContent=valid?t("room.progress",{count:d.total,...d.counts}):t("room.unknownProgress");
  $("meeting-updated").textContent=valid?(cloudLoading?t("room.updatingChecked"):t("room.lastChecked"))+I18n.date(d.checked_at):t("room.noStatus");
  $("meeting-explanation").textContent=t(deploymentProfile==="production"?"env.prodExplanation":"room.explanation");
- for(let a of agents){let state=valid?d.seats[cloudSeats[a]]:"unknown";$("seat-"+a).dataset.state=state;$("dot-"+a).dataset.state=state;$("state-"+a).textContent=valid?cloudSeatLabels[state]:t("common.unknown")}
+ for(let a of agents){let state=valid?d.seats[cloudSeats[a]]:"unknown";setSeatState(a,state,valid?cloudSeatLabels[state]:t("common.unknown"))}
  setRemoteLabels();
 }
 const detailAgents=[["dot","Dot (GPT)"],["claude","Claude Duet"],["grok","Grok Bot"]];
@@ -249,7 +265,7 @@ function renderMeeting(){if(meetingMode==="cloud"){renderCloudMeeting();return}o
 $("board-stage").textContent=room?labels[room.phase]:t("room.waiting");$("svg-stage").textContent=room?({proposal:"PROPOSALS",review:"PEER REVIEW",revision:"REVISION",decision:"DECISION",closed:"CLOSED"}[room.phase]):"WAITING FOR TOPIC";
 $("board-topic").textContent=room?room.title:t("room.choose");$("board-progress").style.width=(count/9*100)+"%";$("board-count").textContent=t("local.replies",{count});
 let last=room?.history?.[room.history.length-1];$("meeting-updated").textContent=last?t("local.lastRecord")+I18n.date(last.at):room?t("local.noSubmissions"):t("room.noTopic");
-for(let a of agents){let state="waiting",desc=t("seat.waitingTopic");if(room){let entry=room.rounds[room.phase]?.[a];if(room.phase==="closed"){state="closed";desc=t("local.closed")}else if(room.phase==="decision"){state="submitted";desc=t("local.done")}else if(entry){state="submitted";desc=t("local.submitted")+(entry.mode==="api"?t("local.api"):entry.mode==="claude_cli"?"Claude CLI":t("local.manual"))}else if(workingAgent===a){state="working";desc=t("local.working")}else if(workingError[a]===room.id+room.phase){desc=t("local.apiError")}else{desc=t("local.waitPhase",{phase:labels[room.phase]})}}$("seat-"+a).dataset.state=state;$("dot-"+a).dataset.state=state;$("state-"+a).textContent=desc}}
+for(let a of agents){let state="waiting",desc=t("seat.waitingTopic");if(room){let entry=room.rounds[room.phase]?.[a];if(room.phase==="closed"){state="closed";desc=t("local.closed")}else if(room.phase==="decision"){state="submitted";desc=t("local.done")}else if(entry){state="submitted";desc=t("local.submitted")+(entry.mode==="api"?t("local.api"):entry.mode==="claude_cli"?"Claude CLI":t("local.manual"))}else if(workingAgent===a){state="working";desc=t("local.working")}else if(workingError[a]===room.id+room.phase){desc=t("local.apiError")}else{desc=t("local.waitPhase",{phase:labels[room.phase]})}}setSeatState(a,state,desc)}}
 
 function render(){renderMeeting();workspaceMode();if(meetingMode==="cloud")return;let w=$("workspace");w.replaceChildren();if(!room)return;
 let s=el("section");s.append(el("h2",room.title),el("p",room.context,"content"));let st=el("div",undefined,"status");for(let p of [...phases,"decision","closed"]){let done=[...phases,"decision","closed"].indexOf(p)<[...phases,"decision","closed"].indexOf(room.phase);st.append(el("span",labels[p],"pill "+(room.phase===p?"active":done?"done":"")))}s.append(st);w.append(s);
