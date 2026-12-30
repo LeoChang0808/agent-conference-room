@@ -8,6 +8,7 @@ from connections import states, start_login, call_claude
 from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 import summary
+from i18n import CATALOG,locale_of
 from cloud_operator import CloudOperator,OperatorError,human_text,_op_id
 
 AGENTS = ("GPT", "Claude", "Grok")
@@ -188,7 +189,8 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
             snap=summary.snapshot(cloud_snapshot["data"],"cloud")
         else: raise ValueError("議題或雲端快照不符，請重新讀取")
         return source+":"+ref,snap
-    html=Path(__file__).with_name("index.html").read_text().replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
+    i18n_js=Path(__file__).with_name("i18n.js").read_text().replace("__I18N_CATALOG__",json.dumps(CATALOG,ensure_ascii=False).replace("<","\\u003c"))
+    html=Path(__file__).with_name("index.html").read_text().replace("__I18N_JS__",i18n_js).replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
     for key in ("dot","duet","grok"):
         placeholder="__AVATAR_"+key.upper()+"__"
         for occurrence in ("seat", "connection"):
@@ -196,6 +198,7 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
         def respond(self,code,data,kind="application/json; charset=utf-8"):
+            if code>=400 and isinstance(data,dict) and "error" in data: data={**data,"error_key":"error.denied" if code==403 else "error.invalid" if code==400 else "error.request"}
             body=json.dumps(data,ensure_ascii=False).encode() if kind.startswith("application/json") else data.encode()
             self.send_response(code); self.send_header("Content-Type",kind)
             self.send_header("Content-Length",str(len(body))); self.send_header("Cache-Control","no-store")
@@ -281,14 +284,14 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                         report=summary.cloud_report(snap,remote,record,writable)
                         if self.path=="/summary/export":
                             if d.get("expected_revision")!=report["revision"]:raise ValueError("雲端筆記版本已更新，請重新整理再匯出")
-                            return self.respond(200,{"markdown":summary.markdown(report)})
-                        if self.path=="/summary/preview":return self.respond(200,summary.cloud_followup_preview(report,d.get("note_id")))
+                            return self.respond(200,{"markdown":summary.markdown(report,locale_of(d.get("locale")))})
+                        if self.path=="/summary/preview":return self.respond(200,summary.cloud_followup_preview(report,d.get("note_id"),locale_of(d.get("locale"))))
                         if self.path=="/summary/followup":raise ValueError("請先預覽下一輪雲端草稿，不能自動建立本機議題")
                         return self.respond(200,report)
                     with store.lock:
                         if self.path=="/summary/write":record=notebook.write(key,d.get("kind"),d.get("text"))
                         report=summary.report(snap,record)
-                        if self.path=="/summary/export":return self.respond(200,{"markdown":summary.markdown(report)})
+                        if self.path=="/summary/export":return self.respond(200,{"markdown":summary.markdown(report,locale_of(d.get("locale")))})
                         if self.path=="/summary/followup":
                             if d.get("confirm") is not True:raise ValueError("請確認只建立本機議題，不自動外傳")
                             title,context=summary.followup_context(report,d.get("note_id"));room=new_room(title,context);store.rooms[room["id"]]=room;store.save();return self.respond(200,room)

@@ -137,3 +137,9 @@ Dot 使用：`python3 dot_mcp_bridge.py request_access --room <room-id>`，人�
 1. 使用經 OAuth/OIDC 伺服器驗證的穩定 `issuer + subject` 作為帳戶主鍵，不能由 UI 或 MCP 工具自行宣告 owner/user ID。人類登入與 Agent 席位授權分開。
 2. 以帳戶／團隊 namespace 儲存議題、筆記及成員關聯，伺服器端以 room owner/member ACL（owner、human editor、viewer、Agent seat）逐次驗證讀寫。人工筆記仍預設只對授權人類角色可見；Agent 只收核准材料及依輪次允許的 packet。
 3. 屆時須由操作者明確確認 legacy owner namespace 對應哪個已驗證帳戶，逐房間移轉、核對後才切換；保留原資料、查核紀錄及可回復方案。不以公開帳號名稱或 caller-provided owner 字串轉移、不默認所有既有席位具人類權限。
+
+## 介面語系 i18n
+
+全域導覽右側 EN／中 切換整個工作介面，預設繁體中文。語系只儲存在本機瀏覽器，不變更雲端議題或授權；介面、按鈕、提示、狀態及 Markdown/PDF 報告標籤隨語系更新。既有 Agent 提交原文、議題／上下文／任務與人工筆記一律保持原語言。新追問預覽僅其前言/欄位標籤隨語系，原內容不翻譯。
+
+語系資源集中於 `locales/messages.json`，兩個 catalog `zh-TW`、`en` 使用相同的具語意 key。HTML 用 `data-i18n`、`data-i18n-placeholder`、`data-i18n-title`、`data-i18n-aria-label` 等固定 hook；JS `t(key,{...})` 取動態文案，Python `i18n.tr(locale,key,**args)` 產生同一份 catalog 的 Markdown 標籤。不要把使用者或 Agent 文字傳給翻譯函式；它們應直接以 textContent/純文字匯出。新增語系時建立等價 key 與相同插值變數、調整 `locale` 按鈕與日期格式後執行 `python3 -m unittest test_i18n -v`。瀏覽器不使用外部翻譯服務。
