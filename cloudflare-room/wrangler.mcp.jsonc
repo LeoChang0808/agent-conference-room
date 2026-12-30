@@ -1,12 +1,39 @@
 {
- "name":"tri-room-mcp",
- "main":"src/mcp.mjs",
- "compatibility_date":"2026-12-30",
- "compatibility_flags":["nodejs_compat"],
- "workers_dev":true,
- "vars":{"AUTH_SERVER_URL":"https://auth.example.invalid","MCP_SERVER_URL":"https://mcp.example.invalid/mcp"},
- "services":[{"binding":"AUTH_SERVER","service":"tri-room-auth"}],
- "durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]},
- "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}],
- "observability":{"enabled":false}
+  "name": "tri-room-mcp",
+  "main": "src/mcp.mjs",
+  "compatibility_date": "2026-12-30",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "vars": {
+    "AUTH_SERVER_URL": "https://auth.example.invalid",
+    "MCP_SERVER_URL": "https://mcp.example.invalid/mcp",
+    "ENVIRONMENT": "test"
+  },
+  "services": [
+    {
+      "binding": "AUTH_SERVER",
+      "service": "tri-room-auth"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM",
+        "class_name": "Room"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Room"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
 }

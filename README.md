@@ -147,3 +147,23 @@ Dot 使用：`python3 dot_mcp_bridge.py request_access --room <room-id>`，人�
 ### 角色休息區
 
 已核對未開放草稿、等待人類決策或已結案時，三席會沿走道各自移動到沙發座位休息；開始提案／修訂再回各工作站，交叉審查移往會議桌。未能確認遠端狀態時停在最後位置，不假定空閒；首次讀入已完成議題直接定位休息區，避免工作站閃現。動作是階段示意，非實際在線或思考狀態，系統減少動態效果設定可直接定位。重複讀取同階段不重播動畫。
+
+## Test / Production 環境隔離
+
+既有服務與資料維持 Test（預設）；Production 是另一個獨立、尚未部署的 profile，並非把 Test 的 badge 改名。
+
+| 邊界 | Test（既有，預設） | Production（需另行核准及建置） |
+| --- | --- | --- |
+| Workers | `tri-room-auth` / `tri-room-mcp` | `tri-room-prod-auth` / `tri-room-prod-mcp` |
+| DO / KV | 既有 Room namespace 與 OAuth KV | 獨立 Worker namespace、獨立新 OAuth KV，不複製資料 |
+| OAuth | 既有 issuer、audience、GitHub client、token；舊未標記授權只屬 Test | 獨立 HTTPS issuer/audience、GitHub OAuth client 及 callback；`production` claim 必須驗證 |
+| Secret bindings | 既有 `OPERATOR_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | `PROD_OPERATOR_SECRET`, `PROD_GITHUB_CLIENT_ID`, `PROD_GITHUB_CLIENT_SECRET`（不 fallback） |
+| 本機服務 / 資料 | `python3 app.py` → 8765，`data/rooms.json` | `python3 app.py --profile production` → 8766，`data/production/rooms.json` |
+| Dot bridge | `python3 dot_mcp_bridge.py ...` | `python3 dot_mcp_bridge.py --profile production ...`（獨立登入） |
+| UI | `CLOUDFLARE · 測試` / `CLOUDFLARE · TEST` | 只有在明確核對 Production 後顯示 `CLOUDFLARE`；未建置／失敗需顯示正式未確認 |
+
+Production 本機設定全部 owner-only、0600、ignored：`wrangler.auth.production.local.jsonc`、`wrangler.mcp.production.local.jsonc`（由正式範本另行建立，不複製 Test 設定）；`.env.cloud-status.production.local`、`.env.cloud-operator.production.local` 各自為 JSON `{"enabled":true,"environment":"production","auth_url":"https://tri-room-prod-auth.example.workers.dev","mcp_url":"https://tri-room-prod-mcp.example.workers.dev/mcp"}`（示例）；`.env.operator.production.local` 須為新 operator secret；Dot 保存於 `.env.dot-bridge.production.local`。本機資料與 summary backup 自動按 `data/production` 另外保存，不允許 Production 採用 Test 檔/port。
+
+可使用 `python3 profiles.py` 離線檢查正式設定，`--check-local-secrets` 另外核對寫入 opt-in 與獨立 operator secret，不顯示任何內容。實際每次 Production operator/bridge 操作前，先向已固定的兩個 HTTPS Worker 發送**不附憑證**的 `/environment` 請求，核對環境、issuer、resource；不符或未設定則停止，Production operator 亦要求對應環境 header 及回應 marker。Test 舊版 Worker 之未標記 OAuth grant 仍相容，但不能進入 Production。沒有從瀏覽器提供 endpoint、profile、secret 或憑證的介面。使用原生 Agent 的 Production MCP 必須另建連線及 OAuth 授權，不復用舊 Test 連線。
+
+目前仍為 synthetic-only 兩環境架構，並不表示已核准真實公司資料上線、實際 Production 登入、資料遷移、更大 scope 或正式對外服務。部署與 go-live 請另行確認；詳見 `cloudflare-room/README.md`。

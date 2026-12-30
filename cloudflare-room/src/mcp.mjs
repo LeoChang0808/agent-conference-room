@@ -4,6 +4,7 @@ import {createMcpHandler} from "agents/mcp/server";
 import {env,DurableObject} from "cloudflare:workers";
 import {z} from "zod";
 import {humanOperate} from "./human.mjs";
+import {deploymentEnvironment,environmentView,compatiblePrincipal} from "./environment.mjs";
 import {newState,createRoom,catalogEntry,validRoom,execute,operator,RoomError,ROOM_ID,PHASES} from "./core.mjs";
 
 function json(body,status=200){return Response.json(body,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});}
@@ -72,6 +73,7 @@ const protectedServer=new OAuthResourceServer({
  validateToken:e=>e.AUTH_SERVER.validateToken,
  handler:{fetch(req,e,ctx){
   if(!ctx.auth.scope.includes("room:read"))return insufficientScope(ctx.auth,["room:read"]);
+  if(!compatiblePrincipal(e,ctx.props))return json({error:"Environment mismatch"},403);
   const principal={...ctx.props,scopes:[...ctx.auth.scope]};
   const handler=createMcpHandler(()=>createServer(principal),{corsOptions:false});
   return handler(req,e,ctx);
@@ -80,8 +82,10 @@ const protectedServer=new OAuthResourceServer({
 const secureEqual=(a,b)=>{if(typeof a!=="string"||typeof b!=="string"||a.length!==b.length||b.length<32)return false;let n=0;for(let i=0;i<a.length;i++)n|=a.charCodeAt(i)^b.charCodeAt(i);return n===0;};
 async function operatorEndpoint(req,e){
  if(req.method!=="POST")return json({error:"Method not allowed"},405);
+ const profile=deploymentEnvironment(e),requested=req.headers.get("X-Tri-Room-Environment");
+ if((profile==="production"&&requested!==profile)||(requested&&requested!==profile))return json({error:"Environment mismatch"},403);
  const token=req.headers.get("Authorization")?.match(/^Bearer (.+)$/)?.[1];
- if(!secureEqual(token,e.OPERATOR_SECRET)||req.headers.get("Content-Type")!=="application/json")return json({error:"Denied"},403);
+ if(!secureEqual(token,profile==="production"?e.PROD_OPERATOR_SECRET:e.OPERATOR_SECRET)||req.headers.get("Content-Type")!=="application/json")return json({error:"Denied"},403);
  if(req.headers.has("Origin"))return json({error:"Operator CLI only"},403);
  try{
    const raw=await req.text();if(raw.length>85000)return json({error:"Too large"},413);
@@ -89,11 +93,13 @@ async function operatorEndpoint(req,e){
    const fields={status:["roomId"],export:["roomId"],open:["roomId","confirm"],close:["roomId"],approve:["roomId","grantId","confirm"],revoke:["roomId","grantId","confirm"],list_rooms:[],create_room:["title","context","tasks","confirm","synthetic"],human_get:["roomId"],human_write:["roomId","kind","text","opId","expectedRevision","confirm","synthetic"],human_migrate:["roomId","record","expectedRevision","confirm","synthetic"]};
    if(!d||typeof d!=="object"||!Object.hasOwn(fields,d.action)||Object.keys(d).some(k=>k!=="action"&&!fields[d.action].includes(k)))return json({error:"Invalid operator fields"},400);
    if(d.action!=="human_migrate"&&raw.length>30000)return json({error:"Too large"},413);
-   const {action,...args}=d;return json(await room(e).operate(action,args,Date.now()));
+   const {action,...args}=d;const result=await room(e).operate(action,args,Date.now());return json(profile==="production"?{...result,environment:profile}:result);
  }catch(e){return json({error:"Operator action rejected"},400);}
 }
 export default {fetch(req,e,ctx){
  const u=new URL(req.url);if(u.origin!==new URL(e.MCP_SERVER_URL).origin)return json({error:"Incorrect host"},400);
+ try{deploymentEnvironment(e)}catch{return json({error:"Invalid environment"},503)}
+ if(u.pathname==="/environment"&&req.method==="GET")return json(environmentView(e,"resource"));
  if(u.pathname==="/operator")return operatorEndpoint(req,e);
  return protectedServer.fetch(req,e,ctx);
 }};

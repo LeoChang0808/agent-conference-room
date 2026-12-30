@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from cloud_status import CONFIG_DIR, CONFIG_PATH, _read_origin, _read_private, _MCP_URL
+from profiles import paths,production_boundary,verify_production,PROFILES
 
 SCOPES = "room:read room:submit"
 PHASES = ("proposal", "review", "revision")
@@ -53,13 +54,17 @@ def read_vars(path):
     return json.loads(raw)["vars"]
 
 
-def load_config(directory=CONFIG_DIR, config_path=CONFIG_PATH):
+def load_config(directory=CONFIG_DIR, config_path=None,profile="test"):
     try:
-        resource_origin = _read_origin(config_path)
+        if profile=="production":return production_boundary(directory,config_path)
+        require(profile=="test","Invalid environment profile")
+        resource_origin = _read_origin(config_path or paths("test",directory)["read"])
         auth_vars = read_vars(directory / "wrangler.auth.local.jsonc")
         mcp_vars = read_vars(directory / "wrangler.mcp.local.jsonc")
+        require(auth_vars.get("ENVIRONMENT","test")==mcp_vars.get("ENVIRONMENT","test")=="test","Test profile cannot use Production Worker configs")
         auth = auth_vars["ISSUER"]
         resource = resource_origin + "/mcp"
+        require(not auth.startswith("https://tri-room-prod-auth.") and not resource_origin.startswith("https://tri-room-prod-mcp."),"Test profile cannot use Production endpoints")
         require(mcp_vars["AUTH_SERVER_URL"] == auth and auth_vars["MCP_SERVER_URL"] == resource == mcp_vars["MCP_SERVER_URL"],
                 "Local OAuth and MCP configurations do not match")
         require(isinstance(auth, str) and _MCP_URL.fullmatch(auth + "/mcp"), "Invalid local authorization origin")
@@ -394,6 +399,7 @@ def execute_command(command,transport,session,path,args=None,room_id=ROOM):
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Dot MCP bridge for approved synthetic room only")
+    p.add_argument("--profile",choices=PROFILES,default="test")
     subs=p.add_subparsers(dest="command",required=True)
     log=subs.add_parser("login");log.add_argument("--replace",action="store_true")
     subs.add_parser("request_access").add_argument("--room",default=ROOM);subs.add_parser("get_packet").add_argument("--room",default=ROOM)
@@ -402,7 +408,8 @@ def main(argv=None):
     try:
         room_id=getattr(args,"room",ROOM)
         require(room_id==ROOM or _UUID.fullmatch(room_id),"Invalid explicit room ID")
-        auth,resource=load_config()
+        auth,resource=load_config() if args.profile=="test" else load_config(profile="production")
+        session_path=SESSION_PATH if args.profile=="test" else paths("production")["session"]
         transport=CurlTransport(auth,resource)
         # Parse explicit stdin before any network call.
         payload=None
@@ -410,19 +417,20 @@ def main(argv=None):
             raw=sys.stdin.read(65537)
             require(len(raw)<=65536,"Input too large")
             payload=validate_submit(json_reply(raw),room_id)
-        with session_lock(SESSION_PATH):
+        if args.profile=="production":verify_production(auth,resource)
+        with session_lock(session_path):
             if args.command=="login":
-                login(transport,auth,resource,SESSION_PATH,args.replace,output=lambda s:print(s,flush=True))
+                login(transport,auth,resource,session_path,args.replace,output=lambda s:print(s,flush=True))
                 return 0
-            now=time.time();session=load_session(SESSION_PATH,auth,resource,now)
+            now=time.time();session=load_session(session_path,auth,resource,now)
             # Never refresh an unverified seat to submit/get, or send a malformed packet.
             if args.command!="request_access":require(session["seat_verified"],"Run request_access first")
-            session=refresh_if_needed(session,transport,SESSION_PATH,now)
-            print(json.dumps(execute_command(args.command,transport,session,SESSION_PATH,payload,room_id),ensure_ascii=False))
+            session=refresh_if_needed(session,transport,session_path,now)
+            print(json.dumps(execute_command(args.command,transport,session,session_path,payload,room_id),ensure_ascii=False))
             return 0
     except BridgeError as exc:
         print(str(exc),file=sys.stderr);return 1
-    except (OSError,ValueError,TypeError,KeyError,UnicodeError,KeyboardInterrupt):
+    except (OSError,ValueError,TypeError,KeyError,UnicodeError,subprocess.TimeoutExpired,KeyboardInterrupt):
         print("Local bridge operation failed; no credentials or remote response displayed.",file=sys.stderr);return 1
 
 

@@ -1,0 +1,39 @@
+{
+  "name": "tri-room-prod-mcp",
+  "main": "src/mcp.mjs",
+  "compatibility_date": "2026-12-30",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "vars": {
+    "AUTH_SERVER_URL": "https://prod-auth.example.invalid",
+    "MCP_SERVER_URL": "https://prod-mcp.example.invalid/mcp",
+    "ENVIRONMENT": "production"
+  },
+  "services": [
+    {
+      "binding": "AUTH_SERVER",
+      "service": "tri-room-prod-auth"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM",
+        "class_name": "Room"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Room"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
+}

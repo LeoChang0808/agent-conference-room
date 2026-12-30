@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "wrangler deploy --dry-run --config wrangler.auth.jsonc --outdir /tmp/tri-auth-check && wrangler deploy --dry-run --config wrangler.mcp.jsonc --outdir /tmp/tri-mcp-check",
-    "test:integration": "node test/worker.integration.mjs && node test/auth.integration.mjs",
+    "check": "wrangler deploy --dry-run --config wrangler.auth.jsonc --outdir /tmp/tri-auth-check && wrangler deploy --dry-run --config wrangler.mcp.jsonc --outdir /tmp/tri-mcp-check && wrangler deploy --dry-run --config wrangler.auth.production.jsonc --outdir /tmp/tri-auth-prod-check && wrangler deploy --dry-run --config wrangler.mcp.production.jsonc --outdir /tmp/tri-mcp-prod-check",
+    "test:integration": "node test/worker.integration.mjs && node test/auth.integration.mjs && node test/profile.integration.mjs",
     "test:all": "npm test && npm run check && npm run test:integration"
   },
   "dependencies": {

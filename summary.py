@@ -33,7 +33,7 @@ def snapshot(room,source):
                 entries.append({'name':name,'text':e['text'],'at':e['at']})
         rounds[phase]=entries
     count=sum(map(len,rounds.values()))
-    return {'source':source,'topic':room['topic'] if source=='cloud' else room['title'],
+    return {'source':source,'environment':room.get('environment','test') if source=='cloud' else None,'topic':room['topic'] if source=='cloud' else room['title'],
             'context':room['context'],'phase':room['phase'],'counts':{p:len(rounds[p]) for p in PHASES},
             'total':count,'complete':count==9 and room['phase'] in ('decision','awaiting_human','closed'),
             'revisions':rounds['revision'],'decision':room.get('decision') if source=='local' else None}
@@ -131,7 +131,7 @@ def literal(text):
 
 def markdown(r,locale='zh-TW'):
     t=lambda key,**args:tr(locale,key,**args)
-    output=['# '+t('summary.reportTitle'),'',t('report.source',source=t('report.cloud' if r['source']=='cloud' else 'room.local')),
+    output=['# '+t('summary.reportTitle'),'',t('report.source',source=t(('env.prodReport' if r.get('environment')=='production' else 'report.cloud') if r['source']=='cloud' else 'room.local')),
             t('report.progress',count=r['total'],status=t('report.complete' if r['complete'] else 'summary.incomplete')),'','## '+t('common.topic'),literal(r['topic']),'','## '+t('common.context'),literal(r['context']),'','## '+t('report.synthesis')]
     if r.get('storage')=='cloud':output.insert(4,t('report.cloudNotebook',revision=r['revision']))
     elif r.get('storage')=='local_backup':output.insert(4,t('report.backup'))

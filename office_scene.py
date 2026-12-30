@@ -183,14 +183,14 @@ class Office:
             self.wallleft(y,.035,10,195,"#657181")
         self.wallleft(.65,2.40,155,38,"#202a38","#707d8d")
         self.wallleft(.70,2.30,160,27,"#506077")
-        self.left_text(2.85,177,"AI / STUDIO",11,"#a8d5e5",700)
-        self.left_text(2.85,164,"COLLABORATION LAB",6.5,"#b0bccc",650)
+        self.left_text(2.85,177,"AI / STUDIO",11,"#a8d5e5",700,'data-i18n="svg.studio"')
+        self.left_text(2.85,164,"COLLABORATION LAB",6.5,"#b0bccc",650,'data-i18n="svg.lab"')
         # Operational whiteboard, intentionally no fabricated live metrics.
         self.wallleft(3.35,3.90,104,80,"#181f2d","#7b8a96")
         self.wallleft(3.43,3.74,109,70,"#081824","#445d75")
-        self.left_text(7.00,164,"AI ROUNDTABLE",13,"#d5e7f4",750)
+        self.left_text(7.00,164,"AI ROUNDTABLE",13,"#d5e7f4",750,'data-i18n="svg.roundtable"')
         self.left_text(7.00,147,"WAITING FOR TOPIC",10,"#80c8b8",650,'id="svg-stage"')
-        self.left_text(7.00,131,"3 SEATS  /  3 ROUNDS",8,"#7194ab")
+        self.left_text(7.00,131,"3 SEATS  /  3 ROUNDS",8,"#7194ab",500,'data-i18n="svg.seatsRounds"')
         self.wallleft(3.55,3.47,116,2.8,"#4a8298")
         for y in (3.9,4.7,5.5):
             self.wallleft(y,.51,115.5,3.8,"#7dafc2")
@@ -211,7 +211,7 @@ class Office:
         self.wallleft(9.48,1.29,89,50,"#264457","#798c9a")
         self.wallleft(9.48,1.29,13,58,"#3b4a5a")
         self.wallleft(9.51,.14,77,7,"#c1b79b")
-        self.left_text(10.8,161,"ENTRANCE",7,"#a7bbc5",650)
+        self.left_text(10.8,161,"ENTRANCE",7,"#a7bbc5",650,'data-i18n="svg.entrance"')
     def pot(self,x,y,scale=1,z=0,kind=0):
         self.ellipse(x+.10,y+.08,.26*scale,.22*scale,z,"#1b2026",extra='opacity=".30"')
         r=.24*scale

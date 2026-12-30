@@ -9,6 +9,7 @@ from cloud_status import read_status, read_details
 from office_scene import render_office, avatar_badge
 import summary
 from i18n import CATALOG,locale_of
+from profiles import PROFILES
 from cloud_operator import CloudOperator,OperatorError,human_text,_op_id
 
 AGENTS = ("GPT", "Claude", "Grok")
@@ -170,17 +171,20 @@ class Store:
         if rid not in self.rooms: raise ValueError("議題不存在")
         return self.rooms[rid]
 
-def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details,cloud_operator=None):
+def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVATAR_DIR,cloud_details_reader=read_details,cloud_operator=None,profile="test"):
+    if profile not in PROFILES:raise ValueError("Unknown profile")
     token=secrets.token_urlsafe(32)
     notebook=summary.Notebook(store.path.with_name(store.path.stem+".summaries.json"))
     cloud_snapshot={"ref":None,"data":None}
-    cloud_operator=cloud_operator or CloudOperator()
+    cloud_operator=cloud_operator or CloudOperator(profile=profile)
     cloud_operator_lock=threading.RLock()
     def cloud_detail_response(details):
+        if details.get("available") and ((profile=="production" and details.get("environment")!="production") or (profile=="test" and details.get("environment") not in (None,"test"))):
+            details={"source":"cloudflare","available":False,"reason":"environment_mismatch"}
         with store.lock:
             ref=summary.cloud_ref(details)
             cloud_snapshot.update(ref=ref,data=details if ref else None)
-        return {**details,"summary_ref":ref}
+        return {**details,"summary_ref":ref,"profile":profile}
     def summary_scope(d):
         source,ref=d.get("source"),d.get("ref")
         if not isinstance(ref,str): raise ValueError("議題未選擇")
@@ -190,7 +194,7 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
         else: raise ValueError("議題或雲端快照不符，請重新讀取")
         return source+":"+ref,snap
     i18n_js=Path(__file__).with_name("i18n.js").read_text().replace("__I18N_CATALOG__",json.dumps(CATALOG,ensure_ascii=False).replace("<","\\u003c"))
-    html=Path(__file__).with_name("index.html").read_text().replace("__I18N_JS__",i18n_js).replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
+    html=Path(__file__).with_name("index.html").read_text().replace("__I18N_JS__",i18n_js).replace("__PROFILE__",profile).replace("__TOKEN__",token).replace("__OFFICE_SCENE__",render_office()).replace("__OFFICE_MOTION__",Path(__file__).with_name("office_motion.js").read_text()).replace("__SUMMARY_PANEL__",Path(__file__).with_name("summary_panel.js").read_text()).replace("__CLOUD_ROOMS__",Path(__file__).with_name("cloud_rooms.js").read_text())
     for key in ("dot","duet","grok"):
         placeholder="__AVATAR_"+key.upper()+"__"
         for occurrence in ("seat", "connection"):
@@ -227,6 +231,11 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                 origin=self.headers.get("Origin")
                 if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") or (origin and origin not in (f"http://localhost:{self.server.server_port}",f"http://127.0.0.1:{self.server.server_port}")):
                     return self.respond(403,{"error":"Origin not allowed"})
+                if profile=="production" and (self.path=="/cloud-status" or cloud_details_reader is read_details):
+                    try:
+                        with cloud_operator_lock:details=cloud_operator.details("synthetic-v1")
+                    except (ValueError,OSError):details={"source":"cloudflare","available":False,"reason":"not_configured"}
+                    return self.respond(200,cloud_detail_response(details))
                 if self.path=="/cloud-status": return self.respond(200,cloud_status_reader())
                 return self.respond(200,cloud_detail_response(cloud_details_reader()))
             with store.lock:
@@ -250,7 +259,10 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
                     fields={"/cloud/catalog":set(),"/cloud/room":{"roomId"},"/cloud/create":{"title","context","tasks","confirm","synthetic"},"/cloud/open":{"roomId","confirm"},"/cloud/assignment":{"roomId","handle","action","confirm"}}
                     if set(d)!=fields[self.path]:raise ValueError("Invalid operator request")
                     with cloud_operator_lock:
-                        if self.path=="/cloud/catalog":return self.respond(200,cloud_operator.list())
+                        if self.path=="/cloud/catalog":
+                            result=cloud_operator.list()
+                            if (profile=="production" and result.get("environment")!="production") or (profile=="test" and result.get("environment") not in (None,"test")):raise ValueError("Environment mismatch")
+                            return self.respond(200,result)
                         if self.path=="/cloud/room":return self.respond(200,cloud_detail_response(cloud_operator.details(d["roomId"])))
                         if self.path=="/cloud/create":return self.respond(200,cloud_operator.create(d))
                         if self.path=="/cloud/open":return self.respond(200,cloud_operator.open(d["roomId"],d["confirm"]))
@@ -335,10 +347,21 @@ def server(store,port=8765,cloud_status_reader=read_status,avatar_directory=AVAT
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--port",type=int,default=8765)
-    p.add_argument("--data",default=str(Path(__file__).with_name("data")/"rooms.json"))
+    p.add_argument("--profile",choices=PROFILES,default="test")
+    p.add_argument("--port",type=int,default=None)
+    p.add_argument("--data",default=None)
     args=p.parse_args()
-    srv=server(Store(args.data),args.port)
+    root=Path(__file__).with_name("data")
+    if args.profile=="production":
+        if (root/"production").is_symlink():p.error("Production data directory must not be a symlink")
+        prod_root=(root/"production").resolve();data=Path(args.data).resolve() if args.data else prod_root/"rooms.json"
+        if not data.is_relative_to(prod_root):p.error("Production data must stay within data/production; no Test data reuse")
+        port=args.port if args.port is not None else 8766
+        if port==8765:p.error("Production cannot use the default Test port 8765")
+    else:
+        data=args.data or str(root/"rooms.json");port=args.port if args.port is not None else 8765
+        if Path(data).resolve().is_relative_to((root/"production").resolve()):p.error("Test cannot use production data")
+    srv=server(Store(data),port,profile=args.profile)
     print(f"Tri Agent Room: http://127.0.0.1:{srv.server_port} (Ctrl+C 結束)",flush=True)
     try: srv.serve_forever()
     except KeyboardInterrupt: pass

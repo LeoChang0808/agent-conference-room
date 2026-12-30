@@ -1,6 +1,7 @@
 import {AuthorizationError,OAuthAuthorizationServer} from "@cloudflare/workers-oauth-provider";
 import {env,WorkerEntrypoint} from "cloudflare:workers";
 import {SEATS,SCOPES} from "./core.mjs";
+import {deploymentEnvironment,environmentView,compatiblePrincipal} from "./environment.mjs";
 
 const authServer=new OAuthAuthorizationServer({
  issuer:env.ISSUER,resources:[env.MCP_SERVER_URL],scopesSupported:SCOPES,
@@ -9,8 +10,10 @@ const authServer=new OAuthAuthorizationServer({
 const esc=value=>String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fail=(msg,status=403)=>new Response(msg,{status,headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
 const digest=async text=>btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(text))))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const githubClient=e=>deploymentEnvironment(e)==="production"?e.PROD_GITHUB_CLIENT_ID:e.GITHUB_CLIENT_ID;
+const githubSecret=e=>deploymentEnvironment(e)==="production"?e.PROD_GITHUB_CLIENT_SECRET:e.GITHUB_CLIENT_SECRET;
 function enabled(e){
- return /^[0-9]+$/.test(e.OWNER_GITHUB_ID||"")&&!!e.GITHUB_CLIENT_ID&&!!e.GITHUB_CLIENT_SECRET&&!e.ISSUER.includes("example.invalid")&&!e.MCP_SERVER_URL.includes("example.invalid");
+ return /^[0-9]+$/.test(e.OWNER_GITHUB_ID||"")&&!!githubClient(e)&&!!githubSecret(e)&&!e.ISSUER.includes("example.invalid")&&!e.MCP_SERVER_URL.includes("example.invalid");
 }
 function consentHtml(details,handle){
  return `<!doctype html><meta charset="utf-8"><h1>Tri-Agent Room｜測試授權</h1>
@@ -43,7 +46,7 @@ async function authorize(req,e){
  const verifier=crypto.randomUUID()+crypto.randomUUID();
  const {state,headers}=await oauth.beginUpstream(approved.request,{data:{verifier,seat},headers:approved.headers});
  const url=new URL("https://github.com/login/oauth/authorize");
- for(const [k,v] of Object.entries({client_id:e.GITHUB_CLIENT_ID,redirect_uri:new URL("/callback",e.ISSUER).href,scope:"read:user",state,code_challenge:await digest(verifier),code_challenge_method:"S256"}))url.searchParams.set(k,v);
+ for(const [k,v] of Object.entries({client_id:githubClient(e),redirect_uri:new URL("/callback",e.ISSUER).href,scope:"read:user",state,code_challenge:await digest(verifier),code_challenge_method:"S256"}))url.searchParams.set(k,v);
  headers.set("Location",url.href);headers.set("Cache-Control","no-store");
  return new Response(null,{status:302,headers});
 }
@@ -55,7 +58,7 @@ async function callback(req,e){
  if(!code||!SEATS.includes(data?.seat))return fail("Login cancelled or invalid",400);
  const tokenResponse=await fetch("https://github.com/login/oauth/access_token",{
    method:"POST",redirect:"error",headers:{"Accept":"application/json","Content-Type":"application/json"},
-   body:JSON.stringify({client_id:e.GITHUB_CLIENT_ID,client_secret:e.GITHUB_CLIENT_SECRET,code,code_verifier:data.verifier,redirect_uri:new URL("/callback",e.ISSUER).href})});
+   body:JSON.stringify({client_id:githubClient(e),client_secret:githubSecret(e),code,code_verifier:data.verifier,redirect_uri:new URL("/callback",e.ISSUER).href})});
  if(!tokenResponse.ok)return fail("GitHub login failed");
  const t=await tokenResponse.json();
  if(typeof t.access_token!=="string")return fail("GitHub login failed");
@@ -64,7 +67,7 @@ async function callback(req,e){
  const user=await userResponse.json();
  if(String(user.id)!==e.OWNER_GITHUB_ID)return fail("Account not allowed");
  // No upstream token is retained or exposed. Only authenticated principal and explicit seat approval.
- const props={userId:String(user.id),seat:data.seat,grantId:crypto.randomUUID(),approvedAt:Date.now()};
+ const props={userId:String(user.id),seat:data.seat,grantId:crypto.randomUUID(),approvedAt:Date.now(),environment:deploymentEnvironment(e)};
  const scope=original.scope.filter(s=>SCOPES.includes(s));
  if(!scope.includes("room:read"))return fail("Missing scope");
  const {redirectTo}=await oauth.completeAuthorization({request:original,userId:props.userId,metadata:{},scope,props});
@@ -76,6 +79,8 @@ export default class AuthServer extends WorkerEntrypoint{
   const url=new URL(req.url);
   if(url.origin!==new URL(this.env.ISSUER).origin)return fail("Incorrect host",400);
   try{
+   const profile=deploymentEnvironment(this.env);
+   if(url.pathname==="/environment"&&req.method==="GET")return Response.json(environmentView(this.env,"auth"),{headers:{"Cache-Control":"no-store"}});
    if(url.pathname==="/authorize"||url.pathname==="/callback"){
     if(!enabled(this.env))return fail("Operator configuration required",503);
     return url.pathname==="/authorize"?await authorize(req,this.env):await callback(req,this.env);
@@ -86,5 +91,10 @@ export default class AuthServer extends WorkerEntrypoint{
    return fail("Authorization failed",400);
   }
  }
- validateToken(resource,token){return authServer.validateToken(resource,token,this.env);}
+ async validateToken(resource,token){
+  if(resource!==this.env.MCP_SERVER_URL)return null;
+  const result=await authServer.validateToken(resource,token,this.env);
+  if(!result||!compatiblePrincipal(this.env,result.props))return null;
+  return result;
+ }
 }

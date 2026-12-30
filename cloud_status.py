@@ -47,8 +47,8 @@ def _read_origin(path):
     if not isinstance(cfg["mcp_url"], str):
         raise ValueError("Invalid MCP URL")
     match = _MCP_URL.fullmatch(cfg["mcp_url"])
-    if not match:
-        raise ValueError("Invalid MCP URL")
+    if not match or match.group(1).startswith("tri-room-prod-"):
+        raise ValueError("Invalid Test MCP URL")
     return "https://" + match.group(1)
 
 
