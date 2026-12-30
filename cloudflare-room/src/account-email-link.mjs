@@ -28,9 +28,9 @@ export function createEmailLink({ secret, deliver }) {
     return [environment, link, session, browser, at, at, at, csrf];
   }
 
-  async function send(db, binding) {
+  async function send(db, binding, nonce) {
     const { environment, link, slot, email } = binding;
-    const nonce = crypto.randomUUID(), code = otp();
+    const code = otp();
     const seal = await mac(binding, nonce, code);
     const at = Date.now(), window = Math.floor(at / WINDOW_MS);
     const writes = await db.batch([

@@ -278,6 +278,15 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     method: "POST", redirect: "manual", body: JSON.stringify(payload),
     headers: { ...linked, "X-Account-Link-Slot": slot },
   });
+  async function linkChallenge(response) {
+    assert.equal(response.status, 202);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    const body = await response.json();
+    assert.deepEqual(Object.keys(body).sort(), ["challenge", "message"]);
+    assert.equal(body.message, blind.message);
+    assert.match(body.challenge, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    return body.challenge;
+  }
   const linkMail = email => db.prepare("SELECT challenge, code FROM fake_delivery WHERE email=? AND challenge IS NOT NULL ORDER BY id DESC LIMIT 1")
     .bind(email).first();
   const rollWindow = () => db.prepare("UPDATE account_email_limits SET window=-1").run();
@@ -344,17 +353,25 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     const normalCodeOnly = await newest(incoming);
     const sendLink = email => linkEmail("start", linked, "incoming", { email });
     const verifyLink = (payload, headers = linked, slot = "incoming") => linkEmail("verify", headers, slot, payload);
-    assert.deepEqual(await (await sendLink("two-devices@account.invalid")).json(), blind);
+    const ineligible = await linkChallenge(await sendLink("two-devices@account.invalid"));
+    const failedDelivery = await linkChallenge(await sendLink("failure@account.invalid"));
+    const malformed = await linkChallenge(await sendLink("invalid address"));
     assert.equal(await linkMail("two-devices@account.invalid"), null);
-    assert.deepEqual(await (await sendLink("failure@account.invalid")).json(), blind);
     assert.equal(await linkMail("failure@account.invalid"), null);
-    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
-    const older = await linkMail(incoming);
-    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
-    const current = await linkMail(incoming);
+    assert.equal(await db.prepare("SELECT nonce FROM account_email_link_challenges WHERE nonce IN (?,?)")
+      .bind(ineligible, malformed).first(), null);
+    assert.equal((await verifyLink({ email: "failure@account.invalid", challenge: failedDelivery, code: "12345678" })).status, 401);
+    const olderChallenge = await linkChallenge(await sendLink(incoming));
+    const older = { challenge: olderChallenge, code: (await linkMail(incoming)).code };
+    const currentChallenge = await linkChallenge(await sendLink(incoming));
+    const captured = await linkMail(incoming);
+    assert.equal(captured.challenge, currentChallenge);
+    const current = { challenge: currentChallenge, code: captured.code };
     assert.notEqual(current.challenge, older.challenge);
-    assert.deepEqual(await (await sendLink(incoming)).json(), blind);
+    const throttled = await linkChallenge(await sendLink(incoming));
+    assert.notEqual(throttled, currentChallenge);
     assert.deepEqual(await linkMail(incoming), current);
+    assert.equal((await verifyLink({ ...current, email: incoming, challenge: throttled })).status, 401);
     assert.equal((await verifyLink({ email: incoming, code: normalCodeOnly })).status, 401);
     assert.equal((await verifyLink({ email: incoming, ...older })).status, 401);
     assert.equal((await verifyLink({ email: incoming, ...current }, linked, "existing")).status, 401);
@@ -421,12 +438,12 @@ test("Google code flow through local workerd and D1 with isolated RSA transport"
     assert.equal(verified.headers.get("Location"), "/auth/link/google/ready");
     await rollWindow();
     const address = "two-devices@account.invalid";
-    assert.deepEqual(await (await linkEmail("start", linked, "existing", { email: address })).json(), blind);
-    const stale = await linkMail(address);
+    const staleChallenge = await linkChallenge(await linkEmail("start", linked, "existing", { email: address }));
+    const stale = { challenge: staleChallenge, code: (await linkMail(address)).code };
     await db.prepare("UPDATE account_email_link_challenges SET expires_at=1 WHERE nonce=?").bind(stale.challenge).run();
     assert.equal((await linkEmail("verify", linked, "existing", { email: address, ...stale })).status, 401);
-    assert.equal((await linkEmail("start", linked, "existing", { email: address })).status, 202);
-    const fresh = await linkMail(address);
+    const freshChallenge = await linkChallenge(await linkEmail("start", linked, "existing", { email: address }));
+    const fresh = { challenge: freshChallenge, code: (await linkMail(address)).code };
     const proofResult = await linkEmail("verify", linked, "existing", { email: address, ...fresh });
     assert.equal(proofResult.status, 200);
     assert.deepEqual(proofResult.headers.getSetCookie(), []);

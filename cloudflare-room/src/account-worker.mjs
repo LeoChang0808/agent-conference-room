@@ -385,7 +385,10 @@ async function emailLink(request, env, deliver, verify) {
     return reply(403, { error: "forbidden" });
   }
   const denied = () => reply(401, { error: "verification_failed" });
-  const accepted = () => reply(202, { message: "If eligible, a code will be sent." });
+  // Mint an indistinguishable handle before processing even for rejected
+  // addresses, rate limits, and delivery failures. Only stored handles verify.
+  const challenge = verify ? null : crypto.randomUUID();
+  const accepted = () => reply(202, { message: "If eligible, a code will be sent.", challenge });
   try {
     const form = await request.json();
     const email = canonicalEmail(form?.email);
@@ -396,7 +399,7 @@ async function emailLink(request, env, deliver, verify) {
     };
     const flow = createEmailLink({ secret: env.ACCOUNT_EMAIL_FIXTURE_KEY, deliver });
     if (!verify) {
-      await flow.send(env.ACCOUNT_DB, binding);
+      await flow.send(env.ACCOUNT_DB, binding, challenge);
       return accepted();
     }
     if (typeof form.challenge !== "string" || !/^[0-9a-f-]{36}$/.test(form.challenge) ||
