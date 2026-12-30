@@ -34,13 +34,13 @@ class OfficeTests(unittest.TestCase):
             self.assertIn("avatar-portrait",classes)
             self.assertIn("avatar-eye-open" if key=="dot" else "avatar-eye-blink",classes)
             self.assertTrue(classes.isdisjoint({"leg-left","leg-right","arm-left","arm-right","avatar-walk-legs","avatar-seat-legs"}))
-            if key!="grok": self.assertIn("/avatars/"+key+".png",art)
-            else: self.assertNotIn("/avatars/grok.png",art)
+            if key=="dot": self.assertIn("/avatars/"+key+".png",art)
+            else: self.assertNotIn("/avatars/"+key+".png",art)
             badge=avatar_badge(key)
-            if key!="grok":
+            if key=="dot":
                 self.assertIn("path",badge)
                 self.assertIn("/avatars/"+key+".png",badge)
-            else:
+            elif key=="grok":
                 self.assertNotIn("/avatars/grok.png",badge)
                 self.assertIn('data-shape="round"',badge)
                 self.assertIn('class="grok-round-body"',badge)
@@ -50,11 +50,16 @@ class OfficeTests(unittest.TestCase):
             ElementTree.fromstring(badge)
             if key=="duet":
                 self.assertIn(f'data-frameless="{key}"',badge)
-                self.assertIn('avatar-core-fallback',badge)
+                self.assertIn('duet-round-body',badge)
+                self.assertIn('duet-open-loop',badge)
+                self.assertNotIn('<image',badge)
+                self.assertNotIn('<filter',badge)
+                self.assertNotIn('fill="#fff"',badge)
+                self.assertNotIn('stroke="#fff"',badge)
                 self.assertIn(f'data-frameless="{key}"',art)
                 self.assertNotIn('fill="#f7f1e8"',badge)
                 self.assertNotIn('fill="#11141a"',badge)
-                self.assertNotEqual(avatar_badge(key,"seat"),avatar_badge(key,"connection"))
+                self.assertEqual(avatar_badge(key,"seat"),avatar_badge(key,"connection"))
         self.assertIn("svg-stage",ids);self.assertIn("scene-source",ids);self.assertIn("agent-characters",ids)
         self.assertEqual(len({r[0] for r in AGENT_ROUTES.values()}),3);self.assertEqual(len({r[-1] for r in AGENT_ROUTES.values()}),3)
         self.assertGreater(art.count("<polygon"),1000)

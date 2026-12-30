@@ -21,32 +21,16 @@ def avatar_art(key):
     if key == "dot":
         return '<path d="M22 24C14 7 27 2 35 17C44 0 53 10 49 25" fill="#eb84a7"/><circle cx="34" cy="38" r="25" fill="#e78aa9"/><path d="M9 39C4 5 64 5 59 39" fill="none" stroke="#181c25" stroke-width="5"/><rect x="4" y="31" width="10" height="19" rx="5" fill="#191d25"/><rect x="54" y="31" width="10" height="19" rx="5" fill="#191d25"/><path d="M21 39q5 5 10 0m7 0q5 5 10 0" stroke="#241f25" stroke-width="3" fill="none" stroke-linecap="round"/>'
     if key == "duet":
-        return '<circle cx="34" cy="34" r="23" fill="#d97555"/><path d="M9 40q21 9 19-12q-8-12-11 6q15 24 27-5q2-12-7-8q-10 32 21 11" fill="none" stroke="#181616" stroke-width="4" stroke-linecap="round"/>'
+        return '<path class="duet-round-body" d="M29.7 12.1C43.7 12.1 54.6 20.4 57.3 31.6C60 42.7 50.4 55.8 36.1 56.4C24.3 56.9 12.5 45 11.6 34C10.3 22.2 17.2 12.5 29.7 12.1Z" fill="#d87756"/><path class="duet-open-loop" d="M8 41.4C15.5 46 25 37.6 28 29C31.4 20.8 23.2 22.2 21.1 30.4C17.9 42.6 27.6 45.6 36.4 39.2C46.6 31.9 46.7 23.2 40.2 25.8C33 28.7 31.9 39.6 39.9 43.3C49.2 47.3 56.6 42.2 61.8 36" fill="none" stroke="#181616" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>'
     return '<circle class="grok-round-body" cx="34" cy="34" r="30" fill="#08090b" stroke="#30353b" stroke-width=".5"/><g class="grok-open-eyes"><rect x="33.1" y="16.1" width="8" height="17" rx="4" transform="rotate(-35 37.1 24.6)" fill="#fff"/><rect x="48" y="9.5" width="6" height="15.2" rx="3" transform="rotate(-35 51 17.1)" fill="#fff"/></g>'
 
 
-# Frameless core presentation. The source assets remain private local PNGs;
-# Grok uses a simple round vector mascot instead of the old app-tile crop.
-
-
+# Frameless vector cores have no premultiplied white background pixels.
+# Existing local source PNGs remain private and untouched; Dot alone uses its PNG.
 def avatar_core(key, prefix):
-    image = f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"'
     if key == "dot":
-        return avatar_art(key)+image+'/>'
-    if key == "grok":
-        return '<g class="avatar-core" data-frameless="grok" data-shape="round">'+avatar_art(key)+'</g>'
-    # Each rendered occurrence has its own SVG definition ID. The local image
-    # never leaves this origin and the original PNG is not altered on disk.
-    if key == "duet":
-        definition=(f'<defs><filter id="{prefix}-core" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">'
-                    '<feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 -20 1 17.4"/>'
-                    '<feComposite in2="SourceAlpha" operator="in"/></filter></defs>')
-        effect=f' filter="url(#{prefix}-core)"'
-    # Keep the neutral fallback for ordinary clean clones or a missing native
-    # PNG; don't superimpose its details on a successfully loaded native icon.
-    return (f'<g class="avatar-core" data-frameless="{key}">'+definition+'<g class="avatar-core-fallback">'
-            +avatar_art(key)+'</g>'+image+effect+
-            """ onload="this.parentNode.querySelector('.avatar-core-fallback').setAttribute('visibility','hidden')"/></g>""")
+        return avatar_art(key)+'<image href="/avatars/dot.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/>'
+    return f'<g class="avatar-core" data-frameless="{key}" data-shape="round">'+avatar_art(key)+'</g>'
 
 
 def animated_avatar(key, x, y, size, agent):
@@ -61,10 +45,9 @@ def animated_avatar(key, x, y, size, agent):
                f'<image href="/avatars/dot.png" x="0" y="-10" width="68" height="68" preserveAspectRatio="xMidYMid meet"/>'
                '<path d="M16.5 35q4.5-1 7.8-.2L25 39q-4-.7-8.5-4m35 0q-4.5-1-7.8-.2L43 39q4-.7 8.5-4" fill="#211d22"/><ellipse cx="26" cy="36.5" rx="3.8" ry="5.5" fill="#211d22"/><ellipse cx="42" cy="36.5" rx="3.8" ry="5.5" fill="#211d22"/></g>')
     elif key == "duet":
-        # Flatten only the two loop crowns, leaving the native calligraphic
-        # silhouette and lower connected sweep visible during the blink.
-        patch=('<g class="avatar-eye-blink"><path d="M19 24Q25 21 31 24L31 37Q25 41 18 36Z M33 24Q41 21 48 24L48 37Q40 41 33 37Z" fill="#d97555"/>'
-               '<path d="M20 35q5 4 10 0m5 0q5 4 10 0" stroke="#181616" stroke-width="2.8" fill="none" stroke-linecap="round"/></g>')
+        # Draw the compressed double loop directly, without a white or orange
+        # masking patch. Cross-fade complementary open and closed paths.
+        patch=('<g class="avatar-eye-blink"><path d="M8 41.4C16 46 23 40 28.5 37.4C31.5 35.5 25 34 23 37.3C21 41.2 29 44 36.4 40C43.5 36.2 44.6 34.5 39.5 35.4C35.5 36.2 33 41 39.9 43.3C49.2 47.3 56.6 42.2 61.8 36" fill="none" stroke="#181616" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></g>')
     else:
         patch=('<g class="avatar-eye-blink"><path d="M33.6 24.9q3.6 2 7-1.1m7.4-5.8q3 1.6 6-1" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round"/></g>')
     return (f'<g class="avatar-portrait" transform="translate({x:.2f} {y:.2f}) scale({size/68:.4f})">'
