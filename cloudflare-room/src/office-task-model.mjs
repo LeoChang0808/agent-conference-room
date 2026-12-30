@@ -90,6 +90,10 @@ export function createMemoryTransactionFixture({beforePut}={}){
 
 const prefixOf=(environment,officeId)=>`office:v1:${environment}:${officeId}:`;
 const SAFE_ID=/^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// Only the opt-in room-v2 contract uses these. Its partition is chosen by the server.
+const ROOM_OFFICE_ID=/^office-syn-[A-Za-z0-9._-]+$/,ROOM_ID=/^room-syn-[A-Za-z0-9._-]+$/,ROOM_GRANT_REF=/^grant-syn-[A-Za-z0-9._-]+$/;
+const synthetic=(pattern,value)=>typeof value==="string"&&value.length<=128&&pattern.test(value);
+const CURSOR=/^(?:ack|page)_[0-9a-f-]{36}$/,ROOM_CURSOR=/^(?:ack|page)_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const recipientOf=principal=>principal.kind==="operator"?"operator":principal.seat;
 const isHost=principal=>["operator","dot"].includes(recipientOf(principal));
 
@@ -143,21 +147,28 @@ function payloadValidators(limits){
 /**
  * All policy values are explicit. Missing limits are an error, never an approved default.
  * rateGate is null or (principal)=>boolean; staleAfterMs is null while undecided.
+ * contract "v1" (default) writes office:v1 keys. "room-v2" names logical records only, for a store that
+ * is already bound to one server-chosen test room; it never reads or writes a v1 key.
  */
-export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,enabled=false}){
+export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false}){
  if(!ENVIRONMENTS.includes(environment)||typeof officeId!=="string"||!SAFE_ID.test(officeId)||typeof now!=="function"||typeof store?.transaction!=="function")throw new TypeError("Explicit environment, office, clock and store required");
  if(!isObject(limits)||LIMIT_NAMES.some(name=>!integer(limits[name],1)))throw new TypeError("Undecided limit: provide every limit explicitly");
  if(rateGate!==null&&typeof rateGate!=="function")throw new TypeError("Undecided rate gate: provide a function or null");
  if(staleAfterMs!==null&&!integer(staleAfterMs,1))throw new TypeError("Undecided stale period: provide a number or null");
+ const scoped=contract==="room-v2";
+ if(!scoped&&(contract!=="v1"||roomId!==undefined))throw new TypeError("A room needs the explicit room-v2 contract");
+ if(scoped&&!(environment==="test"&&synthetic(ROOM_OFFICE_ID,officeId)&&synthetic(ROOM_ID,roomId)))throw new TypeError("room-v2 requires an explicit synthetic test office and room");
  limits=Object.freeze({...limits});
- const root=prefixOf(environment,officeId),validators=payloadValidators(limits);
+ const root=scoped?"":prefixOf(environment,officeId),validators=payloadValidators(limits);
  const keyOf=ref=>`${root}idem:${ref.taskId}:${ref.attempt}:${ref.eventId}`;
  const mint=kind=>kind+"_"+crypto.randomUUID();
 
  async function authorize(tx,principal){
-  const fields=["environment","officeId","grantRef","kind","seat"];
+  const fields=["environment","officeId",...(scoped?["roomId"]:[]),"grantRef","kind","seat"];
   if(!isObject(principal)||Object.keys(principal).length!==fields.length||fields.some(key=>!Object.hasOwn(principal,key))
    ||principal.environment!==environment||principal.officeId!==officeId||typeof principal.grantRef!=="string")return false;
+  // A grant name the room store cannot hold is refused here, not reported as a storage fault.
+  if(scoped&&(principal.roomId!==roomId||!synthetic(ROOM_GRANT_REF,principal.grantRef)))return false;
   const grant=await tx.get(root+"grant:"+principal.grantRef);
   return !!grant&&!grant.revoked&&now()<grant.expiresAt&&grant.kind===principal.kind&&grant.seat===principal.seat;
  }
@@ -300,7 +311,7 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
  })}
 
  async function resolveCursor(tx,recipient,cursor,kind){
-  need(typeof cursor==="string"&&/^(?:ack|page)_[0-9a-f-]{36}$/.test(cursor),"E_CURSOR_REJECTED",403);
+  need(typeof cursor==="string"&&(scoped?ROOM_CURSOR:CURSOR).test(cursor),"E_CURSOR_REJECTED",403);
   const found=await tx.get(root+"cursor:"+cursor);
   // Unknown, altered, wrong-purpose and out-of-scope values are deliberately indistinguishable.
   need(found?.recipient===recipient&&found.kind===kind,"E_CURSOR_REJECTED",403);
