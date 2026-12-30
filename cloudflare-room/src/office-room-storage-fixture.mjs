@@ -1,6 +1,10 @@
 // Synthetic S2 room partition contract. Default off, test only, imported by no
 // Worker. The server picks the partition; callers name a record, never a key.
 // Nothing here reads, migrates or falls back to office:v1 data.
+//
+// Grant and task records are stored inside an envelope stamped with the server's
+// partition and record name. A missing record is legitimate; a damaged or foreign
+// one aborts the transaction and is never overwritten.
 
 const RECIPIENT = "(?:dot|grok|claude|operator)";
 const ID = "[A-Za-z0-9][A-Za-z0-9._-]*";
@@ -28,6 +32,60 @@ const MAX_KEY_BYTES = 2048;
 const matches = (pattern, value, limit) =>
   typeof value === "string" && value.length <= limit && pattern.test(value);
 
+const ENVELOPE = "ai-office.room-record.v2";
+const TASK_STATES = new Set([
+  "assigned", "acknowledged", "in_progress", "blocked", "reported",
+  "verified", "needs_work", "closed", "cancelled",
+]);
+const WHOLE_ID = new RegExp(`^${ID}$`);
+const isId = value => typeof value === "string" && WHOLE_ID.test(value);
+const isText = value => typeof value === "string" && value.trim().length > 0;
+const isPositiveInteger = value => Number.isSafeInteger(value) && value > 0;
+const hasShape = (value, required, optional = []) =>
+  value !== null && typeof value === "object" && !Array.isArray(value) &&
+  required.every(key => Object.hasOwn(value, key)) &&
+  Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+// Array.from turns holes into undefined, so a sparse list cannot skip the check.
+const isList = (value, idKey, textKeys) =>
+  Array.isArray(value) &&
+  Array.from(value).every(item =>
+    hasShape(item, [idKey, ...textKeys]) && isId(item[idKey]) && textKeys.every(key => isText(item[key]))) &&
+  new Set(value.map(item => item[idKey])).size === value.length;
+
+function validGrant(value) {
+  return hasShape(value, ["kind", "seat", "expiresAt", "revoked"]) &&
+    typeof value.revoked === "boolean" &&
+    Number.isFinite(value.expiresAt) &&
+    (value.kind === "operator" && value.seat === null ||
+      value.kind === "agent" && ["dot", "grok", "claude"].includes(value.seat));
+}
+
+function validTask(value, taskId) {
+  return hasShape(value, [
+    "schema", "synthetic", "taskId", "attempt", "title", "assignee", "acceptance",
+    "dependsOn", "reportEventId", "version", "lastEventAt", "state",
+  ], ["supersedes"]) &&
+    value.schema === "ai-office.task.v1" && value.synthetic === true &&
+    value.taskId === taskId &&
+    ["grok", "claude"].includes(value.assignee) &&
+    TASK_STATES.has(value.state) &&
+    isPositiveInteger(value.version) && isPositiveInteger(value.attempt) &&
+    value.attempt <= value.version &&
+    typeof value.lastEventAt === "string" && Number.isFinite(Date.parse(value.lastEventAt)) &&
+    (value.reportEventId === null || isId(value.reportEventId)) &&
+    (!Object.hasOwn(value, "supersedes") || isId(value.supersedes)) &&
+    isText(value.title) &&
+    isList(value.acceptance, "id", ["check", "evidence"]) && value.acceptance.length > 0 &&
+    isList(value.dependsOn, "taskId", ["needs"]);
+}
+
+/** The value check for a record name, or null for records that are stored as given. */
+function checkFor(record) {
+  if (record.startsWith("grant:")) return validGrant;
+  if (record.startsWith("task:")) return value => validTask(value, record.slice("task:".length));
+  return null;
+}
+
 export function createOfficeRoomStorageFixture({ storage, environment, officeId, roomId, enabled = false } = {}) {
   if (
     typeof storage?.transaction !== "function" ||
@@ -39,6 +97,15 @@ export function createOfficeRoomStorageFixture({ storage, environment, officeId,
   }
   // IDs cannot contain ":", so two partitions can never produce the same prefix.
   const prefix = `office:v2:test:${officeId}:${roomId}:`;
+  const partition = { schema: ENVELOPE, environment: "test", officeId, roomId };
+  const stamp = [...Object.keys(partition), "record", "value"];
+
+  /** Return the value of a stored envelope that belongs exactly here, else undefined. */
+  function open(stored, record, check) {
+    const ours = hasShape(stored, stamp) && stored.record === record &&
+      Object.entries(partition).every(([key, expected]) => stored[key] === expected);
+    return ours && check(stored.value) ? stored.value : undefined;
+  }
 
   return Object.freeze({
     async transaction(work) {
@@ -47,33 +114,68 @@ export function createOfficeRoomStorageFixture({ storage, environment, officeId,
       }
       return storage.transaction(async tx => {
         // Per attempt, because the backend may run the callback again.
-        let open = true;
+        let ended = false;
         let rejected = null;
+        const pending = [];
+        const reject = message => {
+          rejected ??= new TypeError(message);
+          throw rejected;
+        };
         function keyFor(record) {
-          if (!open) throw new TypeError("The transaction has ended");
           // All accepted characters are ASCII, so length is also the byte count.
           if (!matches(RECORD, record, MAX_KEY_BYTES - prefix.length)) {
-            rejected ??= new TypeError("Invalid record name for the room partition");
-            throw rejected;
+            reject("Invalid record name for the room partition");
           }
-          if (rejected) throw rejected;
           return prefix + record;
         }
-        try {
-          const result = await work(Object.freeze({
-            async get(record) {
-              return tx.get(keyFor(record));
-            },
-            async put(record, value) {
-              return tx.put(keyFor(record), value);
-            },
-          }));
-          // Abort even if the callback caught the rejection and carried on.
-          if (rejected) throw rejected;
+        // Any failed operation poisons the attempt, whether or not the caller awaits it.
+        function run(operation) {
+          if (ended) return Promise.reject(new TypeError("The transaction has ended"));
+          const result = (async () => {
+            if (rejected) throw rejected;
+            return operation();
+          })().catch(error => {
+            rejected ??= error;
+            throw error;
+          });
+          result.catch(() => {});
+          pending.push(result);
           return result;
-        } finally {
-          open = false;
         }
+        async function read(key, record, check) {
+          const stored = await tx.get(key);
+          if (stored === undefined) return undefined;
+          return open(stored, record, check) ?? reject("Invalid persisted room record");
+        }
+        const handle = Object.freeze({
+          get: record => run(async () => {
+            const key = keyFor(record);
+            const check = checkFor(record);
+            return check ? read(key, record, check) : tx.get(key);
+          }),
+          put: (record, value) => run(async () => {
+            const key = keyFor(record);
+            // Copied before the first await, so later changes by the caller do not apply.
+            const copy = structuredClone(value);
+            const check = checkFor(record);
+            if (!check) return tx.put(key, copy);
+            if (!check(copy)) reject("Invalid room record value");
+            // A damaged record stays as evidence instead of being replaced.
+            await read(key, record, check);
+            if (rejected) throw rejected;
+            return tx.put(key, { ...partition, record, value: copy });
+          }),
+        });
+        let result;
+        try {
+          result = await work(handle);
+        } finally {
+          ended = true;
+          await Promise.allSettled(pending);
+        }
+        // Abort even if the callback caught the rejection and carried on.
+        if (rejected) throw rejected;
+        return result;
       });
     },
   });
