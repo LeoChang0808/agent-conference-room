@@ -34,12 +34,21 @@ class OfficeTests(unittest.TestCase):
             self.assertIn("avatar-portrait",classes)
             self.assertIn("avatar-eye-open" if key=="dot" else "avatar-eye-blink",classes)
             self.assertTrue(classes.isdisjoint({"leg-left","leg-right","arm-left","arm-right","avatar-walk-legs","avatar-seat-legs"}))
-            self.assertIn("/avatars/"+key+".png",art)
+            if key!="grok": self.assertIn("/avatars/"+key+".png",art)
+            else: self.assertNotIn("/avatars/grok.png",art)
             badge=avatar_badge(key)
-            self.assertIn("path",badge)
-            self.assertIn("/avatars/"+key+".png",badge)
+            if key!="grok":
+                self.assertIn("path",badge)
+                self.assertIn("/avatars/"+key+".png",badge)
+            else:
+                self.assertNotIn("/avatars/grok.png",badge)
+                self.assertIn('data-shape="round"',badge)
+                self.assertIn('class="grok-round-body"',badge)
+                self.assertIn('fill="#08090b"',badge)
+                self.assertEqual(badge.count('fill="#fff"'),2)
+                self.assertNotIn("star",badge)
             ElementTree.fromstring(badge)
-            if key!="dot":
+            if key=="duet":
                 self.assertIn(f'data-frameless="{key}"',badge)
                 self.assertIn('avatar-core-fallback',badge)
                 self.assertIn(f'data-frameless="{key}"',art)
