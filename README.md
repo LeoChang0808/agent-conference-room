@@ -143,3 +143,7 @@ Dot 使用：`python3 dot_mcp_bridge.py request_access --room <room-id>`，人�
 全域導覽右側 EN／中 切換整個工作介面，預設繁體中文。語系只儲存在本機瀏覽器，不變更雲端議題或授權；介面、按鈕、提示、狀態及 Markdown/PDF 報告標籤隨語系更新。既有 Agent 提交原文、議題／上下文／任務與人工筆記一律保持原語言。新追問預覽僅其前言/欄位標籤隨語系，原內容不翻譯。
 
 語系資源集中於 `locales/messages.json`，兩個 catalog `zh-TW`、`en` 使用相同的具語意 key。HTML 用 `data-i18n`、`data-i18n-placeholder`、`data-i18n-title`、`data-i18n-aria-label` 等固定 hook；JS `t(key,{...})` 取動態文案，Python `i18n.tr(locale,key,**args)` 產生同一份 catalog 的 Markdown 標籤。不要把使用者或 Agent 文字傳給翻譯函式；它們應直接以 textContent/純文字匯出。新增語系時建立等價 key 與相同插值變數、調整 `locale` 按鈕與日期格式後執行 `python3 -m unittest test_i18n -v`。瀏覽器不使用外部翻譯服務。
+
+### 角色休息區
+
+已核對未開放草稿、等待人類決策或已結案時，三席會沿走道各自移動到沙發座位休息；開始提案／修訂再回各工作站，交叉審查移往會議桌。未能確認遠端狀態時停在最後位置，不假定空閒；首次讀入已完成議題直接定位休息區，避免工作站閃現。動作是階段示意，非實際在線或思考狀態，系統減少動態效果設定可直接定位。重複讀取同階段不重播動畫。

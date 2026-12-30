@@ -17,6 +17,17 @@ AGENT_ROUTES = {
 }
 
 
+# Sofa positions use separate cushions: west module, north-left and north-right.
+# Branches begin at the existing workstation-aisle waypoint, then pass outside
+# the sofa's east arm before entering from the open lounge side. They never cross
+# the coffee table, conference table, desks, cushions or plant/lamp bases.
+LOUNGE_ROUTES = {
+    "GPT": ((3.47,4.46),(4.10,4.76),(12.42,4.76),(12.42,7.98),(11.92,7.98),(11.92,9.77),(9.65,9.77),(8.94,9.64)),
+    "Claude": ((6.91,4.45),(7.50,4.76),(12.42,4.76),(12.42,7.98),(9.57,7.98),(9.57,7.15)),
+    "Grok": ((10.35,4.58),(10.94,4.76),(12.42,4.76),(12.42,7.98),(11.42,7.98),(11.42,7.15)),
+}
+
+
 def avatar_art(key):
     if key == "dot":
         return '<path d="M22 24C14 7 27 2 35 17C44 0 53 10 49 25" fill="#eb84a7"/><circle cx="34" cy="38" r="25" fill="#e78aa9"/><path d="M9 39C4 5 64 5 59 39" fill="none" stroke="#181c25" stroke-width="5"/><rect x="4" y="31" width="10" height="19" rx="5" fill="#191d25"/><rect x="54" y="31" width="10" height="19" rx="5" fill="#191d25"/><path d="M21 39q5 5 10 0m7 0q5 5 10 0" stroke="#241f25" stroke-width="3" fill="none" stroke-linecap="round"/>'
@@ -329,10 +340,11 @@ class Office:
         route=AGENT_ROUTES[agent]
         X,Y=self.p(*route[0])
         route_text=";".join(f"{x},{y}" for x,y in route)
+        lounge_text=";".join(f"{x},{y}" for x,y in LOUNGE_ROUTES[agent])
         size=70 if key=="dot" else 76
         head_y=-size-9
         labelw=133 if agent=="Claude" else 115
-        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
+        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-lounge-route="{lounge_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
         self.add('<ellipse class="avatar-ground-shadow" cx="0" cy="1" rx="21" ry="7" fill="#0a1220" opacity=".40"/>')
         self.add('<g class="avatar-seat-shift"><g class="avatar-scale"><g class="avatar-lean"><g class="avatar-body-bob">')
         self.add(animated_avatar(key,-size/2,head_y,size,agent))
