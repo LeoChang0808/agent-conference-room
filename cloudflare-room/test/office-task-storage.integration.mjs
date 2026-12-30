@@ -181,16 +181,6 @@ test("concurrent CAS has one winner and duplicate delivery performs no writes", 
     assert.ok(replay.access.every(([op]) => op === "get"));
   }
   assert.deepEqual(success(await call("snapshot")), before);
-
-  const mismatch = await call("write", { ...inputs[winner], payload: { ...created, title: "Different title" } }, actors[winner]);
-  assert.equal(mismatch.status, 409);
-  assert.equal(mismatch.error, "E_IDEMPOTENCY_MISMATCH");
-  const auditWrites = mismatch.access.filter(([op]) => op === "put");
-  assert.ok(auditWrites.length > 0);
-  assert.ok(auditWrites.every(([, key]) => key.startsWith(ROOT + "audit")));
-  const withoutAudit = snapshot => Object.fromEntries(Object.entries(snapshot)
-    .filter(([key]) => !key.startsWith(ROOT + "audit")));
-  assert.deepEqual(withoutAudit(success(await call("snapshot"))), withoutAudit(before));
 });
 
 test("fresh workerd instance recovers event, task, grant, outbox, idempotency and inbox ACK", async t => {
@@ -218,4 +208,111 @@ test("fresh workerd instance recovers event, task, grant, outbox, idempotency an
   const nextCommit = success(await recovered("write", next, grok));
   assert.equal(nextCommit.event.seq, 2);
   assert.equal(nextCommit.task.version, 2);
+});
+
+test("PER-4 rejects corrupt task and grant records after restart without rewriting them", async t => {
+  const { call, restart, operator, grok } = await fixture(t);
+  success(await call("write", create, operator));
+  const taskKey = ROOT + "task:" + create.taskId;
+  const grantKey = ROOT + "grant:grant-syn-grok";
+  const valid = success(await call("snapshot"));
+  // Truthy records designed to pass the S1 model's current checks.
+  const corruptGrant = { ...valid[grantKey] };
+  delete corruptGrant.revoked;
+  success(await call("seed", {
+    [taskKey]: { ...valid[taskKey], taskId: "different-task", acceptance: null },
+    [grantKey]: corruptGrant,
+  }));
+  const damaged = success(await call("snapshot"));
+  const recovered = await restart();
+  assert.deepEqual(success(await recovered("snapshot")), damaged);
+
+  const probe = { taskId: create.taskId };
+  for (const operation of [
+    ["readTask", probe, operator],
+    ["write", event("task.cancelled", "cancel-syn", 1, { reason: "Synthetic" }), operator],
+    ["readInbox", { cursor: null, limit: 1 }, grok],
+    ["write", event("task.acknowledged", "ack-syn", 1, {}), grok],
+  ]) {
+    const denied = await recovered(...operation);
+    assert.equal(denied.status, 500);
+    assert.equal(denied.error, "Invalid persisted office record");
+    assert.ok(denied.access.every(([op]) => op === "get"));
+  }
+  assert.deepEqual(success(await recovered("snapshot")), damaged);
+});
+
+test("TX-3 recovers the original receipt for reordered payloads and rejects changed payloads", async t => {
+  const { call, restart, operator } = await fixture(t);
+  const original = success(await call("write", create, operator));
+  const reversed = value => Object.fromEntries(Object.entries(value).reverse());
+  const reordered = {
+    ...create,
+    expectedVersion: 99,
+    payload: reversed({ ...created, acceptance: created.acceptance.map(reversed) }),
+  };
+  const changed = { ...reordered, payload: { ...reordered.payload, title: "Changed synthetic title" } };
+  const withoutAudit = snapshot => Object.fromEntries(Object.entries(snapshot)
+    .filter(([key]) => !key.startsWith(ROOT + "audit")));
+  const before = success(await call("snapshot"));
+  async function verify(invoke) {
+    const mismatch = await invoke("write", changed, operator);
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.error, "E_IDEMPOTENCY_MISMATCH");
+    const auditWrites = mismatch.access.filter(([op]) => op === "put");
+    assert.ok(auditWrites.length > 0 && auditWrites.every(([, key]) => key.startsWith(ROOT + "audit")));
+    const replay = await invoke("write", reordered, operator);
+    assert.deepEqual(success(replay), original);
+    assert.ok(replay.access.every(([op]) => op === "get"));
+    assert.deepEqual(withoutAudit(success(await invoke("snapshot"))), before);
+  }
+  await verify(call);
+  await verify(await restart());
+});
+
+test("TX-5 concurrent ACKs preserve high-water and read faults leave no cursors", async t => {
+  const { call, restart, operator, grok } = await fixture(t);
+  success(await call("write", create, operator));
+  for (let i = 1; i <= 3; i++) {
+    success(await call("write", event("next_step.set", "next-" + i, i,
+      { action: "Synthetic", owner: "grok", trigger: "Synthetic" }), operator));
+  }
+
+  const firstPage = { cursor: null, limit: 1 };
+  const before = success(await call("snapshot"));
+  // The four writes are item ACK token, ACK cursor, item page token and page cursor.
+  const failed = await call("readInbox", firstPage, grok, { failAfterPut: 4 });
+  assert.equal(failed.status, 500);
+  assert.equal(failed.error, "Synthetic fault after staged put");
+  assert.equal(failed.access.filter(([op, key]) => op === "put" && key.startsWith(ROOT + "cursor:")).length, 2);
+  assert.deepEqual(success(await call("snapshot")), before);
+
+  const active = await restart();
+  assert.deepEqual(success(await active("snapshot")), before);
+  const first = success(await active("readInbox", firstPage, grok));
+  const badAck = await active("ackInbox", { ackCursor: first.nextCursor }, grok);
+  assert.equal(badAck.status, 403);
+  assert.equal(badAck.error, "E_CURSOR_REJECTED");
+  const second = success(await active("readInbox", { ...firstPage, cursor: first.nextCursor }, grok));
+  assert.deepEqual([first.items[0].seq, second.items[0].seq], [1, 2]);
+
+  const acks = [second, first, second].map(page => ({ ackCursor: page.items[0].ackCursor }));
+  const results = await Promise.all(acks.map(ack => active("ackInbox", ack, grok)));
+  results.forEach(success);
+  const recovered = await restart();
+  const inboxKey = ROOT + "inbox:grok";
+  const settled = success(await recovered("snapshot"));
+  assert.deepEqual(settled[inboxKey], { highWater: 2, delivered: 2, last: 4 });
+  for (const ack of acks) {
+    assert.deepEqual(success(await recovered("ackInbox", ack, grok)), {
+      schema: "ai-office.inbox-ack.v1", synthetic: true, recipient: "grok", advanced: false,
+      progressCursor: acks[0].ackCursor, pending: 2,
+    });
+  }
+  assert.deepEqual(success(await recovered("snapshot")), settled);
+  for (const cursor of [null, first.nextCursor]) {
+    const remaining = success(await recovered("readInbox", { cursor, limit: 2 }, grok));
+    assert.deepEqual(remaining.items.map(item => item.seq), [3, 4]);
+    assert.equal(remaining.hasMore, false);
+  }
 });

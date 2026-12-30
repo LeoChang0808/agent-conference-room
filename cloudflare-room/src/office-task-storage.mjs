@@ -19,6 +19,40 @@ const RECORD_KEYS = [
 ];
 const RECORD_KEY = new RegExp(`^(?:${RECORD_KEYS.join("|")})$`);
 const MAX_KEY_BYTES = 2048;
+const TASK_STATES = new Set([
+  "assigned", "acknowledged", "in_progress", "blocked", "reported",
+  "verified", "needs_work", "closed", "cancelled",
+]);
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const isId = value => typeof value === "string" && OFFICE_ID.test(value);
+const isText = value => typeof value === "string" && value.trim().length > 0;
+const isPositiveInteger = value => Number.isSafeInteger(value) && value > 0;
+
+function validGrant(value) {
+  return isObject(value) &&
+    typeof value.revoked === "boolean" &&
+    Number.isFinite(value.expiresAt) &&
+    (value.kind === "operator" && value.seat === null ||
+      value.kind === "agent" && ["dot", "grok", "claude"].includes(value.seat));
+}
+
+function validTask(record, value) {
+  return isObject(value) &&
+    value.schema === "ai-office.task.v1" && value.synthetic === true &&
+    value.taskId === record.slice("task:".length) &&
+    ["grok", "claude"].includes(value.assignee) &&
+    TASK_STATES.has(value.state) &&
+    isPositiveInteger(value.version) && isPositiveInteger(value.attempt) &&
+    value.attempt <= value.version &&
+    typeof value.lastEventAt === "string" && Number.isFinite(Date.parse(value.lastEventAt)) &&
+    (value.reportEventId === null || isId(value.reportEventId)) &&
+    (value.supersedes === undefined || isId(value.supersedes)) &&
+    isText(value.title) &&
+    Array.isArray(value.acceptance) && value.acceptance.length > 0 &&
+    value.acceptance.every(item => isObject(item) && isId(item.id) && isText(item.check) && isText(item.evidence)) &&
+    Array.isArray(value.dependsOn) &&
+    value.dependsOn.every(item => isObject(item) && isId(item.taskId) && isText(item.needs));
+}
 
 /** Adapt DurableObjectStorage.transaction to the S1 model's transaction contract. */
 export function createOfficeTaskStorage({ storage, environment, officeId } = {}) {
@@ -39,6 +73,7 @@ export function createOfficeTaskStorage({ storage, environment, officeId } = {})
     if (!isScoped || !RECORD_KEY.test(record)) {
       throw new TypeError("Invalid key for the office storage partition");
     }
+    return record;
   }
 
   return Object.freeze({
@@ -47,8 +82,17 @@ export function createOfficeTaskStorage({ storage, environment, officeId } = {})
       // only checked single-key access on its transaction handle.
       return storage.transaction(tx => work(Object.freeze({
         async get(key) {
-          requireOfficeKey(key);
-          return tx.get(key);
+          const record = requireOfficeKey(key);
+          const value = await tx.get(key);
+          // An absent key is legitimate. A malformed record must abort this
+          // transaction before S1 can use it for authorization or state changes.
+          if (value !== undefined && (
+            record.startsWith("grant:") && !validGrant(value) ||
+            record.startsWith("task:") && !validTask(record, value)
+          )) {
+            throw new TypeError("Invalid persisted office record");
+          }
+          return value;
         },
         async put(key, value) {
           requireOfficeKey(key);
