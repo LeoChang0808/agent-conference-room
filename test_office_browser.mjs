@@ -714,3 +714,55 @@ for(const [width,height] of [[320,700],[1440,1030]]){
     }
   });
 }
+
+test("portraits never gain an outer ring; keyboard focus is marked on the name bubble",async t=>{
+  const focusColor="rgb(185, 231, 243)";
+  async function assertNoRing(page){
+    const styles=await page.locator(".avatar-trigger").evaluateAll(triggers=>triggers.map(el=>({
+      ring:getComputedStyle(el.querySelector(".avatar-ring")).stroke,
+      hit:getComputedStyle(el.querySelector(".avatar-hit")).stroke,
+      outline:getComputedStyle(el).outlineStyle
+    })));
+    assert.deepEqual(styles,Array(3).fill({ring:"none",hit:"rgba(0, 0, 0, 0)",outline:"none"}));
+  }
+  const bubbleColors=page=>page.locator(".avatar-bubble-body").evaluate(el=>
+    [getComputedStyle(el).borderTopColor,getComputedStyle(el,"::after").borderBottomColor]);
+  async function assertState(page,agent,name,keyboard){
+    await assertBubble(page,agent,name);
+    await assertNoRing(page);
+    assert.deepEqual((await bubbleColors(page)).map(color=>color===focusColor),[keyboard,keyboard]);
+  }
+
+  const {page}=await openRoom(t,{viewport:{width:1440,height:1030},reducedMotion:"reduce"});
+  await assertNoRing(page);
+  for(const [agent,name] of portraits){
+    await page.locator(hit(agent)).hover();
+    await assertState(page,agent,name,false);
+    await capture(page,"ring-hover-"+agent);
+    await page.mouse.down();
+    await page.mouse.up();
+    await assertState(page,agent,name,false);
+    await page.mouse.move(0,0);
+    await assertBubbleClosed(page);
+    await assertNoRing(page);
+  }
+  await page.getByRole("button",{name:"中",exact:true}).focus();
+  for(const [agent,name] of portraits){
+    await page.keyboard.press("Tab");
+    await assertState(page,agent,name,true);
+    await capture(page,"ring-keyboard-"+agent);
+  }
+  await page.keyboard.press("Tab");
+  await assertBubbleClosed(page);
+  await assertNoRing(page);
+
+  const {page:phone}=await openRoom(t,{...devices["iPhone 13"],defaultBrowserType:"chromium",reducedMotion:"reduce"});
+  for(const [agent,name] of portraits){
+    await phone.locator(hit(agent)).tap();
+    await assertState(phone,agent,name,false);
+    await capture(phone,"ring-touch-"+agent);
+    await phone.locator(hit(agent)).tap();
+    await assertBubbleClosed(phone);
+    await assertNoRing(phone);
+  }
+});

@@ -102,13 +102,14 @@ button{background:#236f91;color:#eaf7ff}button.secondary{background:#1c3249;bord
 .avatar-hit{fill:transparent;stroke:transparent;stroke-width:5px;vector-effect:non-scaling-stroke;pointer-events:visiblePainted;cursor:pointer}
 .avatar-trigger:focus{outline:none}
 .avatar-ring{fill:none;stroke:none;vector-effect:non-scaling-stroke}
-.avatar-trigger[aria-expanded="true"] .avatar-ring{stroke:#9fd3e6aa;stroke-width:1.5px}
-.avatar-trigger:focus-visible .avatar-ring{stroke:#b9e7f3;stroke-width:2px}
 .avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
 .avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 13px;border:1px solid #63809a;border-radius:999px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
 .avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-5px) rotate(45deg);width:9px;height:9px;border-bottom-right-radius:1px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
 .avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
 .avatar-bubble[data-tucked="true"] .avatar-bubble-body{opacity:0;transition:none}
+/* Keyboard focus is marked on the name bubble, never around the portrait. */
+.room-scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body{border-color:#b9e7f3;box-shadow:0 0 0 1px #b9e7f3,0 3px 9px #02091665}
+.room-scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body::after{border-color:#b9e7f3}
 .room-scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
 .room-scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
 @media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
