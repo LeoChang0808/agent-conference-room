@@ -31,6 +31,29 @@ def avatar(key, x, y, size):
             + f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/></g>')
 
 
+def animated_avatar(key, x, y, size, agent):
+    # Native portrait remains the base. Brief eye-only overlays are SVG illustration,
+    # not a modified image asset; fallback works with no native image installed.
+    prefix=f"portrait-{agent}"
+    if key == "dot":
+        # The provided Dot art is naturally closed-eyed. Open the eyes using a
+        # tiny same-image texture sample, and reveal the original on blink.
+        patch=(f'<clipPath id="{prefix}-eyes"><ellipse cx="34" cy="36.5" rx="20" ry="8"/></clipPath>'
+               f'<g class="avatar-eye-open" clip-path="url(#{prefix}-eyes)"><ellipse cx="34" cy="36.5" rx="20" ry="8" fill="#e78aa9"/>'
+               f'<image href="/avatars/dot.png" x="0" y="-10" width="68" height="68" preserveAspectRatio="xMidYMid meet"/>'
+               '<path d="M16.5 35q4.5-1 7.8-.2L25 39q-4-.7-8.5-4m35 0q-4.5-1-7.8-.2L43 39q4-.7 8.5-4" fill="#211d22"/><ellipse cx="26" cy="36.5" rx="3.8" ry="5.5" fill="#211d22"/><ellipse cx="42" cy="36.5" rx="3.8" ry="5.5" fill="#211d22"/></g>')
+    elif key == "duet":
+        # Flatten only the two loop crowns, leaving the native calligraphic
+        # silhouette and lower connected sweep visible during the blink.
+        patch=('<g class="avatar-eye-blink"><path d="M19 24Q25 21 31 24L31 37Q25 41 18 36Z M33 24Q41 21 48 24L48 37Q40 41 33 37Z" fill="#d97555"/>'
+               '<path d="M20 35q5 4 10 0m5 0q5 4 10 0" stroke="#181616" stroke-width="2.8" fill="none" stroke-linecap="round"/></g>')
+    else:
+        patch=('<g class="avatar-eye-blink"><ellipse cx="33" cy="37" rx="9" ry="11" transform="rotate(-35 33 37)" fill="#fafafa"/><ellipse cx="47" cy="30" rx="8" ry="10" transform="rotate(-35 47 30)" fill="#fafafa"/>'
+               '<path d="M28 38q6 3 10-2m5-5q6 3 9-2" stroke="#151619" stroke-width="3" fill="none" stroke-linecap="round"/></g>')
+    return (f'<g class="avatar-portrait" transform="translate({x:.2f} {y:.2f}) scale({size/68:.4f})">'
+            +avatar_art(key)+f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/>'+patch+'</g>')
+
+
 def avatar_badge(key):
     return (f'<svg class="native-avatar" viewBox="0 0 68 68" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">'
             + avatar_art(key) + f'<image href="/avatars/{key}.png" width="68" height="68" preserveAspectRatio="xMidYMid meet"/></svg>')
@@ -306,21 +329,14 @@ class Office:
         route=AGENT_ROUTES[agent]
         X,Y=self.p(*route[0])
         route_text=";".join(f"{x},{y}" for x,y in route)
-        size=64 if key=="dot" else 54
-        head_y=-86 if key=="dot" else -78
+        size=70 if key=="dot" else 62
+        head_y=-size-9
         labelw=133 if agent=="Claude" else 115
-        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
+        self.add(f'<g id="avatar-{agent}" class="agent-avatar" data-route="{route_text}" data-location="desk" data-motion="idle" data-behavior="idle" data-facing="front" style="--avatar-delay:{-index*.73:.2f}s;--speech-delay:{-index*2.1:.2f}s;--blink-delay:{-index*1.19:.2f}s" transform="translate({X:.1f} {Y:.1f})" aria-label="{label} 示意角色">')
         self.add('<ellipse class="avatar-ground-shadow" cx="0" cy="1" rx="21" ry="7" fill="#0a1220" opacity=".40"/>')
         self.add('<g class="avatar-seat-shift"><g class="avatar-scale"><g class="avatar-lean"><g class="avatar-body-bob">')
-        # Pivot groups at hip and shoulder produce actual opposing foot/arm strides.
-        self.add('<g class="avatar-walk-legs"><g transform="translate(-9 -16)"><g class="leg-left"><path d="M0 0L-2 15" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-7 13h9l5 5H-8Z" fill="#172638" stroke="#718195" stroke-width=".6"/></g></g><g transform="translate(9 -16)"><g class="leg-right"><path d="M0 0L2 15" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-3 13h9l5 5H-6Z" fill="#172638" stroke="#718195" stroke-width=".6"/></g></g></g>')
-        self.add('<g class="avatar-seat-legs"><path d="M-9-17l-5 8v10m23-18 5 8v10" fill="none" stroke="#465468" stroke-width="8" stroke-linecap="round"/><path d="M-20-1h12l3 5h-17zM9-1h12l3 5H8z" fill="#172638" stroke="#718195" stroke-width=".6"/></g>')
-        self.add(f'<g transform="translate(-15 -35)"><g class="arm-left"><path d="M0 0l-5 10 1 8" fill="none" stroke="{color}" stroke-width="7" stroke-linecap="round"/><circle cx="-4" cy="18" r="4" fill="{color}"/></g></g>')
-        self.add(f'<g transform="translate(15 -35)"><g class="arm-right"><path d="M0 0l5 10-1 8" fill="none" stroke="{color}" stroke-width="7" stroke-linecap="round"/><circle cx="4" cy="18" r="4" fill="{color}"/></g></g>')
-        self.add(f'<path d="M-15-38L-10-42H10L15-38 12-19H-12Z" fill="{color}" stroke="#334151" stroke-width="1"/><path d="M9-40l6 3-3 18H6Z" fill="#172638" opacity=".26"/><rect x="-5" y="-20" width="10" height="4" rx="1" fill="#26374b"/>')
-        self.add('<g class="avatar-head">')
-        self.add(avatar(key,-size/2,head_y,size))
-        self.add('</g></g></g></g></g>')
+        self.add(animated_avatar(key,-size/2,head_y,size,agent))
+        self.add('</g></g></g></g>')
         # Symbolic speech icon (no fabricated chat text); phase-driven, not telemetry.
         self.add(f'<g class="avatar-speech"><path d="M4-101h25a5 5 0 015 5v8a5 5 0 01-5 5H15l-7 5 2-5H4a5 5 0 01-5-5v-8a5 5 0 015-5Z" fill="{color}" stroke="#26374c" stroke-width=".9"/><circle cx="8" cy="-92" r="1.8" fill="#152438"/><circle cx="16" cy="-92" r="1.8" fill="#152438"/><circle cx="24" cy="-92" r="1.8" fill="#152438"/></g>')
         self.add(f'<g class="scene-tag avatar-label" data-label-width="{labelw}" transform="translate({-labelw/2:.1f} 8)"><rect width="{labelw}" height="23" rx="4" fill="#101e30" stroke="{color}" stroke-width=".8"/><circle id="dot-{agent}" class="scene-status" data-state="waiting" cx="10" cy="11.5" r="4"/><text x="{labelw/2+3}" y="15.2" text-anchor="middle" fill="#e8f0f9" font-size="10.6" font-weight="750" letter-spacing=".45">{label}</text></g></g>')

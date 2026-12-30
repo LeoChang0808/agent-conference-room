@@ -30,7 +30,10 @@ class OfficeTests(unittest.TestCase):
             self.assertEqual(node.get("data-location"),"desk")
             self.assertEqual(node.get("data-motion"),"idle")
             self.assertEqual(node.get("data-route"),";".join(f"{x},{y}" for x,y in AGENT_ROUTES[agent]))
-            self.assertTrue(any(e.get("class")=="leg-left" for e in node.iter()))
+            classes={e.get("class") for e in node.iter()}
+            self.assertIn("avatar-portrait",classes)
+            self.assertIn("avatar-eye-open" if key=="dot" else "avatar-eye-blink",classes)
+            self.assertTrue(classes.isdisjoint({"leg-left","leg-right","arm-left","arm-right","avatar-walk-legs","avatar-seat-legs"}))
             self.assertIn("/avatars/"+key+".png",art)
             badge=avatar_badge(key)
             self.assertIn("path",badge)

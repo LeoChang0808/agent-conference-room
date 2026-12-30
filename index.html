@@ -92,41 +92,33 @@ button{background:#236f91;color:#eaf7ff}button.secondary{background:#1c3249;bord
 @media(max-width:900px){.cloud-round-grid{grid-template-columns:1fr}.cloud-body{max-height:480px}.cloud-detail-top{flex-direction:column}.cloud-detail-time{text-align:left}}
 @media(max-width:570px){.cloud-details{padding:13px}.cloud-round{padding:11px}.cloud-round-card{padding:11px}}
 
-/* Illustrated bot gait, idle gestures and meeting choreography. Status dots remain telemetry-only. */
+/* Original portrait-only characters. Phase motion is symbolic, not presence. */
 .agent-avatar{pointer-events:none}
 .agent-avatar .avatar-seat-shift,.agent-avatar .avatar-scale,.agent-avatar .avatar-lean{transform-origin:0 0;transition:transform .31s cubic-bezier(.22,.7,.3,1)}
-.agent-avatar[data-location="desk"] .avatar-seat-shift,.agent-avatar[data-location="conference"] .avatar-seat-shift{transform:translateY(-15px)}
+.agent-avatar[data-location="desk"] .avatar-seat-shift,.agent-avatar[data-location="conference"] .avatar-seat-shift{transform:translateY(-14px)}
 .agent-avatar[data-location="conference"] .avatar-scale{transform:scale(.86)}
-.agent-avatar[data-motion="walking"][data-facing="left"] .avatar-lean{transform:rotate(-4deg)}
-.agent-avatar[data-motion="walking"][data-facing="right"] .avatar-lean{transform:rotate(4deg)}
+.agent-avatar[data-motion="walking"][data-facing="left"] .avatar-lean{transform:rotate(-7deg)}
+.agent-avatar[data-motion="walking"][data-facing="right"] .avatar-lean{transform:rotate(7deg)}
 .avatar-label{transition:transform .36s ease}
-.agent-avatar .avatar-walk-legs{display:none}
-.agent-avatar[data-location="aisle"] .avatar-walk-legs{display:inline}
-.agent-avatar[data-location="aisle"] .avatar-seat-legs{display:none}
 .agent-avatar .avatar-ground-shadow{transition:opacity .25s ease,rx .25s ease}
-.agent-avatar[data-motion="walking"] .avatar-ground-shadow{rx:17;opacity:.32;animation:shadowStep .6s ease-in-out infinite}
-.agent-avatar .avatar-body-bob{animation:avatarIdle 4.7s ease-in-out infinite;animation-delay:var(--avatar-delay)}
+.agent-avatar[data-motion="walking"] .avatar-ground-shadow{rx:17;opacity:.32;animation:shadowStep 1s ease-in-out infinite}
+.agent-avatar .avatar-body-bob{transform-origin:0 -12px;animation:avatarIdle 3.4s ease-in-out infinite;animation-delay:var(--avatar-delay)}
 .agent-avatar[data-behavior="desk"] .avatar-body-bob{animation:avatarDesk 3.3s ease-in-out infinite;animation-delay:var(--avatar-delay)}
-.agent-avatar[data-behavior="desk"] .arm-left{animation:deskHands 2.2s ease-in-out infinite;animation-delay:var(--avatar-delay)}
-.agent-avatar[data-behavior="desk"] .arm-right{animation:deskHands 2.2s ease-in-out infinite reverse;animation-delay:calc(var(--avatar-delay) - .38s)}
 .agent-avatar[data-behavior="discussion"] .avatar-body-bob{animation:avatarTalk 3.1s ease-in-out infinite;animation-delay:var(--avatar-delay)}
-.agent-avatar[data-behavior="discussion"] .arm-right{animation:talkGesture 6.6s ease-in-out infinite;animation-delay:var(--speech-delay)}
+.agent-avatar .avatar-eye-open{opacity:1;animation:eyesOpen 4.2s linear infinite;animation-delay:var(--blink-delay)}
+.agent-avatar .avatar-eye-blink{opacity:0;animation:eyesClosed 4.2s linear infinite;animation-delay:var(--blink-delay)}
 .agent-avatar .avatar-speech{opacity:0;transform-origin:14px -89px}
 .agent-avatar[data-behavior="discussion"] .avatar-speech{animation:symbolicTalk 6.6s ease-in-out infinite;animation-delay:var(--speech-delay)}
-.agent-avatar[data-motion="walking"] .avatar-body-bob{animation:walkBob .56s ease-in-out infinite}
-.agent-avatar .leg-left,.agent-avatar .leg-right,.agent-avatar .arm-left,.agent-avatar .arm-right{transform-origin:0 0}
-.agent-avatar[data-motion="walking"] .leg-left,.agent-avatar[data-motion="walking"] .arm-right{animation:stride .62s ease-in-out infinite}
-.agent-avatar[data-motion="walking"] .leg-right,.agent-avatar[data-motion="walking"] .arm-left{animation:stride .62s ease-in-out infinite;animation-delay:-.31s}
-@keyframes avatarIdle{0%,100%{transform:translateY(0)}50%{transform:translateY(-1.8px)}}
-@keyframes avatarDesk{0%,100%{transform:translateY(0)}35%{transform:translateY(-1.2px) rotate(-.7deg)}70%{transform:translateY(-.5px) rotate(.5deg)}}
-@keyframes deskHands{0%,100%{transform:rotate(4deg)}45%{transform:rotate(-10deg)}70%{transform:rotate(3deg)}}
-@keyframes avatarTalk{0%,100%{transform:translateY(0) rotate(0)}30%{transform:translateY(-2px) rotate(1.6deg)}65%{transform:translateY(-.7px) rotate(-1.2deg)}}
-@keyframes talkGesture{0%,6%,35%,100%{transform:rotate(0)}15%,26%{transform:rotate(-28deg)}}
+.agent-avatar[data-motion="walking"] .avatar-body-bob{animation:glideBob 1s ease-in-out infinite}
+@keyframes avatarIdle{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-3px) scale(1.016,.985)}}
+@keyframes avatarDesk{0%,100%{transform:translateY(0)}35%{transform:translateY(-2.5px) rotate(-2deg)}70%{transform:translateY(-1px) rotate(1.5deg)}}
+@keyframes avatarTalk{0%,100%{transform:translateY(0) rotate(0)}30%{transform:translateY(-4px) rotate(3deg)}65%{transform:translateY(-1px) rotate(-2deg)}}
+@keyframes eyesOpen{0%,43%,49%,100%{opacity:1}45%,47%{opacity:0}}
+@keyframes eyesClosed{0%,43%,49%,100%{opacity:0}45%,47%{opacity:1}}
 @keyframes symbolicTalk{0%,5%,38%,100%{opacity:0;transform:translateY(2px) scale(.84)}12%,29%{opacity:.88;transform:translateY(0) scale(1)}}
-@keyframes walkBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
-@keyframes stride{0%,100%{transform:rotate(-23deg)}50%{transform:rotate(23deg)}}
+@keyframes glideBob{0%,100%{transform:translateY(-2px) scale(1)}50%{transform:translateY(-7px) scale(.985,1.02)}}
 @keyframes shadowStep{0%,100%{opacity:.36}50%{opacity:.22}}
-@media(prefers-reduced-motion:reduce){.agent-avatar *{animation:none!important;transition:none!important}.agent-avatar .avatar-speech{opacity:0!important}}
+@media(prefers-reduced-motion:reduce){.agent-avatar *{animation:none!important;transition:none!important}.agent-avatar .avatar-speech,.agent-avatar .avatar-eye-open,.agent-avatar .avatar-eye-blink{opacity:0!important}}
 </style>
 <header><h1>Tri-Agent Room｜三方 AI 審議室</h1><p>Dot × Claude Duet × Grok Bot　獨立提案 → 交叉審查 → 修訂 → 人類決策</p></header>
 <main><section class="meeting" id="meeting-visual" aria-label="虛擬三方會議室">
