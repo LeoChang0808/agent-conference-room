@@ -6,6 +6,7 @@ import { canonicalEmail, createEmailOtp } from "./account-email-otp.mjs";
 import { createGoogleOidcProvider, isGoogleAuthorizationCode } from "./account-google-oidc.mjs";
 import { LOGIN_MS, ensureLoginGeneration, isLiveBootstrap, issueBootstrap, loginLimit, openLoginState, readBootstrap } from "./account-login-admission.mjs";
 import { pendingPolicy, writeLoginSession } from "./account-session-write.mjs";
+import { ACTIVE_SESSION, readWorkspace } from "./account-workspace-read.mjs";
 
 // Standalone Account runtime, currently enabled only by the local fixture.
 const ENVIRONMENT = "test";
@@ -17,35 +18,6 @@ const LOGIN_ERROR = "/auth/google/error";
 const CSRF_COOKIE = "__Host-office-csrf-test";
 const loginFailed = () => reply(303, null, { Location: LOGIN_ERROR });
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
-
-const ACTIVE_SESSION = `
-  SELECT s.environment, s.account_id, s.token_hash
-  FROM account_sessions AS s
-  JOIN accounts AS a
-    ON a.environment = s.environment AND a.account_id = s.account_id
-  WHERE s.environment = ? AND s.token_hash = ?
-    AND s.revoked_at IS NULL AND a.revoked_at IS NULL
-    AND s.expires_at > ? AND s.idle_expires_at > ?
-`;
-
-const WORKSPACE = `
-  WITH active AS (${ACTIVE_SESSION}),
-  approved AS (
-    SELECT m.environment, m.account_id, p.office_id, p.room_id, p.title, p.status, p.revision
-    FROM account_memberships AS m
-    JOIN account_workspace_mappings AS w
-      ON w.environment = m.environment AND w.office_id = m.office_id
-    JOIN account_room_projections AS p
-      ON p.environment = w.environment AND p.office_id = w.office_id AND p.room_id = w.room_id
-    WHERE m.revoked_at IS NULL AND p.synthetic = 1
-      AND (? IS NULL OR p.office_id = ?) AND (? IS NULL OR p.room_id = ?)
-  )
-  SELECT p.office_id, p.room_id, p.title, p.status, p.revision
-  FROM active AS a
-  LEFT JOIN approved AS p ON p.environment = a.environment AND p.account_id = a.account_id
-  ORDER BY p.office_id, p.room_id
-  LIMIT 1
-`;
 
 const REVOKE = `
   UPDATE account_sessions
@@ -75,11 +47,13 @@ async function digest(value) {
 
 async function workspace(db, auth, url) {
   const { searchParams: query } = url;
-  const office = query.get("officeId");
-  const room = query.get("roomId");
-  const row = await db.prepare(WORKSPACE).bind(...auth, office, office, room, room).first();
+  const [environment, tokenHash, at] = auth;
+  const ambiguous = query.getAll("officeId").length > 1 || query.getAll("roomId").length > 1;
+  const row = await readWorkspace(db, {
+    environment, tokenHash, at, officeId: query.get("officeId"), roomId: query.get("roomId"), extend: !ambiguous,
+  });
   if (row === null) return reply(401, { error: "unauthenticated" });
-  if (!row.room_id || query.getAll("officeId").length > 1 || query.getAll("roomId").length > 1) {
+  if (!row.room_id || ambiguous) {
     return reply(403, { error: "forbidden" });
   }
   return reply(200, {
