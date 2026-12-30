@@ -145,10 +145,10 @@ class Office:
         [data-office-reduced="true"] [filter="url(#roomSoft)"]{filter:none}
         @keyframes officeCloudDrift{
           0%{transform:translate(0,0)}
-          23%{transform:translate(141px,var(--drift-rise))}
-          51%{transform:translate(375px,0)}
-          74%{transform:translate(495px,var(--drift-dip))}
-          100%{transform:translate(662px,0)}
+          23%{transform:translateX(141px)}
+          51%{transform:translateX(375px)}
+          74%{transform:translateX(495px)}
+          100%{transform:translateX(662px)}
         }
         @keyframes officeRain{to{transform:translate(-44px,57px)}}
         @keyframes officeSnow{to{transform:translate(52px,64px)}}
@@ -207,14 +207,14 @@ class Office:
         self.add('</g><g id="office-sun" class="office-weather-layer" transform="translate(385 45)">')
         self.add('<g transform="matrix(1,-.508108,0,1,0,0)"><circle r="23" fill="#fbe5ac" opacity=".18"/><circle id="office-sun-core" r="12" fill="#ffe9ae" opacity=".89"/></g></g>')
         self.add('<g id="office-moon" class="office-weather-layer" opacity="0" transform="translate(360 38)"><g transform="matrix(1,-.508108,0,1,0,0)"><circle r="19" fill="#c6dcf6" opacity=".11"/><path d="M7 -11A13 13 0 1 0 11 9A12.5 12.5 0 0 1 7 -11Z" fill="#e0edf9" opacity=".95"/></g></g>')
-        # Clip in the window plane, then undo its shear for both the cloud
-        # geometry and motion so the distant clouds follow the horizon.
-        self.add(f'<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb" transform="matrix(1,-{window_shear},0,1,0,0)">')
-        self.add('<g transform="translate(-150 162)"><g id="office-clear-cloud-near" class="office-clear-cloud" style="--drift-rise:-4px;--drift-dip:2px">')
-        self.add('<path id="office-clear-cloud-near-shape" d="M12 37C3 36-1 32 1 26C3 20 10 17 17 18C19 11 27 7 35 10C40 2 49-1 58 1C66 2 72 7 75 13C83 10 91 14 94 21C101 20 108 24 108 30C108 37 99 41 87 41C74 42 67 39 56 41C44 43 32 40 27 40C21 40 15 40 12 37Z"/>')
+        # Keep both the rounded silhouettes and their local horizontal
+        # drift in the projected window plane, parallel to its rails.
+        self.add('<g id="office-clear-clouds" class="office-weather-layer" opacity="0" fill="#edf6fb">')
+        self.add('<g transform="translate(-150 58)"><g id="office-clear-cloud-near" class="office-clear-cloud">')
+        self.add('<path id="office-clear-cloud-near-shape" d="M12 37C3 36-1 32 1 26C3 20 10 17 17 18C19 11 27 7 35 10C40 0 49-4 59-2C67-1 73 5 76 13C83 10 91 14 94 21C101 20 108 24 108 30C108 38 99 43 87 43H29C21 43 15 41 12 37Z"/>')
         self.add('<use href="#office-clear-cloud-near-shape" fill="url(#office-clear-cloud-shade)"/></g></g>')
-        self.add('<g transform="translate(-150 215)"><g id="office-clear-cloud-far" class="office-clear-cloud" style="--drift-rise:2px;--drift-dip:-3px" opacity=".76">')
-        self.add('<path id="office-clear-cloud-far-shape" d="M8 27C2 26-1 22 1 17C3 13 9 11 15 12C18 6 24 4 31 6C36 0 44-2 52 2C58 4 61 7 64 12C70 10 76 13 78 17C85 17 90 21 88 26C86 31 79 32 68 32C59 32 54 31 47 32C35 33 29 30 22 30C17 30 11 30 8 27Z"/>')
+        self.add('<g transform="translate(-150 31)"><g id="office-clear-cloud-far" class="office-clear-cloud" opacity=".76">')
+        self.add('<path id="office-clear-cloud-far-shape" d="M8 27C2 26-1 22 1 17C3 13 9 11 15 12C18 6 24 4 31 6C36-2 44-4 52 0C58 2 62 7 64 12C70 10 76 13 78 17C85 17 90 21 88 26C86 32 79 34 68 34H23C17 34 11 31 8 27Z"/>')
         self.add('<use href="#office-clear-cloud-far-shape" fill="url(#office-clear-cloud-shade)"/></g></g></g>')
         self.add('<g id="office-clouds" class="office-weather-layer" opacity="0" fill="#c3d4df">')
         for x,y,scale in ((25,31,.85),(139,51,1.26),(273,20,.97),(401,58,1.12)):

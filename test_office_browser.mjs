@@ -125,6 +125,61 @@ async function assertSceneControls(page){
   });
   assert.deepEqual(geometry,{fits:true,distinct:true,visible:true});
 }
+async function assertCloudProjection(page,t,mode){
+  const samples=await page.locator(".office-clear-cloud").evaluateAll(clouds=>clouds.map(cloud=>{
+    const windowPlane=cloud.closest("[clip-path]");
+    const path=cloud.querySelector("path");
+    const slope=(first,last)=>(last.y-first.y)/(last.x-first.x);
+    const windowMatrix=windowPlane.getScreenCTM();
+    const windowSlope=slope(
+      new DOMPoint(0,0).matrixTransform(windowMatrix),
+      new DOMPoint(100,0).matrixTransform(windowMatrix)
+    );
+    const bounds=path.getBBox();
+    const bottom=bounds.y+bounds.height;
+    const base=[];
+    for(let distance=0;distance<path.getTotalLength();distance++){
+      const point=path.getPointAtLength(distance);
+      if(Math.abs(point.y-bottom)<.001)base.push(point);
+    }
+    const left=base.reduce((a,b)=>a.x<b.x?a:b);
+    const right=base.reduce((a,b)=>a.x>b.x?a:b);
+    const shapeMatrix=path.getScreenCTM();
+    const shapeSlope=slope(left.matrixTransform(shapeMatrix),right.matrixTransform(shapeMatrix));
+    const animations=cloud.getAnimations();
+    let driftSlope=null;
+    if(animations.length){
+      const animation=animations[0];
+      const previous=animation.currentTime;
+      const {delay,duration}=animation.effect.getTiming();
+      // Sample mid-loop without crossing the loop seam or disturbing its timing.
+      animation.effect.updateTiming({delay:0});
+      const position=progress=>{
+        animation.currentTime=duration*progress;
+        const {e:x,f:y}=cloud.getScreenCTM();
+        return {x,y};
+      };
+      driftSlope=slope(position(.30),position(.76));
+      animation.effect.updateTiming({delay});
+      animation.currentTime=previous;
+    }
+    return {windowSlope,shapeSlope,driftSlope,width:right.x-left.x,height:bounds.height,animations:animations.length};
+  }));
+  assert.equal(samples.length,2);
+  for(const sample of samples){
+    assert(sample.width>=40&&sample.height>=34,"rounded cloud retains a full-height silhouette and visible base");
+    assert(Math.abs(sample.windowSlope-.508108)<.0005);
+    assert(Math.abs(sample.shapeSlope-sample.windowSlope)<.0005);
+    if(mode==="standard"){
+      assert.equal(sample.animations,1);
+      assert(Math.abs(sample.driftSlope-sample.windowSlope)<.0005);
+    }else{
+      assert.equal(sample.animations,0);
+      assert.equal(sample.driftSlope,null);
+    }
+  }
+  t.diagnostic(mode+" cloud projection "+JSON.stringify(samples));
+}
 async function capture(page,name){
   if(screenshots)await page.screenshot({path:join(screenshots,name+".png")});
 }
@@ -148,25 +203,7 @@ test("desktop: clear clouds drift independently, stay in phase across reload, an
   assert.equal(await page.locator(scene).getAttribute("data-office-weather"),"clear");
   assert.equal(await css(page,near,"animation-name"),"officeCloudDrift");
   assert.notEqual(await css(page,near,"animation-duration"),await css(page,far,"animation-duration"));
-  for(const selector of [near,far]){
-    const drift=await page.locator(selector).evaluate(cloud=>{
-      const shape=cloud.querySelector("path");
-      const matrix=shape.getCTM();
-      const animation=cloud.getAnimations()[0];
-      animation.pause();
-      animation.effect.updateTiming({delay:0});
-      const position=time=>{
-        animation.currentTime=time;
-        const {e:x,f:y}=cloud.getCTM();
-        return {x,y};
-      };
-      const from=position(animation.effect.getTiming().duration*.30);
-      const to=position(animation.effect.getTiming().duration*.45);
-      return {shear:matrix.b,dx:to.x-from.x,dy:to.y-from.y};
-    });
-    assert(Math.abs(drift.shear)<.001,"the window must not tilt the cloud");
-    assert(drift.dx>40&&Math.abs(drift.dy/drift.dx)<.1,"clouds travel along the horizon ("+JSON.stringify(drift)+")");
-  }
+  await assertCloudProjection(page,t,"standard");
   const animOffset=async()=>parseFloat(await css(page,near,"animation-delay"));
   const offset=await animOffset();
   assert(offset<0);
@@ -185,6 +222,7 @@ test("desktop: clear clouds drift independently, stay in phase across reload, an
   await capture(page,"desktop-en-clear");
   const desktopLite=page.getByRole("button",{name:"Lite mode",exact:true});
   await desktopLite.click();
+  await assertCloudProjection(page,t,"lite");
   await capture(page,"desktop-en-lite");
   await desktopLite.click();
 
@@ -213,6 +251,7 @@ test("mobile: lite toggle survives reload and clock, manual refresh and 30-secon
     svg.getAnimations({subtree:true}).filter(anim=>anim.effect.getTiming().iterations===Infinity).length
   );
   const standardCount=await infiniteAnimations();
+  await assertCloudProjection(page,t,"standard");
   await capture(page,"mobile-zh-clear");
   await lite.focus();
   await page.keyboard.press("Space");
@@ -221,6 +260,7 @@ test("mobile: lite toggle survives reload and clock, manual refresh and 30-secon
   assert.equal(await css(page,".avatar-body-bob","animation-name"),"none");
   assert.equal(await css(page,shadow,"filter"),"none");
   const liteCount=await infiniteAnimations();
+  await assertCloudProjection(page,t,"lite");
   assert(standardCount>=2);
   assert.equal(liteCount,0);
   t.diagnostic("Continuous scene animations: "+standardCount+" standard / "+liteCount+" lite");
