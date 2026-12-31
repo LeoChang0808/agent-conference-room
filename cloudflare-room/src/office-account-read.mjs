@@ -19,17 +19,17 @@ export class AccountReadError extends Error {
 }
 
 // No cause and no detail cross the boundary.
-const unavailable = () => new AccountReadError("E_ACCOUNT_UNAVAILABLE", 503);
+export const unavailable = () => new AccountReadError("E_ACCOUNT_UNAVAILABLE", 503);
 
 const time = value => Number.isSafeInteger(value) && value >= 0;
 const mark = value => value === null || time(value);
 const text = value => typeof value === "string" && value.length > 0;
 /** A scope id that no storage could rewrite into another one, else null. */
-const scopeId = value => typeof value === "string" && value.length > 0 && value.length <= MAX_ID &&
+export const scopeId = value => typeof value === "string" && value.length > 0 && value.length <= MAX_ID &&
   !value.includes("\0") && value.isWellFormed() ? value : null;
 
 /** Throws unless every row of the snapshot has the expected shape. */
-function sound(snapshot) {
+export function sound(snapshot) {
   const { session, account, membership, mappedRoomId, room } = snapshot;
   const row = (value, check) => value === null || (typeof value === "object" && check(value));
   const ok = row(session, s => scopeId(s.accountId) !== null && time(s.expiresAt) && time(s.idleExpiresAt) && mark(s.revokedAt)) &&
@@ -40,6 +40,37 @@ function sound(snapshot) {
       (r.synthetic === 0 || r.synthetic === 1));
   if (!ok) throw unavailable();
   return snapshot;
+}
+
+/** The highest time seen. A clock that steps back cannot revive a session. */
+export function monotonicClock(now) {
+  let latest = 0;
+  return () => {
+    const at = now();
+    if (!time(at)) throw unavailable();
+    latest = Math.max(latest, at);
+    return latest;
+  };
+}
+
+export const liveSession = ({ session, account }, at) => session !== null && account !== null &&
+  session.revokedAt === null && account.revokedAt === null && session.expiresAt > at && session.idleExpiresAt > at;
+
+/** The answer for one account and scope; officeId and roomId are scopeId results. */
+export function decideWorkspace(snapshot, { active, accountId, officeId, roomId }) {
+  if (!active || scopeId(accountId) === null || snapshot.session.accountId !== accountId) {
+    return Object.freeze({ status: "unauthenticated" });
+  }
+  const { membership, mappedRoomId, room } = snapshot;
+  if (officeId === null || roomId === null || membership === null || membership.revokedAt !== null ||
+      mappedRoomId !== roomId || room === null || room.synthetic !== 1) {
+    return Object.freeze({ status: "forbidden" });
+  }
+  const { title, status, revision } = room;
+  return Object.freeze({
+    status: "ok",
+    workspace: Object.freeze({ synthetic: true, officeId, roomId, title, status, revision }),
+  });
 }
 
 /**
@@ -57,14 +88,7 @@ export function createAccountReadRepository({ source, environment, now, timeoutM
     throw new TypeError("The deadline must be 1 to 10000 ms");
   }
 
-  // The highest time seen. A clock that steps back cannot revive a session.
-  let latest = 0;
-  function clock() {
-    const at = now();
-    if (!time(at)) throw unavailable();
-    latest = Math.max(latest, at);
-    return latest;
-  }
+  const clock = monotonicClock(now);
 
   /** The snapshot and whether its session is live at this instant. */
   async function load(tokenHash, officeId, roomId) {
@@ -83,12 +107,8 @@ export function createAccountReadRepository({ source, environment, now, timeoutM
           }, timeoutMs);
         }),
       ]));
-      const { session, account } = snapshot;
       // Judged now, not when the read began: a deadline may pass while it is pending.
-      const at = clock();
-      const active = session !== null && account !== null && session.revokedAt === null &&
-        account.revokedAt === null && session.expiresAt > at && session.idleExpiresAt > at;
-      return { ...snapshot, active };
+      return { ...snapshot, active: liveSession(snapshot, clock()) };
     } catch {
       throw unavailable();
     } finally {
@@ -110,17 +130,7 @@ export function createAccountReadRepository({ source, environment, now, timeoutM
   async function readWorkspace({ tokenHash, accountId, officeId, roomId } = {}) {
     const office = scopeId(officeId), room = scopeId(roomId);
     const found = await load(tokenHash, office, room);
-    if (!found.active || scopeId(accountId) === null || found.session.accountId !== accountId) return Object.freeze({ status: "unauthenticated" });
-    const { membership, mappedRoomId, room: projection } = found;
-    if (office === null || room === null || membership === null || membership.revokedAt !== null ||
-        mappedRoomId !== room || projection === null || projection.synthetic !== 1) {
-      return Object.freeze({ status: "forbidden" });
-    }
-    const { title, status, revision } = projection;
-    return Object.freeze({
-      status: "ok",
-      workspace: Object.freeze({ synthetic: true, officeId: office, roomId: room, title, status, revision }),
-    });
+    return decideWorkspace(found, { active: found.active, accountId, officeId: office, roomId: room });
   }
 
   return Object.freeze({ readSession, readWorkspace });
