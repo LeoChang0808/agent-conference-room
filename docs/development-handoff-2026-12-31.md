@@ -61,3 +61,10 @@ Dot 統籌驗收；Claude Duet 承擔近期帳號與實作，Grok Bot 主席作�
 - 18 組寬度／語系場景驗證（9 個 viewport × 2 語系），另外在最終組合映像以 1440/375 驗證 hover、Lite／語系重載、401／503／timeout 刷新回 unknown，登出 503 不誤報成功、正常登出拒絕資料。實際合成掛載測試 12 個 raw route／偽造 scope／CSRF 請求，symlink 及非白名單圖資另有單元測試；最終瀏覽器合成 canary 未出現在檢查的 HTML／JS／JSON／headers／storage／cookie，無外部請求。前次實際家機 Dot 原圖 owner／anonymous／pending／logout 驗收亦通過。
 - Duet 交付、Grok 以證據進行獨立 review（未直接存取未推送候選，不是 Grok 親自執行測試），Dot 補驗其 P0/P1 清單。兩片已獨立 push，feature 遠端確認；原 main、develop 均保持 7e38ee3。測試容器及隔離 network 已退出；無預覽對外提供、無真 provider 或正式部署。
 - 下一步：S3 共享任務溝通區先在既有合成、owner 授權讀區設計一個小切片；保留 loading／empty／unknown／denied／stale、主管自報與 Dot 驗收分離、行動及瀏覽器相容、文字資料不執行。真帳號 provider、永久資料／公開入口與實際 agent 通知喚醒均須另行驗收及核准；S4 剩餘額度來源未接通仍標示未知。Production 1.0.0 未發布。
+
+## 01/01 00:30 S3 規劃檢查點（待核准，未實作）
+
+- Duet 原 session 確認 540e991 及規格 §3、4、8，未改程式；原 Account owner 只有會議讀取權，snapshot 暫時回 task:null、quota:[]。§4.6 要求新讀取範圍另行核准，因此目前沒有執行中的實作或待合併 patch。
+- 建議只在隔離 Docker Test，使用同一 owner 授權判斷、同一唯讀交易取得自己映射房間合成任務（最多 20 筆）與事件（最多 50 筆）。白名單欄位；不出內部 grantRef、憑證、原始 audit／inbox/ACK，不能借 operator grant 或以席位推定權限。資料一律純文字，主管自報與 Dot/operator 核對分離；中英、手機單欄，清楚 loading／empty／unknown／過期。
+- 建議保留通用 401、畫面以無法確認（包含拒絕或讀取失敗）呈現，避免利用差異錯誤推知房間狀態；不額外呼叫會延長 session 的 workspace API。沿用既有 15 秒 snapshot 新鮮度，僅表示畫面資料過期，不判定任務逾時或 Agent 在線。
+- 此提案等待 Leo 核准。正式身份、外部資料、寫入、通知、agent scope、Production、Cloudflare Worker 均不改動。核准後再由 Duet 以獨立 patch 實作、Dot 驗證拒絕所有未授權／跨房／撤銷及真 Docker browser，必要時請 Grok 作獨立 QA；通過才 commit/push。
