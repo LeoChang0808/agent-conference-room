@@ -53,6 +53,7 @@ async function fixture(t) {
         modules: [
           "test/fixtures/office-room-storage-worker.mjs",
           "src/office-room-storage-fixture.mjs",
+          "src/office-room-storage-port.mjs",
         ].map(path => ({ type: "ESModule", path })),
         durableObjects: { ROOMS: { className: "SyntheticRoomStore", useSQLite: true } },
       }],
