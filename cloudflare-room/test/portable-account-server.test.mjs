@@ -323,3 +323,62 @@ test("local UI serves existing assets and uses the same-origin session and CSRF 
     assert.ok(result.cookies.every(cookie => /; Secure/.test(cookie)));
     assert.equal((await call(origin, "/api/workspace", { as: "one", headers: FETCH })).status, 401);
   }));
+
+test("explicit Office shell shares the Account origin without granting snapshot access", () =>
+  using({ uiPreview: true, officeShell: true }, async ({ driver, origin }) => {
+    const before = await driver.dump();
+    const nav = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+    const shell = await call(origin, "/", { headers: nav });
+    assert.equal(shell.status, 200);
+    assert.match(shell.text, /<svg [\s\S]*id="svg-stage"/);
+    assert.match(shell.text, /href="\/account"/);
+    assert.match(shell.text, /src="\/preview.js"/);
+    assert.match(shell.text, /src="\/office_motion.js"/);
+    assert.doesNotMatch(shell.text, /__OFFICE_SCENE__|Synthetic A/);
+    assert.deepEqual(shell.cookies, []);
+    assert.equal(shell.headers["cache-control"], "no-store");
+    assert.equal(shell.headers["referrer-policy"], "no-referrer");
+    assert.match(shell.headers["content-security-policy"], /frame-ancestors 'none'/);
+
+    for (const path of ["/preview.js", "/office_motion.js"]) {
+      const asset = await call(origin, path, { headers: { ...FETCH, "sec-fetch-dest": "script" } });
+      assert.equal(asset.status, 200, path);
+      assert.match(asset.headers["content-type"], /^text\/javascript/);
+      assert.equal(asset.headers["x-content-type-options"], "nosniff");
+      assert.ok(asset.text.length > 1000);
+      assert.equal((await call(origin, path, { headers: {
+        ...FETCH, "sec-fetch-dest": "script", "sec-fetch-site": "same-site",
+      } })).status, 403);
+    }
+    assert.equal((await call(origin, "/account", { headers: { ...nav, "sec-fetch-site": "same-origin" } })).status, 200);
+    for (const as of [undefined, "one", "other"]) {
+      const snapshot = await call(origin, "/snapshot", { as, headers: FETCH });
+      assert.deepEqual([snapshot.status, snapshot.body, snapshot.cookies], [401, { available: false }, []]);
+    }
+    for (const [path, status, options] of [
+      ["/", 403, { headers: { host: "localhost:" + new URL(origin).port } }],
+      ["/", 403, { headers: { ...nav, "sec-fetch-dest": "iframe" } }],
+      ["/", 405, { method: "POST" }],
+      ["/?office=a", 404, {}],
+      ["/preview.js?x=1", 404, {}],
+      ["/%70review.js", 404, {}],
+      ["/snapshot?roomId=room-a", 404, {}],
+      ["/snapshot", 403, { as: "one", headers: { ...FETCH, origin: "https://other.invalid" } }],
+      ["/snapshot", 403, { as: "one", headers: { ...FETCH, "sec-fetch-site": "same-site" } }],
+    ]) assert.equal((await call(origin, path, options)).status, status, path);
+    assert.deepEqual(await driver.dump(), before);
+
+    assert.deepEqual((await get(origin, "one")).body, OK);
+    assert.equal((await logout(origin, "one")).status, 204);
+    assert.equal((await get(origin, "one")).status, 401);
+  }));
+
+test("Office shell stays off without both explicit UI flags", async () => {
+  for (const options of [{ officeShell: true }, { uiPreview: true }, { uiPreview: true, officeShell: "true" }]) {
+    await using(options, async ({ origin }) => {
+      for (const path of ["/", "/preview.js", "/office_motion.js", "/snapshot"]) {
+        assert.equal((await call(origin, path)).status, 404);
+      }
+    });
+  }
+});

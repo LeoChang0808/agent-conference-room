@@ -8,3 +8,9 @@
 2. 以單一同源入口掛載既有 Office 預覽、Account UI 與 Account API。容器端保留各服務的隔離，由專用本機入口轉發。新增 Docker host port 前先查是否空閒，例如 `lsof -nP -iTCP:18865 -sTCP:LISTEN`。候選入口是 `127.0.0.1:18865`，若已使用就另選。避開 8765、8766、8767、18765。發布只用 Docker 的 IPv4 loopback 對應；保留明確 canonical origin、前端 CSRF 與 cookie 屬性。用實際 Chrome 驗證 `Secure`／`__Host-` cookie 行為，必要時使用受信任的本機 HTTPS。
 3. 使用專用瀏覽器 profile。Cookie 依 host 隔離，單換 port 不會隔離 cookie。驗收 signed-out、合成登入、已授權工作區、登出、跨房拒絕與資料庫故障。確認既有服務與 Test 房間不受影響，合成資料有明確標示。
 4. 專用 Compose 檔完成並經驗收後，建議以前景執行 `docker compose -p ai-office-local-preview -f <專用預覽檔> up`。結束時按 Ctrl+C，再執行 `docker compose -p ai-office-local-preview -f <專用預覽檔> down`。目前尚未新增該 Compose 檔，既有 smoke 仍是容器內 loopback。驗收需確認預覽關閉後無 host listener，資料庫與既有開發 PG、Cloudflare Test 和 Production 各自隔離。
+
+## 同源 Office 靜態入口
+
+在本機 Account server 同時明確啟用 `enabled`、`uiPreview`、`officeShell` 後，`/` 使用既有 Office 場景與動畫，並連到同源 `/account`。Docker 可由 build 傳入可信預渲染 `sceneSvg`；家機預設由既有 Python 場景產生器讀取。此入口只提供靜態圖像與程式，圖像使用 SVG 內的向量頭像。
+
+`/snapshot` 在此入口回 401，即使瀏覽器有可讀 Account 工作區的 session。下一階段須先有專用的 Account 授權投影，在每次讀取驗證當前 session、合成環境、固定 office/room 及目前 owner membership，並用獨立唯讀查詢投影必要會議與任務欄位。帳號 session 不得換成 operator context，獨立 smoke 的預覽 cookie 也不代表人類登入。帳號對應的額度資料待另行授權與驗收。

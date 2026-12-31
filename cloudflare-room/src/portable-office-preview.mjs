@@ -169,19 +169,46 @@ function dotAvatar(bytes) {
   return png;
 }
 
+export const OFFICE_PREVIEW_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/** Static files only. Scene and avatar inputs come from the server build. */
+export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = false } = {}) {
+  const assets = new Map();
+  const [html, script, motion, scene] = await Promise.all([
+    readFile(new URL("index.html", ASSETS), "utf8"), readFile(new URL("preview.js", ASSETS), "utf8"),
+    readFile(new URL("office_motion.js", ROOT), "utf8"),
+    sceneSvg === undefined ? renderScene() : sceneSvg,
+  ]);
+  if (typeof scene !== "string" || Buffer.byteLength(scene) > ASSET_LIMIT ||
+      !scene.trim().startsWith("<svg ") || !scene.trim().endsWith("</svg>") ||
+      !scene.includes('id="svg-stage"') || !scene.includes('href="/avatars/dot.png"')) {
+    throw new TypeError("Expected the complete trusted office scene SVG");
+  }
+  // The original vector portrait sits below the optional image in the SVG.
+  // Omit just the image overlays when no portrait was supplied.
+  const art = dot ? scene : scene.replace(/<image href="\/avatars\/dot\.png"[^>]*\/>/g, "");
+  const shell = accountLink ? html.replace('<button type="button" id="refresh">重新讀取</button>',
+    '<a href="/account">帳號 / Account</a><button type="button" id="refresh" hidden>重新讀取</button>') : html;
+  assets.set("/", ["text/html; charset=utf-8", shell.replace("__OFFICE_SCENE__", () => art)]);
+  if (dot) assets.set(DOT_PNG, ["image/png", dot]);
+  assets.set("/preview.js", ["text/javascript; charset=utf-8", script]);
+  assets.set("/office_motion.js", ["text/javascript; charset=utf-8", motion]);
+  return assets;
+}
+
 /** sceneSvg and dotPng are trusted build/server assets, never request data. */
 export function createPortableOfficePreview({ enabled = false, snapshot, resolveViewer, sceneSvg, dotPng } = {}) {
   if (enabled === true && (typeof snapshot?.read !== "function" || typeof resolveViewer !== "function")) {
     throw new TypeError("A fixed snapshot and trusted viewer resolver are required");
   }
-  const assets = new Map();
+  let assets = new Map();
   const dot = enabled === true ? dotAvatar(dotPng) : undefined;
   const instance = "local-" + randomUUID().slice(0, 8);
   let starting, closing, active = 0, origin;
   function reply(res, status, body, type = "application/json; charset=utf-8") {
     res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer", "Connection": "close",
-      "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      "Content-Security-Policy": OFFICE_PREVIEW_CSP,
     });
     res.end(body);
   }
@@ -247,23 +274,7 @@ export function createPortableOfficePreview({ enabled = false, snapshot, resolve
       if (enabled !== true) throw new Error("Portable Office preview disabled");
       if (starting || closing) throw new Error("Preview already started or closed");
       starting = (async () => {
-        const [html, script, motion, scene] = await Promise.all([
-          readFile(new URL("index.html", ASSETS), "utf8"), readFile(new URL("preview.js", ASSETS), "utf8"),
-          readFile(new URL("office_motion.js", ROOT), "utf8"),
-          sceneSvg === undefined ? renderScene() : sceneSvg,
-        ]);
-        if (typeof scene !== "string" || Buffer.byteLength(scene) > ASSET_LIMIT ||
-            !scene.trim().startsWith("<svg ") || !scene.trim().endsWith("</svg>") ||
-            !scene.includes('id="svg-stage"') || !scene.includes('href="/avatars/dot.png"')) {
-          throw new TypeError("Expected the complete trusted office scene SVG");
-        }
-        // The original vector portrait sits below the optional image in the SVG.
-        // Omit just the image overlays when no portrait was supplied.
-        const art = dot ? scene : scene.replace(/<image href="\/avatars\/dot\.png"[^>]*\/>/g, "");
-        assets.set("/", ["text/html; charset=utf-8", html.replace("__OFFICE_SCENE__", () => art)]);
-        if (dot) assets.set(DOT_PNG, ["image/png", dot]);
-        assets.set("/preview.js", ["text/javascript; charset=utf-8", script]);
-        assets.set("/office_motion.js", ["text/javascript; charset=utf-8", motion]);
+        assets = await loadPortableOfficeAssets({ sceneSvg, dot });
         const listening = once(server, "listening");
         server.listen(0, "127.0.0.1");
         await listening;

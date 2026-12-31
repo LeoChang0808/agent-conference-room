@@ -18,6 +18,8 @@ const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const WORKSPACE = "/api/workspace";
 const LOGOUT = "/auth/logout";
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
+const OFFICE_ASSETS = new Map([["/", "document"], ["/preview.js", "script"],
+  ["/office_motion.js", "script"]]);
 const STATUS = { unauthenticated: 401, forbidden: 403 };
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -75,8 +77,9 @@ function sessionToken(values) {
  * start() binds 127.0.0.1 on an ephemeral port and returns its origin.
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
-  uiPreview = false, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64 } = {}) {
+  uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64 } = {}) {
   const on = enabled === true;
+  const officeOn = on && uiPreview === true && officeShell === true;
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
       typeof logouter?.logout !== "function")) {
@@ -94,7 +97,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   // The only two spellings that name this server's room.
   const exact = [WORKSPACE, `${WORKSPACE}?${new URLSearchParams({ officeId, roomId })}`];
 
-  let origin, starting, closing;
+  let origin, starting, closing, officeAssets, officeCsp;
 
   async function handle(req, res) {
     const headers = req.headersDistinct;
@@ -102,6 +105,27 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (!address || headers.host?.length !== 1 || headers.host[0] !== `127.0.0.1:${address.port}` ||
         (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
       return refuse(res, 403, "forbidden");
+    }
+    const officeAsset = officeOn && OFFICE_ASSETS.get(req.url);
+    const officeSnapshot = officeOn && req.url === "/snapshot";
+    if (officeAsset || officeSnapshot) {
+      const headersOut = { "Content-Security-Policy": officeCsp };
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { ...headersOut, Allow: "GET" });
+      if (officeAsset ? !intendedAsset(headers, officeAsset) : !intended(headers)) {
+        return refuse(res, 403, "forbidden", headersOut);
+      }
+      if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
+        return refuse(res, 400, "invalid_request", headersOut);
+      }
+      // No account-bound Office data authority is installed by this shell.
+      if (officeSnapshot) return reply(res, 401, { available: false }, headersOut);
+      const [type, body] = officeAssets.get(req.url);
+      res.writeHead(200, {
+        ...headersOut, "Content-Type": type, "Content-Length": Buffer.byteLength(body),
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff", Connection: "close",
+      });
+      return res.end(body);
     }
     const asset = on && uiPreview === true && ASSETS.get(req.url);
     if (asset) {
@@ -186,11 +210,18 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   return Object.freeze({
     async start() {
       if (starting || closing) throw new Error("Server already started or closed");
-      starting = once(server, "listening").then(() => {
+      starting = (async () => {
+        if (officeOn) {
+          const { loadPortableOfficeAssets, OFFICE_PREVIEW_CSP } = await import("./portable-office-preview.mjs");
+          officeAssets = await loadPortableOfficeAssets({ sceneSvg, accountLink: true });
+          officeCsp = OFFICE_PREVIEW_CSP;
+        }
+        const listening = once(server, "listening");
+        server.listen(0, "127.0.0.1");
+        await listening;
         origin = `http://127.0.0.1:${server.address().port}`;
         return origin;
-      });
-      server.listen(0, "127.0.0.1");
+      })();
       return starting;
     },
     /** Requests in flight finish within the request deadline. */
