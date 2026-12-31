@@ -98,7 +98,7 @@ test("seat credentials on a real PostgreSQL", async t => {
       assert.ok(revokerPid, "Revocation did not reach its write");
       const writerPool = observed(pools[0], async (sql, client) => { if (sql.startsWith("BEGIN") && !writerPid) writerPid = await pid(client); });
       const gate = createSeatCredentialTaskGate({ ...scope, openStore: o => createPgRoomStoragePort({ pool: writerPool, ...o }),
-        limits, requestsPerMinute: 60 });
+        limits, requestsPerMinute: 60, cursorTtlMs: 900000 });
       let settled = false, blocked = false;
       writing = gate.readInbox(bearer, { cursor: null, limit: 5 });
       void writing.catch(() => {}).finally(() => { settled = true; });

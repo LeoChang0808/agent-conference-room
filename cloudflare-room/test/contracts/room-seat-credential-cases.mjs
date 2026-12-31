@@ -23,14 +23,15 @@ const REPORT = { checklist: [{ criterionId: "ac-1", selfReported: "pass", inline
 const VERIFY = { schema: "ai-office.verification.v1", synthetic: true, reportEventId: "e3",
   checks: [{ criterionId: "ac-1", result: "pass", method: "Compare inline fields" }] };
 
-async function world(driver, { clock = { value: NOW }, grantMs = {}, requestsPerMinute = 60, maxAuditEntries = 500 } = {}) {
+async function world(driver, { clock = { value: NOW }, grantMs = {}, requestsPerMinute = 60, maxAuditEntries = 500,
+  cursorTtlMs = 15 * MINUTE } = {}) {
   const base = (via = 0) => ({ openStore: driver.openStore(via), ...scope, now: () => clock.value, enabled: true });
   const setup = createRoomTaskService({ ...base(), limits: LIMITS });
   for (const [name, seat] of Object.entries(SEATS)) {
     await setup.putGrant({ grantRef: "grant-syn-" + name, kind: seat ? "agent" : "operator", seat,
       expiresAt: NOW + (grantMs[name] ?? HOUR) });
   }
-  const options = { requestsPerMinute, limits: { ...LIMITS, maxAuditEntries } };
+  const options = { requestsPerMinute, cursorTtlMs, limits: { ...LIMITS, maxAuditEntries } };
   const w = { setup, clock, bearer: {}, seen: [] };
   w.gateOn = (via, openStore = driver.openStore(via)) =>
     createSeatCredentialTaskGate({ ...base(via), openStore, ...options });
@@ -91,8 +92,8 @@ export const CASES = [
       return { transaction: work => { transactions++; return port.transaction(work); } };
     };
     const off = createSeatCredentialTaskGate({ openStore: counting(0), ...scope, now: () => w.clock.value, limits: LIMITS,
-      requestsPerMinute: 60 });
-    for (const name of ["write", "readTask", "readEvent", "readInbox", "ackInbox"]) {
+      requestsPerMinute: 60, cursorTtlMs: 15 * MINUTE });
+    for (const name of ["write", "readTask", "readEvent", "readInbox", "ackInbox", "inspect"]) {
       await assert.rejects(off[name](bearer, {}), { code: "E_FEATURE_DISABLED" });
     }
     assert.equal(transactions, 0);
@@ -101,9 +102,10 @@ export const CASES = [
       { code: "E_FEATURE_DISABLED" });
 
     const gate = options => createSeatCredentialTaskGate({ openStore: driver.openStore(0), ...scope, now: () => NOW,
-      enabled: true, limits: LIMITS, requestsPerMinute: 60, ...options });
+      enabled: true, limits: LIMITS, requestsPerMinute: 60, cursorTtlMs: 15 * MINUTE, ...options });
     for (const options of [{ requestsPerMinute: 61 }, { requestsPerMinute: 0 }, { requestsPerMinute: undefined },
-      { limits: { ...LIMITS, maxAuditEntries: 501 } }, { limits: undefined }, { environment: "production" }]) {
+      { limits: { ...LIMITS, maxAuditEntries: 501 } }, { limits: undefined }, { environment: "production" },
+      { cursorTtlMs: 15 * MINUTE + 1 }, { cursorTtlMs: undefined }]) {
       assert.throws(() => gate(options), TypeError);
     }
     await unchanged(driver, [
@@ -318,12 +320,14 @@ export const CASES = [
     await w.issue("grok");
     await w.create("tc", "claude");
     await w.write("claude", { taskId: "tc", eventId: "e1", expectedVersion: 1, type: "task.acknowledged" });
-    const [{ ackCursor: modelCursor }] = (await w.call("claude", "readInbox", { cursor: null, limit: 1 })).items;
+    const [{ ackCursor: gateCursor }] = (await w.call("claude", "readInbox", { cursor: null, limit: 1 })).items;
+    // The task model's own cursor never leaves the gate; it is read here from the room only to be used as a canary.
+    const modelCursor = (await driver.records("a"))["inbox:claude:1"].ack;
     const sha = text => createHash("sha256").update(text).digest("hex");
     const body = w.bearer.dot.slice("syn-seat_".length);
     const canaries = [w.bearer.dot, w.bearer.claude, retired, body, "x" + body + "y", sha(w.bearer.claude),
       sha(w.bearer.dot).toUpperCase(), "00" + sha(retired), "grant-syn-dot", "GRANT-SYN-claude", modelCursor,
-      modelCursor.replace("ack_", "page_")];
+      modelCursor.replace("ack_", "page_"), gateCursor, "SYN-CUR_" + gateCursor.slice(8)];
     const MATERIAL = { code: "E_CREDENTIAL_CONTENT", status: 400 };
     const created = (title, extra = {}) => ({ taskId: "u", eventId: "e0", expectedVersion: 0, type: "task.created",
       payload: { title, assignee: "grok", acceptance: ACCEPTANCE, dependsOn: [], ...extra } });
@@ -354,9 +358,21 @@ export const CASES = [
     let touched = false;
     const sneaky = { taskId: "tc", eventId: "e0" };
     Object.defineProperty(sneaky, "attempt", { enumerable: true, get() { touched = true; return 1; } });
+    // Also for the cursor fields of read and ACK, and also before an unknown bearer is refused.
+    const accessor = (field, rest) => {
+      const value = { ...rest };
+      Object.defineProperty(value, field, { enumerable: true, get() { touched = true; return null; } });
+      return value;
+    };
+    const unknown = "syn-seat_" + "D".repeat(43);
     await unchanged(driver, [
       [{ code: "E_INVALID_REQUEST", status: 400 }, () => w.call("dot", "readEvent", sneaky)],
       [{ code: "E_INVALID_REQUEST", status: 400 }, () => w.call("dot", "readTask", Object.create({ taskId: "tc" }))],
+      [{ code: "E_INVALID_REQUEST", status: 400 }, () => w.call("claude", "readInbox", accessor("cursor", { limit: 5 }))],
+      [{ code: "E_INVALID_REQUEST", status: 400 }, () => w.call("claude", "ackInbox", accessor("ackCursor", {}))],
+      [{ code: "E_INVALID_REQUEST", status: 400 }, () => w.call("claude", "readInbox", Object.create({ cursor: null, limit: 5 }))],
+      [UNAUTHENTICATED, () => w.gate().readInbox(unknown, accessor("cursor", { limit: 5 }))],
+      [UNAUTHENTICATED, () => w.gate().ackInbox(unknown, accessor("ackCursor", {}))],
     ]);
     assert.equal(touched, false);
 
@@ -372,11 +388,11 @@ export const CASES = [
     const records = await driver.records("a");
     // Everything but the credential, grant, inbox and cursor records themselves, and the server-written actor of each event.
     const content = value => JSON.stringify(value, (key, item) => key === "actor" || key === "principal" ? undefined : item);
-    const readable = content(Object.entries(records).filter(([key]) => !/^(?:seat-credential|grant:|inbox:|cursor:)/.test(key)));
+    const readable = content(Object.entries(records).filter(([key]) => !/^(?:seat-credential|seat-cursor|grant:|inbox:|cursor:)/.test(key)));
     for (const canary of [...canaries, ...Object.values(w.bearer), sha(w.bearer.dot), sha(w.bearer.claude)]) {
       assert.ok(!readable.toLowerCase().includes(canary.toLowerCase()), canary);
       // The caller's own inbox cursor is the one canary it was legitimately given.
-      if (canary !== modelCursor) assert.ok(!JSON.stringify(w.seen).toLowerCase().includes(canary.toLowerCase()), canary);
+      if (canary.toLowerCase() !== gateCursor.toLowerCase()) assert.ok(!JSON.stringify(w.seen).toLowerCase().includes(canary.toLowerCase()), canary);
     }
     // The rule is the gate's alone: the task model itself is unchanged.
     const legacy = createRoomTaskService({ openStore: driver.openStore(0), ...scope, now: () => w.clock.value, limits: LIMITS,
@@ -409,5 +425,107 @@ export const CASES = [
     await w.setup.revokeGrant({ grantRef: "grant-syn-claude" });
     await assert.rejects(w.write("claude", stale), FORBIDDEN);
     assert.equal((await driver.records("a")).seq, 5);
+  }],
+  ["inbox cursors are bound to seat, credential epoch and purpose, expire within 15 minutes, and a re-read resumes from the last ACK", async driver => {
+    const w = await world(driver);
+    for (const seat of ["dot", "claude"]) await w.issue(seat);
+    await w.issue("grok", { ttlMs: 5 * MINUTE });
+    await w.create("tc", "claude");
+    await w.create("tg", "grok");
+    // A cursor never outlives the credential it was issued under.
+    const [grokItem] = (await w.call("grok", "readInbox", { cursor: null, limit: 5 })).items;
+    for (let i = 1; i <= 3; i++) {
+      await w.write("dot", { taskId: "tc", eventId: "q" + i, expectedVersion: i, type: "question.asked",
+        payload: { to: "claude", text: "Synthetic question " + i, blocking: false } });
+    }
+    const page = await w.call("claude", "readInbox", { cursor: null, limit: 2 });
+    assert.deepEqual(page.items.map(item => item.eventRef.eventId), ["e0", "q1"]);
+    for (const token of [...page.items.map(item => item.ackCursor), page.nextCursor]) assert.match(token, /^syn-cur_[ap][1-9][0-9]*g1_[A-Za-z0-9_-]{43}$/);
+    const ack = await w.call("claude", "ackInbox", { ackCursor: page.items[0].ackCursor });
+    assert.deepEqual([ack.advanced, ack.pending], [true, 3]);
+    // Replay of the same or an older ACK does not move it.
+    assert.deepEqual((await w.call("claude", "ackInbox", { ackCursor: page.items[0].ackCursor })).advanced, false);
+    const CURSOR = { code: "E_CURSOR_REJECTED", status: 403 }, EXPIRED = { code: "E_CURSOR_EXPIRED", status: 409 };
+    await unchanged(driver, [
+      // Another seat, the wrong purpose, a malformed or unknown value: all the same refusal.
+      [CURSOR, () => w.call("grok", "ackInbox", { ackCursor: page.items[1].ackCursor })],
+      [CURSOR, () => w.call("dot", "readInbox", { cursor: page.nextCursor, limit: 5 })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: page.nextCursor })],
+      [CURSOR, () => w.call("claude", "readInbox", { cursor: page.items[1].ackCursor, limit: 5 })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: "ack_00000000-0000-0000-0000-000000000000" })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: "syn-cur_" + "C".repeat(43) })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: null })],
+    ]);
+    // The paged continuation works within its lifetime and skips nothing.
+    assert.deepEqual((await w.call("claude", "readInbox", { cursor: page.nextCursor, limit: 5 })).items
+      .map(item => item.eventRef.eventId), ["q2", "q3"]);
+
+    // Reading again while a cursor is live hands out the same one and never moves its expiry.
+    const slotExpiry = async () => (await driver.records("a"))["seat-cursor:claude:ack:2"].expiresAt;
+    for (const minutes of [5, 10, 14]) {
+      w.clock.value = NOW + minutes * MINUTE;
+      const live = await w.call("claude", "readInbox", { cursor: null, limit: 50 });
+      assert.equal(live.items[0].ackCursor, page.items[1].ackCursor);
+      assert.equal(await slotExpiry(), NOW + 15 * MINUTE);
+    }
+
+    // At 15 minutes from issue it is expired, however often it was read.
+    w.clock.value = NOW + 15 * MINUTE;
+    await unchanged(driver, [
+      [EXPIRED, () => w.call("claude", "ackInbox", { ackCursor: page.items[1].ackCursor })],
+      [EXPIRED, () => w.call("claude", "readInbox", { cursor: page.nextCursor, limit: 5 })],
+    ]);
+    // A fresh read starts again at the last ACK, with a new generation: the expired token never comes back.
+    const again = await w.call("claude", "readInbox", { cursor: null, limit: 50 });
+    assert.deepEqual(again.items.map(item => item.eventRef.eventId), ["q1", "q2", "q3"]);
+    assert.notEqual(again.items[0].ackCursor, page.items[1].ackCursor);
+    assert.match(again.items[0].ackCursor, /^syn-cur_a2g2_/);
+    for (const minutes of [15, 20]) {
+      w.clock.value = NOW + minutes * MINUTE;
+      await unchanged(driver, [[CURSOR, () => w.call("claude", "ackInbox", { ackCursor: page.items[1].ackCursor })]]);
+    }
+    w.clock.value = NOW + 15 * MINUTE;
+    assert.equal((await w.call("claude", "ackInbox", { ackCursor: again.items[0].ackCursor })).pending, 2);
+
+    // Rotation retires every cursor of the earlier credential; the new one resumes from the last ACK.
+    const before = w.bearer.claude;
+    await w.issue("claude");
+    await unchanged(driver, [
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: again.items[1].ackCursor })],
+      [UNAUTHENTICATED, () => w.gate().ackInbox(before, { ackCursor: again.items[1].ackCursor })],
+    ]);
+    const resumed = await w.call("claude", "readInbox", { cursor: null, limit: 50 });
+    assert.deepEqual(resumed.items.map(item => item.eventRef.eventId), ["q2", "q3"]);
+    // The slot now serves the new credential; the earlier token for it, or a guessed one, still opens nothing.
+    assert.notEqual(resumed.items[0].ackCursor, again.items[1].ackCursor);
+    await unchanged(driver, [
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: again.items[1].ackCursor })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: resumed.items[0].ackCursor.replace(/_[^_]+$/, "_" + "A".repeat(43)) })],
+      // A generation the slot never had, or one it had before, opens nothing either.
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: resumed.items[0].ackCursor.replace(/g[0-9]+_/, "g9_") })],
+      [CURSOR, () => w.call("claude", "ackInbox", { ackCursor: resumed.items[0].ackCursor.replace("syn-cur_a", "syn-cur_p") })],
+    ]);
+
+    // A revoked seat cannot use any of its cursors.
+    await w.issuer.revoke({ seat: "claude" });
+    await unchanged(driver, [
+      [UNAUTHENTICATED, () => w.call("claude", "ackInbox", { ackCursor: resumed.items[0].ackCursor })],
+      [UNAUTHENTICATED, () => w.call("claude", "readInbox", { cursor: null, limit: 5 })],
+    ]);
+    // Cursors last 15 minutes from issue (read at 0 and at 15), or less where the credential ends first.
+    const records = await driver.records("a");
+    // Expiry and rotation only moved the generation of the same slot: issued at 0, after expiry, after rotation.
+    assert.equal(records["seat-cursor:claude:ack:3"].generation, 3);
+    const lifetimes = keys(records, "seat-cursor:").map(key => [records[key].seat, records[key].expiresAt - NOW]);
+    assert.deepEqual([...new Set(lifetimes.map(String))].sort(),
+      [["claude", 15 * MINUTE], ["claude", 30 * MINUTE], ["grok", 5 * MINUTE]].map(String).sort());
+    assert.ok(grokItem.ackCursor);
+    // One slot per seat, purpose and inbox position, however often the inbox is read or the credential rotated.
+    for (const seat of ["claude", "grok"]) {
+      assert.ok(keys(records, `seat-cursor:${seat}:`).length <= 2 * records["inbox:" + seat].last);
+    }
+    // No model cursor ever left the gate.
+    assert.doesNotMatch(JSON.stringify(w.seen), /(?:ack|page)_[0-9a-f]{8}-/);
+    await assertNothingSecret(driver, w);
   }],
 ];

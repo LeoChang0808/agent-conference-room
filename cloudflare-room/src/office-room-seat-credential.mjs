@@ -13,7 +13,8 @@
 //
 // Caller-controlled input never carries credential material either: a request
 // whose strings or keys hold a seat bearer (with or without its prefix), a
-// stored credential digest, a grant name or a task-model cursor is refused
+// stored credential digest, a grant name, a gate cursor or a task-model cursor
+// (outside the one field meant for a gate cursor) is refused
 // under the room lock before anything is stored, audited or echoed.
 //
 // Outputs never carry the bearer, its digest or a grantRef. The four scopes
@@ -22,14 +23,15 @@
 // and current attempt). There is no grant issue or revoke here, and the
 // operator cannot hold a seat credential.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OfficeAuthError } from "./office-auth-fixture.mjs";
 import { AGENTS } from "./office-task-model.mjs";
 import { createRoomTaskService } from "./office-room-task-service.mjs";
 
 export const SEAT_SCOPES = Object.freeze(["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"]);
 /** Upper bounds approved for the synthetic Test fixture; callers must still choose each value. */
-export const SEAT_LIMIT_BOUNDS = Object.freeze({ credentialTtlMs: 3600000, requestsPerMinute: 60, maxAuditEntries: 500 });
+export const SEAT_LIMIT_BOUNDS = Object.freeze({ credentialTtlMs: 3600000, requestsPerMinute: 60, maxAuditEntries: 500,
+  cursorTtlMs: 900000 });
 const OPERATION_SCOPE = Object.freeze({
   write: "office.task:write", readTask: "office.task:read", readEvent: "office.task:read",
   readInbox: "office.inbox:read", ackInbox: "office.inbox:ack",
@@ -38,7 +40,10 @@ const BEARER = /^syn-seat_[A-Za-z0-9_-]{43}$/;
 /** Fixture cap on credentials ever issued in one room, so the digest index stays finite. */
 export const MAX_ROOM_CREDENTIALS = 64;
 // Never legitimate inside a caller's request: credential and grant prefixes, task-model cursors.
-const MATERIAL = /syn-seat_|grant-syn-|(?:ack|page)_[0-9a-f]{8}-/i;
+const MATERIAL = /syn-seat_|syn-cur_|grant-syn-|(?:ack|page)_[0-9a-f]{8}-/i;
+// A gate cursor names its purpose, inbox position and slot generation; the rest is a digest of the bearer
+// and those three, so it is useless under any other credential, position or generation.
+const CURSOR = /^syn-cur_([ap])([1-9][0-9]{0,15})g([1-9][0-9]{0,15})_([A-Za-z0-9_-]{43})$/;
 const BASE64URL_RUN = /[A-Za-z0-9_-]{43,}/g;
 const HEX_RUN = /[0-9a-f]{64,}/gi;
 const MAX_DEPTH = 12;
@@ -48,6 +53,7 @@ const CREDENTIAL_SCHEMA = "ai-office.seat-credential.v1";
 const ACTIVE_SCHEMA = "ai-office.seat-credential-active.v1";
 const RATE_SCHEMA = "ai-office.seat-rate.v1";
 const INDEX_SCHEMA = "ai-office.seat-credential-index.v1";
+const CURSOR_SCHEMA = "ai-office.seat-cursor.v1";
 
 const fail = (code, status) => { throw new OfficeAuthError(code, status); };
 const unauthenticated = () => fail("E_UNAUTHENTICATED", 401);
@@ -59,6 +65,7 @@ const exact = (value, keys) => object(value) && Reflect.ownKeys(value).length ==
   keys.every(key => Object.hasOwn(value, key));
 const digestOf = bearer => createHash("sha256").update(bearer, "utf8").digest("hex");
 const invalid = () => fail("E_INVALID_REQUEST", 400);
+const rejectedCursor = () => fail("E_CURSOR_REJECTED", 403);
 
 /**
  * A plain JSON copy, taken before any transaction. Accessors, prototypes and
@@ -155,7 +162,20 @@ function records({ officeId, roomId }) {
       value.digests.every(digest => typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)));
     return value.digests;
   }
-  return { here, credential, active, index };
+  /**
+   * The one slot of a seat, purpose and inbox position. A new generation overwrites it, so slots never
+   * exceed positions; the generation only counts up.
+   */
+  async function slot(tx, seat, purpose, position) {
+    const value = await tx.get(`seat-cursor:${seat}:${purpose}:${position}`);
+    if (value === undefined) return undefined;
+    sound(owned(value, CURSOR_SCHEMA, ["seat", "purpose", "position", "generation", "grantRef", "epoch", "modelCursor",
+      "expiresAt"]) && value.seat === seat && value.purpose === purpose && value.position === position &&
+      integer(value.generation, 1) && typeof value.grantRef === "string" && integer(value.epoch, 1) &&
+      typeof value.modelCursor === "string" && Number.isFinite(value.expiresAt));
+    return value;
+  }
+  return { here, credential, active, index, slot };
 }
 
 /**
@@ -237,10 +257,11 @@ const projections = {
  * `requestsPerMinute` must stay within SEAT_LIMIT_BOUNDS.
  */
 export function createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now, limits, requestsPerMinute,
-  enabled = false } = {}) {
+  cursorTtlMs, enabled = false } = {}) {
   checkScope({ environment, officeId, roomId, now, openStore });
   if (!object(limits) || !integer(limits.maxAuditEntries, 1) || limits.maxAuditEntries > SEAT_LIMIT_BOUNDS.maxAuditEntries ||
-    !integer(requestsPerMinute, 1) || requestsPerMinute > SEAT_LIMIT_BOUNDS.requestsPerMinute) {
+    !integer(requestsPerMinute, 1) || requestsPerMinute > SEAT_LIMIT_BOUNDS.requestsPerMinute ||
+    !integer(cursorTtlMs, 1) || cursorTtlMs > SEAT_LIMIT_BOUNDS.cursorTtlMs) {
     throw new TypeError("Undecided limit: provide bounded audit and rate values explicitly");
   }
   limits = Object.freeze({ ...limits });
@@ -248,7 +269,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
   const lookupStore = openStore({ environment, officeId, roomId, enabled });
 
   /** Everything the transaction must hold before the task model runs, judged at one clock reading. */
-  async function admit(tx, digest, seat, grantRef, scope, request, skip) {
+  async function admit(tx, digest, seat, grantRef, scope, request, skip, cursor) {
     const value = await room.credential(tx, digest);
     const current = await room.active(tx, seat);
     const at = now();
@@ -267,29 +288,142 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     const count = stored?.window === window ? stored.count : 0;
     if (count >= requestsPerMinute) fail("E_RATE_LIMITED", 429);
     await tx.put("seat-rate:" + seat, { schema: RATE_SCHEMA, synthetic: true, ...room.here, seat, window, count: count + 1 });
+    // The cursor this request names must be the one this room bound to this bearer, purpose and position.
+    if (cursor && (await bound(tx, cursor, value, at)) !== cursor.modelCursor) rejectedCursor();
+    return { value, at };
   }
+  const PURPOSE = { a: "ack", p: "page" };
+  const macOf = (bearer, purpose, position, generation) => createHash("sha256")
+    .update(["ai-office.seat-cursor.v2", bearer, officeId, roomId, purpose, String(position), String(generation)].join("\n"),
+      "utf8").digest("base64url");
+  const tokenOf = (bearer, purpose, position, generation) =>
+    `syn-cur_${purpose[0]}${position}g${generation}_${macOf(bearer, purpose, position, generation)}`;
+  /** A named cursor, parsed without storage: purpose, position, generation, and whether this bearer made it. */
+  function parseCursor(bearer, token, purpose) {
+    const match = typeof token === "string" ? CURSOR.exec(token) : null;
+    if (!match || PURPOSE[match[1]] !== purpose) return { purpose, ok: false };
+    const position = Number(match[2]), generation = Number(match[3]);
+    const ok = Number.isSafeInteger(position) && Number.isSafeInteger(generation) &&
+      timingSafeEqual(Buffer.from(match[4]), Buffer.from(macOf(bearer, purpose, position, generation)));
+    return { purpose, position, generation, ok };
+  }
+  /**
+   * Unknown, altered, foreign, rotated, superseded and wrong-purpose cursors are indistinguishable. An
+   * expired one says so while it is still the slot's current generation; a fresh read from the last ACK
+   * then gives the position a new generation, and the expired token stays refused.
+   */
+  async function bound(tx, cursor, value, at) {
+    if (!cursor.ok) rejectedCursor();
+    const found = await room.slot(tx, value.seat, cursor.purpose, cursor.position);
+    if (!found || found.generation !== cursor.generation || found.grantRef !== value.grantRef ||
+      found.epoch !== value.epoch) rejectedCursor();
+    if (!(at < found.expiresAt)) fail("E_CURSOR_EXPIRED", 409);
+    return found.modelCursor;
+  }
+  /**
+   * In the same transaction as the read: replaces each task-model cursor with this bearer's gate cursor.
+   * A slot that is still live under this credential is handed out again unchanged, so its expiry never
+   * moves; otherwise the slot gets the next generation and a fresh lifetime of at most `cursorTtlMs`.
+   */
+  async function issueCursors(tx, bearer, value, at, wanted) {
+    const tokens = [];
+    for (const { purpose, modelCursor } of wanted) {
+      if (modelCursor === null) { tokens.push(null); continue; }
+      const own = await tx.get("cursor:" + modelCursor);
+      sound(exact(own, ["recipient", "position", "kind"]) && own.recipient === value.seat && own.kind === purpose &&
+        integer(own.position, 1));
+      const { position } = own;
+      const held = await room.slot(tx, value.seat, purpose, position);
+      if (held) sound(held.modelCursor === modelCursor);
+      let generation = held?.generation;
+      if (!(held && held.epoch === value.epoch && held.grantRef === value.grantRef && at < held.expiresAt)) {
+        generation = (held?.generation ?? 0) + 1;
+        sound(Number.isSafeInteger(generation));
+        await tx.put(`seat-cursor:${value.seat}:${purpose}:${position}`, { schema: CURSOR_SCHEMA, synthetic: true, ...room.here,
+          seat: value.seat, purpose, position, generation, grantRef: value.grantRef, epoch: value.epoch, modelCursor,
+          expiresAt: Math.min(at + cursorTtlMs, value.expiresAt) });
+      }
+      tokens.push(tokenOf(bearer, purpose, position, generation));
+    }
+    return tokens;
+  }
+  /** Gate cursors in, task-model cursors to the model, gate cursors out. */
+  const cursors = {
+    readInbox: {
+      field: "cursor",
+      named: (bearer, input) => input?.cursor === null ? null : parseCursor(bearer, input?.cursor, "page"),
+      out: page => [...page.items.map(item => ({ purpose: "ack", modelCursor: item.ackCursor })),
+        { purpose: "page", modelCursor: page.nextCursor }],
+      put: (page, tokens) => ({ ...page, items: page.items.map((item, i) => ({ ...item, ackCursor: tokens[i] })),
+        nextCursor: tokens.at(-1) }),
+    },
+    ackInbox: {
+      field: "ackCursor",
+      named: (bearer, input) => parseCursor(bearer, input?.ackCursor, "ack"),
+      out: ack => [{ purpose: "ack", modelCursor: ack.progressCursor }],
+      put: (ack, [token]) => ({ ...ack, progressCursor: token }),
+    },
+  };
 
-  // These fields are cursors the task model checks itself; every other string is scanned.
-  const CURSOR_FIELDS = { readInbox: ["cursor"], ackInbox: ["ackCursor"] };
   const operation = name => async (bearer, input) => {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
     if (typeof bearer !== "string" || !BEARER.test(bearer)) unauthenticated();
-    const digest = digestOf(bearer), scope = OPERATION_SCOPE[name], skip = CURSOR_FIELDS[name] ?? [];
-    // Names the seat and grant only. The decision is taken again below, under the room lock.
-    const found = await lookupStore.transaction(tx => room.credential(tx, digest));
+    const digest = digestOf(bearer), scope = OPERATION_SCOPE[name], rule = cursors[name];
+    // The cursor field is checked as a gate cursor; every other string is scanned for credential material.
+    const skip = rule ? [rule.field] : [];
+    // A plain copy first: nothing below reads the caller's object, so no getter or proxy trap runs.
+    let request, malformed = null;
+    try { request = jsonOnly(input); } catch (error) { malformed = error; }
+    // Names the seat, grant and task-model cursor only. The decision is taken again below, under the room lock.
+    const named = rule && !malformed ? rule.named(bearer, request) : null;
+    const found = await lookupStore.transaction(async tx => {
+      const value = await room.credential(tx, digest);
+      const held = value && named?.ok ? await room.slot(tx, value.seat, named.purpose, named.position) : undefined;
+      return value && { value, modelCursor: held?.modelCursor ?? null };
+    });
     if (!found) unauthenticated();
-    const { seat, grantRef } = found;
-    const request = jsonOnly(input);
+    if (malformed) throw malformed;
+    const { seat, grantRef } = found.value;
+    const cursor = named && { ...named, modelCursor: found.modelCursor };
+    // The model sees its own cursor in place of the gate's; a refused cursor never reaches it.
+    if (rule && cursor && object(request)) request[rule.field] = cursor.modelCursor ?? "";
     const guarded = scopeOptions => {
       const port = openStore(scopeOptions);
       return { transaction: work => port.transaction(async tx => {
-        await admit(tx, digest, seat, grantRef, scope, request, skip);
-        return work(tx);
+        const { value, at } = await admit(tx, digest, seat, grantRef, scope, request, skip, cursor);
+        const outcome = await work(tx);
+        if (!rule) return outcome;
+        // The task model's own transaction result: { result } or { rejected }.
+        sound(exact(outcome, ["result"]) || exact(outcome, ["rejected"]));
+        if (!outcome.result) return outcome;
+        return { result: rule.put(outcome.result, await issueCursors(tx, bearer, value, at, rule.out(outcome.result))) };
       }) };
     };
     const model = createRoomTaskService({ openStore: guarded, environment, officeId, roomId, now, limits, enabled });
     const result = await model[name]({ environment, officeId, roomId, grantRef, kind: "agent", seat }, request);
     return projections[name](result);
   };
-  return Object.freeze(Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])));
+  /**
+   * For a transport deciding whether to open or keep a session: the seat and scopes of a credential
+   * that is valid now, with a valid grant. It authorises nothing; every operation decides again.
+   */
+  async function inspect(bearer) {
+    if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
+    if (typeof bearer !== "string" || !BEARER.test(bearer)) unauthenticated();
+    const digest = digestOf(bearer);
+    return lookupStore.transaction(async tx => {
+      const value = await room.credential(tx, digest);
+      const current = value && await room.active(tx, value.seat);
+      const at = now();
+      if (!value || value.revoked || !(at < value.expiresAt) || current?.digest !== digest || current.epoch !== value.epoch) {
+        unauthenticated();
+      }
+      const grant = await tx.get("grant:" + value.grantRef);
+      if (!grant || grant.revoked || !(at < grant.expiresAt) || grant.kind !== "agent" || grant.seat !== value.seat) {
+        unauthenticated();
+      }
+      return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))) });
+    });
+  }
+  return Object.freeze({ ...Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])), inspect });
 }

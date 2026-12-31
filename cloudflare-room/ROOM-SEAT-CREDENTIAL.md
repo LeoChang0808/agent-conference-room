@@ -1,11 +1,11 @@
 # 逐席合成憑證與 grant gate（合成、預設關閉）
 
-`src/office-room-seat-credential.mjs`。Leo 於 2027-01-01 02:34（Asia/Taipei）核准的 S3 合成三席獨立範圍。只有 Test、`office-syn-*`／`room-syn-*`；沒有 Worker、route、runtime 模式、真憑證、provider 或通知。MCP 工具是下一片。
+`src/office-room-seat-credential.mjs`。Leo 於 2027-01-01 02:34（Asia/Taipei）核准的 S3 合成三席獨立範圍。只有 Test、`office-syn-*`／`room-syn-*`；沒有 Worker、新 route、runtime 模式、真憑證、provider 或通知。MCP 工具見 [PORTABLE-OFFICE-TASK-MCP.md](PORTABLE-OFFICE-TASK-MCP.md)。
 
 - `createSyntheticSeatCredentialIssuer(config)`：**只給測試 fixture**。`issue({ seat, grantRef, scopes, ttlMs })`、`revoke({ seat })`。
-- `createSeatCredentialTaskGate(config)`：`write`、`readTask`、`readEvent`、`readInbox`、`ackInbox`，各收 `(bearer, input)`。
+- `createSeatCredentialTaskGate(config)`：`write`、`readTask`、`readEvent`、`readInbox`、`ackInbox`，各收 `(bearer, input)`；另有 `inspect(bearer)` 給 transport 判斷能否開或沿用 session，不授權任何操作。
 
-`config` 為 `{ openStore, environment, officeId, roomId, now, enabled }`，gate 另需 `limits`（task model 全部限額）與 `requestsPerMinute`。
+`config` 為 `{ openStore, environment, officeId, roomId, now, enabled }`，gate 另需 `limits`（task model 全部限額）、`requestsPerMinute` 與 `cursorTtlMs`。
 
 ## Scope
 
@@ -28,9 +28,9 @@ scope 只決定能呼叫哪個操作。角色仍由 task model 決定：Dot 建�
 
 ## 拒絕憑證內容
 
-請求在交給 task model 之前，先複製成純 JSON（accessor、非一般 prototype、非有限數字一律 400 `E_INVALID_REQUEST`，不會執行 getter）。接著在操作交易內、房間鎖下掃描每個字串與 key（含 taskId、eventId 等 ID；只略過 `readInbox.cursor`、`ackInbox.ackCursor`，它們由 task model 自己驗證）。符合以下任一就回 400 `E_CREDENTIAL_CONTENT`，整個交易不提交：沒有事件、audit、rate 計數，也不回傳原值。
+請求在交給 task model 之前，先複製成純 JSON（accessor、非一般 prototype、非有限數字一律 400 `E_INVALID_REQUEST`，不會執行 getter）。接著在操作交易內、房間鎖下掃描每個字串與 key（含 taskId、eventId 等 ID；只略過 `readInbox.cursor`、`ackInbox.ackCursor`，它們必須是 gate cursor，另外驗證）。符合以下任一就回 400 `E_CREDENTIAL_CONTENT`，整個交易不提交：沒有事件、audit、rate 計數，也不回傳原值。
 
-- 含 `syn-seat_`、`grant-syn-`，或 task model cursor（`ack_`／`page_` 加 UUID），不分大小寫
+- 含 `syn-seat_`、`syn-cur_`、`grant-syn-`，或 task model cursor（`ack_`／`page_` 加 UUID），不分大小寫
 - 任何 43 字元的 base64url 片段，加上 `syn-seat_` 前綴後的 digest 在本房 index 裡（去掉前綴的 bearer 本體，也包括夾在較長字串中的）
 - 任何 64 字元的十六進位片段（不分大小寫）在本房 index 裡
 
@@ -53,9 +53,21 @@ scope 只決定能呼叫哪個操作。角色仍由 task model 決定：Dot 建�
 
 lookup 之後才撤銷、換發、過期或撤 grant，操作交易一樣拒絕（沒有 resolver-only TOCTOU）。
 
+## Inbox cursor
+
+gate 不把 task model 的 cursor 交出去，改發自己的 `syn-cur_<a|p><position>g<generation>_<mac>`：`a` 是 ack、`p` 是 page，position 是該席 inbox 位置，generation 是該格的世代，mac 是由 bearer、office、room、用途、位置與世代算出的 SHA-256。房間只存一格 `seat-cursor:<seat>:<ack|page>:<position>`，內容是世代、task model cursor、grantRef、憑證 epoch 與到期時間，不存 token。
+
+- 發 cursor 和讀取／ACK 在同一個交易，用同一次時鐘讀數；沒有第二個交易的空窗。
+- 同一憑證下，格子還沒到期時重讀會拿到同一個 cursor，到期時間不變；重讀不會延長壽命。
+- 格子到期、或憑證換發後再讀，該格世代加一、重新計時，發出新的 cursor；舊 token 的世代不再相符，永遠被拒，不會因重讀而復活。每席紀錄最多是 inbox 位置數的兩倍，世代只覆寫同一格。
+- 到期 = min(該世代首次發出時間 + `cursorTtlMs`, 憑證到期)，`cursorTtlMs` 最多 15 分鐘。
+- 使用時在操作交易內：mac 不符（別席、換發前、偽造）、用途不符、格子不存在、世代不符、epoch 或 grantRef 不符一律 403 `E_CURSOR_REJECTED`；仍是目前世代但已過期回 409 `E_CURSOR_EXPIRED`。都不寫入。撤銷後先回 401。
+- 讀 cursor 欄位之前，整個輸入先複製成純 JSON；getter 不會被執行。未知的 bearer 仍先回 401。
+- 過期或換發後以 `cursor: null` 重讀，從最後一次 ACK 之後開始，不跳過未 ACK 的項目。重送相同或較舊的 ACK 不前進。
+
 ## 有界的 fixture 值
 
-`requestsPerMinute` 1–60、`maxAuditEntries` 1–500、`ttlMs` 1–3,600,000，呼叫端必須明確給值，超過就 TypeError。這是合成 Test fixture，不代表正式政策。
+`requestsPerMinute` 1–60、`maxAuditEntries` 1–500、`ttlMs` 1–3,600,000、`cursorTtlMs` 1–900,000，呼叫端必須明確給值，超過就 TypeError。這是合成 Test fixture，不代表正式政策。
 
 ## 限制
 
@@ -64,12 +76,13 @@ lookup 之後才撤銷、換發、過期或撤 grant，操作交易一樣拒絕�
 - 只偵測原樣與大小寫變化的 digest、原樣的 bearer 本體；經過編碼（base64、URL 編碼、插入空白或零寬字元）的形式偵測不到。
 - 重送已提交的事件會回原結果，但仍要通過當下的憑證、scope、rate 與 grant 檢查；舊 attempt 的新寫入回 `E_STALE_ATTEMPT`。
 - lookup 多一次交易（多一次 room 鎖）。
-- 沒有清理過期憑證或 rate 紀錄。
+- 沒有清理過期憑證或 rate 紀錄；cursor 格子有上限（inbox 位置數的兩倍），但不清理。
+- 只偵測帶 `syn-cur_` 前綴的 gate cursor；去掉前綴的 mac 片段偵測不到（它只對產生它的那張憑證有效）。
 
 ## 測試
 
 ```sh
-node --test test/office-room-seat-credential.test.mjs               # 8，記憶體（restart 只重建 store）
+node --test test/office-room-seat-credential.test.mjs               # 9，記憶體（restart 只重建 store）
 ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
-  node --test test/office-room-seat-credential-pg.integration.mjs   # 10（含父測試），真 PostgreSQL、兩個 pool、immediate stop 重啟、雙 pool 撤銷鎖競態
+  node --test test/office-room-seat-credential-pg.integration.mjs   # 11（含父測試），真 PostgreSQL、兩個 pool、immediate stop 重啟、雙 pool 撤銷鎖競態
 ```

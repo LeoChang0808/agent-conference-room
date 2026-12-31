@@ -1,10 +1,11 @@
 // Loopback-only synthetic HTTP binding for the official Streamable HTTP SDK.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { isInitializeRequest, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { SCOPES } from "./core.mjs";
 import { createPortableMeetingMcp } from "./portable-meeting-mcp.mjs";
+import { createPortableOfficeTaskMcp } from "./portable-office-task-mcp.mjs";
 
 const PATH = "/mcp";
 const BODY_LIMIT = 64 * 1024;
@@ -15,6 +16,9 @@ const SESSION_MS = 5 * 60_000;
 const SESSION_ID = /^[a-f0-9-]{36}$/;
 const JSON_TYPE = /^application\/json(?:;\s*charset=utf-8)?$/i;
 const PUBLIC_ERROR = "Request denied or invalid state";
+// Only with the explicit officeTasks option: a synthetic seat credential, never passed to resolveContext.
+const SEAT_BEARER = /^Bearer (syn-seat_[A-Za-z0-9_-]{43})$/;
+const TOOL_ERROR = /^\{"code":"E_[A-Z_]+"(?:,"status":4[0-9]{2}(?:,"currentVersion":(?:0|[1-9][0-9]{0,15}))?)?\}$/;
 
 class HttpError extends Error {
   constructor(status) { super(PUBLIC_ERROR); this.status = status; }
@@ -75,12 +79,16 @@ function readBody(req, signal) {
  * No authorization data is passed to the SDK or derived from the session ID.
  */
 export function createPortableMeetingMcpHttp({
-  enabled = false, meeting, contexts, resolveContext, environment, officeId, roomPartition,
+  enabled = false, meeting, contexts, resolveContext, environment, officeId, roomPartition, officeTasks,
 } = {}) {
   if (enabled === true && (environment !== "test" || typeof officeId !== "string" ||
       typeof roomPartition !== "string" || typeof meeting?.agent !== "function" ||
       typeof contexts?.resolve !== "function" || typeof resolveContext !== "function")) {
     throw new TypeError("Fixed synthetic test scope, meeting and trusted resolver required");
+  }
+  // Opt-in, default absent: the seat gate of this same synthetic room. Without it nothing below changes.
+  if (officeTasks !== undefined && typeof officeTasks?.gate?.inspect !== "function") {
+    throw new TypeError("The office task tools need the seat gate of this room");
   }
 
   const sessions = new Map();
@@ -121,17 +129,28 @@ export function createPortableMeetingMcpHttp({
     }
     if (signal.aborted || closing) denied(408);
 
-    let context, principal;
-    try {
-      context = await resolveContext(credential, { signal });
-      principal = context && contexts.resolve(context);
-    } catch { denied(401); }
-    if (signal.aborted || closing) denied(408);
-    if (!principal) denied(401);
-    if (principal.kind !== "agent" || principal.environment !== environment ||
-        principal.officeId !== officeId || principal.roomId !== roomPartition ||
-        !principal.scopes.some(scope => SCOPES.includes(scope))) denied(403);
-    const scopes = SCOPES.filter(scope => principal.scopes.includes(scope)).join(" ");
+    let context, principal, scopes, build, seat;
+    const seatBearer = officeTasks && SEAT_BEARER.exec(credential)?.[1];
+    if (seatBearer) {
+      // Opens or keeps a session only; every tool call is decided again under the room lock.
+      try { seat = await officeTasks.gate.inspect(seatBearer); } catch { denied(401); }
+      if (signal.aborted || closing) denied(408);
+      context = "seat:" + createHash("sha256").update(seatBearer).digest("hex");
+      scopes = seat.scopes.join(" ");
+      build = () => createPortableOfficeTaskMcp({ gate: officeTasks.gate, bearer: seatBearer, scopes: [...seat.scopes] });
+    } else {
+      try {
+        context = await resolveContext(credential, { signal });
+        principal = context && contexts.resolve(context);
+      } catch { denied(401); }
+      if (signal.aborted || closing) denied(408);
+      if (!principal) denied(401);
+      if (principal.kind !== "agent" || principal.environment !== environment ||
+          principal.officeId !== officeId || principal.roomId !== roomPartition ||
+          !principal.scopes.some(scope => SCOPES.includes(scope))) denied(403);
+      scopes = SCOPES.filter(scope => principal.scopes.includes(scope)).join(" ");
+      build = () => createPortableMeetingMcp({ meeting, contexts, context, environment, officeId, roomPartition });
+    }
     const id = header(req, "mcp-session-id");
     const existing = id && SESSION_ID.test(id) ? sessions.get(id) : undefined;
     if (id !== undefined && (!existing || existing.context !== context || existing.scopes !== scopes ||
@@ -151,8 +170,9 @@ export function createPortableMeetingMcpHttp({
       const id = randomUUID();
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => id,
         enableJsonResponse: true, keepAliveMs: 0, maxRequestBodySize: BODY_LIMIT });
-      const server = createPortableMeetingMcp({ meeting, contexts, context, environment, officeId, roomPartition });
-      session = { id, server, transport, context, scopes, expires: performance.now() + SESSION_MS, busy: true };
+      const server = build();
+      session = { id, server, transport, context, scopes, seat: Boolean(seatBearer), expires: performance.now() + SESSION_MS,
+        busy: true };
       sessions.set(id, session);
     }
     session.busy = true;
@@ -172,7 +192,14 @@ export function createPortableMeetingMcpHttp({
         result = await response.json();
         // SDK validation messages may include caller-controlled arguments.
         if (result.error) result.error = { code: result.error.code, message: PUBLIC_ERROR };
-        if (result.result?.isError) result.result = { isError: true, content: [{ type: "text", text: PUBLIC_ERROR }] };
+        // A seat tool may return its own fixed error code; anything else is replaced.
+        const fixed = session.seat && result.result?.content?.length === 1 && result.result.content[0].type === "text" &&
+          TOOL_ERROR.test(result.result.content[0].text);
+        if (result.result?.isError && !fixed) {
+          result.result = { isError: true, content: [{ type: "text", text: PUBLIC_ERROR }] };
+        } else if (result.result?.isError) {
+          result.result = { isError: true, content: [{ type: "text", text: result.result.content[0].text }] };
+        }
       }
       if (signal.aborted) denied(408);
       if (!existing && sessionHeader !== session.id) denied(400);
