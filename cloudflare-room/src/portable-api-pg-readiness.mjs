@@ -49,33 +49,46 @@ export function createPortablePgReadinessProbe({ pool } = {}) {
 
   return async function probeReadiness({ signal } = {}) {
     if (signal?.aborted) return false;
-    let client, transaction = false, destroy = false;
+    let client, destroy = false, abort;
     const disconnected = () => { destroy = true; };
     try {
       client = await pool.connect();
       client.on?.("error", disconnected);
       if (signal?.aborted) return false;
-      await client.query("BEGIN READ ONLY");
-      transaction = true;
-      await client.query("SET LOCAL statement_timeout = '200ms'");
-      if (signal?.aborted) return false;
-      const result = await client.query(SCHEMA_READY);
-      await client.query("ROLLBACK");
-      transaction = false;
-      return !destroy && !signal?.aborted && result.rows[0]?.ready === "true";
+
+      // A late query rejection is still observed after abort wins the race.
+      // Check before every statement so a late reply cannot start more work.
+      const query = sql => {
+        signal?.throwIfAborted();
+        return client.query(sql);
+      };
+      const check = async () => {
+        await query("BEGIN READ ONLY");
+        await query("SET LOCAL statement_timeout = '200ms'");
+        const result = await query(SCHEMA_READY);
+        await query("ROLLBACK");
+        return !destroy && !signal?.aborted && result.rows[0]?.ready === "true";
+      };
+      if (!signal) return await check();
+      const cancelled = new Promise(resolve => {
+        abort = () => {
+          destroy = true;
+          resolve(false);
+        };
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      return await Promise.race([cancelled, check()]);
     } catch {
       destroy = true;
       return false;
     } finally {
+      if (abort) signal.removeEventListener("abort", abort);
       if (client) {
-        try {
-          if (transaction && !destroy) await client.query("ROLLBACK");
-        } catch {
-          destroy = true;
-        } finally {
-          client.off?.("error", disconnected);
-          client.release(destroy);
-        }
+        // Destroy closes an unfinished transaction. Keep the listener on that
+        // discarded client so teardown errors cannot become uncaught events.
+        const discard = destroy;
+        try { client.release(discard); }
+        finally { if (!discard) client.off?.("error", disconnected); }
       }
     }
   };

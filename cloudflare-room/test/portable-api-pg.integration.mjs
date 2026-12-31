@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createPgRoomStoragePort } from "../src/office-room-storage-pg.mjs";
 import { createPortableApiServer } from "../src/portable-api-server.mjs";
 import { createPortablePgReadinessProbe } from "../src/portable-api-pg-readiness.mjs";
 import { createOfficeRoomAuthTaskPgFixture, createOfficeRoomTaskPgFixture, createSyntheticRoomContextSource }
@@ -209,4 +211,78 @@ test("portable HTTP over private PostgreSQL", async t => {
       assert.deepEqual(event, { status: 200, body: savedReport.event });
     }
   });
+  await t.test("immediate stop during pending transaction and readiness queries releases both checkouts", async () => {
+    const before = await snapshot();
+    const released = [];
+    const transactionPool = track(cluster.pool(1)), readinessPool = track(cluster.pool(1));
+    function observed(pool, label, matches) {
+      return { async connect() {
+        const client = await pool.connect();
+        return {
+          on: (...args) => client.on(...args),
+          off: (...args) => client.off(...args),
+          release(destroy) {
+            released.push([label, destroy]);
+            client.release(destroy);
+          },
+          query(sql, values) {
+            if (matches(sql)) return client.query(`SELECT pg_sleep(5) /* synthetic-outage-${label} */`);
+            // Only the fault query gets a longer test budget so the observer can see it.
+            if (label === "probe" && sql.startsWith("SET LOCAL statement_timeout")) {
+              return client.query("SET LOCAL statement_timeout = '5s'");
+            }
+            return client.query(sql, values);
+          },
+        };
+      } };
+    }
+
+    const port = createPgRoomStoragePort(options(observed(transactionPool, "write", sql => sql.startsWith("SELECT value::text"))));
+    const probe = createPortablePgReadinessProbe({ pool: observed(readinessPool, "probe", sql => sql.startsWith("\nWITH relations")) });
+    const transaction = port.transaction(async tx => {
+      await tx.put("seq", 999);
+      await tx.get("seq");
+    });
+    const readiness = probe();
+    const outcomes = Promise.allSettled([transaction, readiness]);
+    let stopped = false;
+    try {
+      const deadline = performance.now() + 2000;
+      let active = 0;
+      do {
+        const { rows } = await query(pair[0], `SELECT count(*)::text AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND state = 'active' AND wait_event = 'PgSleep'
+            AND query IN ('SELECT pg_sleep(5) /* synthetic-outage-write */',
+                          'SELECT pg_sleep(5) /* synthetic-outage-probe */')`);
+        active = Number(rows[0].n);
+        if (active === 2) break;
+        await delay(10);
+      } while (performance.now() < deadline);
+      assert.equal(active, 2, "Both checked-out clients must be waiting inside PostgreSQL before the stop");
+      cluster.stop();
+      stopped = true;
+      const [writeResult, probeResult] = await outcomes;
+      assert.equal(writeResult.status, "rejected");
+      assert.deepEqual(probeResult, { status: "fulfilled", value: false });
+      assert.deepEqual(released.sort(), [["probe", true], ["write", true]]);
+      assert.deepEqual(await call(origins[0], "/readyz"), unavailable);
+    } finally {
+      await outcomes;
+      if (stopped) cluster.start();
+    }
+
+    assert.equal(await createPortablePgReadinessProbe({ pool: readinessPool })(), true);
+    const recovered = createPgRoomStoragePort(options(transactionPool));
+    assert.equal(await recovered.transaction(tx => tx.get("seq")), 4);
+    assert.deepEqual(await snapshot(), before);
+    const replay = await call(origins[0], "/v1/tasks/write", created, "dot-after");
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.event.seq, 1);
+    assert.deepEqual(await call(origins[1], "/v1/tasks/write", created, "dot-after"), replay);
+    assert.deepEqual(await snapshot(), before);
+    const { rows } = await query(pair[0], `SELECT count(*)::text AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND state LIKE 'idle in transaction%'`);
+    assert.equal(rows[0].n, "0");
+  });
+
 });

@@ -113,8 +113,11 @@ function roomBackend(pool, scope) {
         if (committed.command !== "COMMIT") throw failure("E_NOT_COMMITTED");
         return result;
       } finally {
-        client.off?.("error", lost);
-        client.release(destroy);
+        // pg removes its pool error listener while destroying a checkout. Keep
+        // this guard for the discarded client's lifetime, including late socket events.
+        const discard = destroy;
+        try { client.release(discard); }
+        finally { if (!discard) client.off?.("error", lost); }
       }
     },
   };
