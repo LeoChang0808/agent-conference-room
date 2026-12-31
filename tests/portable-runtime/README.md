@@ -138,13 +138,13 @@ docker logs ai-office-login-test   # 等到出現 synthetic_account_login_ready
 
 Account server 仍只綁容器內的 `127.0.0.1:8787`，Host 必須剛好是 `127.0.0.1:8787`、Origin 必須剛好是 `http://127.0.0.1:8787`；容器內另有一個只轉送位元組的 relay，從容器自己的網路介面接到同一個 port，不讀、不改、不記錄內容。用 `localhost` 開會因 Host 不符被拒，請一律用 `127.0.0.1`。
 
-### 選用：合成 Email OTP 登入（預設關閉，Patch A 接受前不要使用）
+### 選用：合成 Email OTP 登入（預設關閉）
 
 同一個 `preview` image，改用 `--synthetic --account-login --email-login`（互動）或 `--synthetic --smoke --account-login --email-login`（network-none smoke，不寄信）；其他模式都不開 Email。Email 模式接上 Google／Email 共用 login admission（單一程序時鐘，無多主機偏移保證）。
 除了上面的 Google 合成登入，另掛 `/auth/email/test-login`：只接受 `pending-person@account-runtime.invalid`，
-寄送是明確標示的**假**「合成 Test 信箱」（process 記憶體、只給同一瀏覽器與 prior session、一次、60 秒），不寄出任何 Email。
+寄送是明確標示的**假**「合成 Test 信箱」（process 記憶體、只給同一仍有效的簽名瀏覽器與 prior session、一次、60 秒），不寄出任何 Email。
 登入後是新的 pending 帳號：工作區 403、Office snapshot 未知，不會成為 owner。兩種登入共用同一個簽章瀏覽器 cookie；
-跨方法 admission 尚未共用（Patch A）。日誌另有 `synthetic_email_login_ready`。這個模式未在 Docker 內實測。
+Google／Email 共用 PostgreSQL admission gate 與交易鎖；原有各方法限流仍保留。日誌另有 `synthetic_email_login_ready`。2026-12-31 已在隔離 Docker network-none smoke 實測（pending 403、owner denial、logout）；互動瀏覽器驗收仍待完成。
 
 Chrome：`docker run ... ai-office-portable-preview-test:local --synthetic --account-login --email-login`（其他參數同上），開
 `http://127.0.0.1:8787/auth/email/test-login`，輸入上面的地址→「寄送驗證碼（合成）」→「開啟合成 Test 信箱」→
