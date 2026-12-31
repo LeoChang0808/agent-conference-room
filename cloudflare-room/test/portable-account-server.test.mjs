@@ -1,0 +1,258 @@
+// The HTTP adapter over real loopback with the services on in-memory tables.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect } from "node:net";
+import { networkInterfaces } from "node:os";
+import test from "node:test";
+import { createAccountLogout } from "../src/office-account-logout.mjs";
+import { createAccountReadRepository } from "../src/office-account-read.mjs";
+import { createAccountSessionRefresh } from "../src/office-account-refresh.mjs";
+import { createPortableAccountServer } from "../src/portable-account-server.mjs";
+import { IDLE_MS } from "../src/account-workspace-read.mjs";
+import { NOW } from "./contracts/account-read-cases.mjs";
+import { FETCH, OK, SCOPE, call, csrf, get, logout, seedHttp, token, tokenHash, unintended } from "./support/account-http.mjs";
+import { memoryLogoutDriver } from "./support/account-logout-memory.mjs";
+import { memoryRefreshDriver } from "./support/account-refresh-memory.mjs";
+
+async function world(overrides = {}) {
+  const base = memoryRefreshDriver();
+  const refreshStore = base.store();
+  const driver = memoryLogoutDriver(base);
+  await seedHttp(driver);
+  const common = { environment: "test", now: () => NOW, enabled: true };
+  const services = {
+    reader: createAccountReadRepository({ source: driver.source(), ...common }),
+    refresher: createAccountSessionRefresh({ store: refreshStore, ...common }),
+    logouter: createAccountLogout({ store: driver.store(), ...common }),
+  };
+  const server = createPortableAccountServer({ enabled: true, scope: SCOPE, ...services, ...overrides });
+  const origin = await server.start();
+  return { driver, server, origin, services };
+}
+async function using(overrides, run) {
+  const w = await world(overrides);
+  try { await run(w); } finally { await w.server.close(); }
+}
+const idle = async (driver, name) => (await driver.session(tokenHash(name))).idle_expires_at;
+const revoked = async (driver, name) => (await driver.session(tokenHash(name))).revoked_at;
+
+test("off by default: every route is 404 and no service is needed or called", async () => {
+  for (const enabled of [undefined, false, "true", 1]) {
+    const server = createPortableAccountServer({ enabled });
+    const origin = await server.start();
+    assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    for (const answer of [await get(origin, "one"), await logout(origin, "one")]) {
+      assert.deepEqual([answer.status, answer.body, answer.cookies], [404, { error: "not_found" }, []]);
+    }
+    await server.close();
+    await assert.rejects(get(origin, "one"));
+  }
+  for (const change of [{ scope: undefined }, { scope: { officeId: "office-a", roomId: "" } }, { reader: {} },
+    { requestTimeoutMs: 0 }]) {
+    assert.throws(() => createPortableAccountServer({ enabled: true, scope: SCOPE, reader: { readSession() {} },
+      refresher: { readWorkspaceAndRefresh() {} }, logouter: { logout() {} }, ...change }), TypeError);
+  }
+});
+
+test("a malformed cookie or CSRF value reaches no service", async () => {
+  const reached = () => assert.fail("A service was called");
+  await using({ reader: { readSession: reached }, refresher: { readWorkspaceAndRefresh: reached },
+    logouter: { logout: reached } }, async ({ origin }) => {
+    const cookie = "__Host-office-account-test=";
+    for (const value of ["", "short", token("one") + "x", token("one").slice(1), "!".repeat(43)]) {
+      assert.equal((await get(origin, null, { headers: { cookie: cookie + value } })).status, 401, value);
+    }
+    for (const proof of ["", "short", csrf("one") + "x", "!".repeat(43)]) {
+      assert.equal((await logout(origin, "nobody", { proof })).status, 403, proof);
+    }
+  });
+});
+
+test("only the IPv4 loopback address listens", () => using({}, async ({ origin }) => {
+  const others = Object.values(networkInterfaces()).flat()
+    .filter(address => address.family === "IPv4" && !address.internal).map(address => address.address);
+  for (const host of ["::1", ...others]) {
+    const socket = connect({ host, port: Number(new URL(origin).port) });
+    try {
+      await assert.rejects(once(socket, "connect"), undefined, host);
+    } finally {
+      socket.destroy();
+    }
+  }
+}));
+
+test("an approved session reads its room and is extended; the account is never taken from the request", () =>
+  using({}, async ({ driver, origin }) => {
+    const answer = await get(origin, "one", { headers: { origin } });
+    assert.deepEqual([answer.status, answer.body, answer.cookies], [200, OK, []]);
+    assert.equal(answer.headers["cache-control"], "no-store");
+    assert.equal(await idle(driver, "one"), NOW + IDLE_MS);
+    assert.equal((await get(origin, "two", { path: "/api/workspace?officeId=office-a&roomId=room-a" })).status, 200);
+    const forged = await get(origin, "other", { headers: { "x-account-id": "viewer", "x-account": "viewer" } });
+    assert.deepEqual([forged.status, forged.body], [403, { error: "forbidden" }]);
+    assert.equal(await idle(driver, "other"), NOW + 1000);
+  }));
+
+test("another room, a repeated or extra parameter or another spelling is forbidden and writes nothing", () =>
+  using({}, async ({ driver, origin }) => {
+    const before = await driver.dump();
+    for (const query of ["officeId=office-b&roomId=room-b", "officeId=office-a", "roomId=room-a",
+      "officeId=office-a&roomId=room-a&roomId=room-a", "roomId=room-a&officeId=office-a",
+      "officeId=office-a&roomId=room-a&accountId=viewer", "officeId=office%2Da&roomId=room-a", ""]) {
+      assert.equal((await get(origin, "one", { path: "/api/workspace?" + query })).status, 403, query);
+      assert.equal((await get(origin, "nobody", { path: "/api/workspace?" + query })).status, 401, query);
+    }
+    assert.deepEqual(await driver.dump(), before);
+  }));
+
+test("host, origin, path, method, body and cookie are exact", () => using({}, async ({ driver, origin }) => {
+  const before = await driver.dump();
+  const port = new URL(origin).port;
+  const cookie = "__Host-office-account-test=" + token("one");
+  const cases = [
+    [403, "/api/workspace", { as: "one", headers: { host: "localhost:" + port } }],
+    [403, "/api/workspace", { as: "one", headers: { host: "127.0.0.1" } }],
+    [403, "/api/workspace", { as: "one", headers: { origin: "http://evil.invalid" } }],
+    [403, "/api/workspace", { as: "one", headers: { origin: "null" } }],
+    [404, "/api/workspace/", { as: "one" }], [404, "/API/workspace", { as: "one" }], [404, "/", { as: "one" }],
+    [404, "/auth/logout?x=1", { method: "POST", as: "one" }],
+    [405, "/api/workspace", { method: "POST", as: "one" }], [405, "/auth/logout", { as: "one" }],
+    [400, "/api/workspace", { as: "one", headers: { "content-length": "2" }, body: "{}" }],
+    [401, "/api/workspace", {}],
+    [401, "/api/workspace", { headers: { cookie: cookie + "; " + cookie } }],
+    [401, "/api/workspace", { headers: { cookie: cookie + "x" } }],
+    [401, "/api/workspace", { headers: { cookie: "other=" + token("one") } }],
+    [401, "/api/workspace", { headers: { cookie: cookie.slice(0, -1) } }],
+  ];
+  for (const [status, path, options] of cases) {
+    const answer = await call(origin, path, { ...options, headers: { origin, ...options.headers } });
+    assert.deepEqual([answer.status, answer.cookies], [status, []], path + JSON.stringify(options));
+  }
+  assert.deepEqual(await driver.dump(), before);
+  assert.equal((await call(origin, "/api/workspace", { headers: { origin, cookie: "a=1; " + cookie + " ; b=2" } })).status, 200);
+}));
+
+test("an unintended request with a valid cookie calls no service and extends nothing", async () => {
+  let calls = 0;
+  const w = await world();
+  await w.server.close();
+  const counted = (service, method) => ({ [method]: input => { calls++; return service[method](input); } });
+  const server = createPortableAccountServer({ enabled: true, scope: SCOPE,
+    reader: counted(w.services.reader, "readSession"),
+    refresher: counted(w.services.refresher, "readWorkspaceAndRefresh"),
+    logouter: counted(w.services.logouter, "logout") });
+  const origin = await server.start();
+  try {
+    const before = await w.driver.dump();
+    for (const headers of unintended(origin)) {
+      const read = await call(origin, "/api/workspace", { as: "one", headers });
+      assert.deepEqual([read.status, read.body, read.cookies], [403, { error: "forbidden" }, []], JSON.stringify(headers));
+      const end = await call(origin, "/auth/logout", { method: "POST", as: "one",
+        headers: { "x-account-csrf": csrf("one"), ...headers } });
+      // A POST with the Origin and no metadata is the programmatic client.
+      assert.deepEqual([end.status, end.cookies], [403, []], JSON.stringify(headers));
+    }
+    assert.equal((await call(origin, "/api/workspace", { as: "one", headers: { ...FETCH,
+      origin: "http://evil.invalid" } })).status, 403);
+    assert.equal(calls, 0);
+    assert.deepEqual(await w.driver.dump(), before);
+    // The same session, asked for on purpose: a browser's same-origin fetch.
+    const answer = await call(origin, "/api/workspace", { as: "one", headers: FETCH });
+    assert.deepEqual([answer.status, answer.body], [200, OK]);
+    assert.equal(await idle(w.driver, "one"), NOW + IDLE_MS);
+    for (const [name, headers] of [["two", { ...FETCH, "sec-fetch-mode": "same-origin", origin }],
+      ["two", { origin }]]) {
+      assert.equal((await call(origin, "/api/workspace", { as: name, headers })).status, 200);
+    }
+    // Logout still needs the Origin and the proof, metadata or not.
+    for (const headers of [{ ...FETCH, "x-account-csrf": csrf("one") }, { ...FETCH, origin }]) {
+      assert.equal((await call(origin, "/auth/logout", { method: "POST", as: "one", headers })).status, 403);
+    }
+    assert.equal((await logout(origin, "one", { headers: FETCH })).status, 204);
+  } finally {
+    await server.close();
+  }
+});
+
+test("active requests and connections are bounded", async () => {
+  for (const change of [{ maxActive: 0 }, { maxActive: 257 }, { maxConnections: 0 }, { maxConnections: 1.5 }]) {
+    assert.throws(() => createPortableAccountServer({ ...change }), TypeError);
+  }
+  let release, calls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  await using({ reader: { readSession: () => { calls++; return gate; } }, maxActive: 2, requestTimeoutMs: 80 },
+    async ({ origin }) => {
+      const held = [get(origin, "one"), get(origin, "one")];
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal((await get(origin, "two")).status, 503);
+      assert.deepEqual((await Promise.all(held)).map(answer => answer.status), [503, 503]);
+      // Answered, but the work has not settled: still counted.
+      assert.equal((await get(origin, "two")).status, 503);
+      assert.equal(calls, 2);
+      release(null);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal((await get(origin, "two")).status, 401);
+    });
+  await using({ maxConnections: 1 }, async ({ origin }) => {
+    const socket = connect({ host: "127.0.0.1", port: Number(new URL(origin).port) });
+    socket.on("error", () => {});
+    try {
+      await once(socket, "connect");
+      await assert.rejects(get(origin, "one"));
+    } finally {
+      socket.destroy();
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await get(origin, "one")).status, 200);
+  });
+});
+
+test("logout needs the exact Origin and CSRF proof, and clears cookies only when done", () =>
+  using({}, async ({ driver, origin }) => {
+    for (const [status, options] of [[403, { proof: csrf("two") }], [403, { proof: "short" }], [403, { proof: "" }],
+      [403, { headers: { origin: "http://127.0.0.1:1" } }]]) {
+      const answer = await logout(origin, "one", options);
+      assert.deepEqual([answer.status, answer.cookies], [status, []]);
+    }
+    const noOrigin = await call(origin, "/auth/logout", { method: "POST", as: "one", headers: { "x-account-csrf": csrf("one") } });
+    assert.deepEqual([noOrigin.status, noOrigin.cookies], [403, []]);
+    assert.equal(await revoked(driver, "one"), null);
+    const done = await logout(origin, "one");
+    assert.deepEqual([done.status, done.text], [204, ""]);
+    assert.deepEqual(done.cookies, [
+      "__Host-office-account-test=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+      "__Host-office-csrf-test=; Path=/; Max-Age=0; Secure; SameSite=Lax"]);
+    assert.equal(await revoked(driver, "one"), NOW);
+    for (const answer of [await get(origin, "one"), await logout(origin, "one")]) {
+      assert.deepEqual([answer.status, answer.cookies], [401, []]);
+    }
+    assert.deepEqual([(await get(origin, "two")).status, await revoked(driver, "two")], [200, null]);
+  }));
+
+test("an unknown, failed or slow outcome is 503 with no cookie change and nothing revealed", async () => {
+  const secret = () => Promise.reject(new Error("password=synthetic " + tokenHash("one") + " office-a"));
+  const hang = () => new Promise(() => {});
+  for (const broken of [secret, hang, async () => undefined, async () => ({ status: "surprise" })]) {
+    await using({ logouter: { logout: broken }, refresher: { readWorkspaceAndRefresh: broken }, requestTimeoutMs: 100 },
+      async ({ origin }) => {
+        for (const answer of [await get(origin, "one"), await logout(origin, "one")]) {
+          assert.deepEqual([answer.status, answer.body, answer.cookies], [503, { error: "unavailable" }, []]);
+        }
+      });
+  }
+  await using({ reader: { readSession: secret } }, async ({ origin }) => {
+    assert.equal((await logout(origin, "one")).text, '{"error":"unavailable"}');
+  });
+});
+
+test("a request given up does not start the write", () => {
+  let release, calls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  return using({ reader: { readSession: () => gate }, logouter: { logout: async () => { calls++; return {}; } },
+    requestTimeoutMs: 50 }, async ({ origin }) => {
+    assert.equal((await logout(origin, "one")).status, 503);
+    release({ accountId: "viewer" });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(calls, 0);
+  });
+});

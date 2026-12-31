@@ -1,8 +1,7 @@
 // Test only: the in-memory account tables with one logout transaction at a time.
 import { memoryRefreshDriver } from "./account-refresh-memory.mjs";
 
-export function memoryLogoutDriver() {
-  const driver = memoryRefreshDriver();
+export function memoryLogoutDriver(driver = memoryRefreshDriver()) {
   let tail = Promise.resolve();
   return Object.assign(driver, {
     store: () => ({
