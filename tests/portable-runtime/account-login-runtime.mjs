@@ -24,7 +24,7 @@ const loginOrigin = "https://account-runtime.invalid";
 const subject = "synthetic-runtime-owner";
 const title = "Synthetic owner workspace";
 
-export async function createAccountLoginRuntime({ pool, sceneSvg, signal }) {
+export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0 }) {
   signal?.throwIfAborted();
   const client = await pool.connect();
   try {
@@ -77,6 +77,7 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal }) {
   const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId });
   const server = createPortableAccountServer({
     enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
+    listenPort,
     reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
     refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
     logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),

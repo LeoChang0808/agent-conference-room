@@ -129,7 +129,12 @@ function sameOriginNavigation(headers) {
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
-  googleLogin, syntheticProvider, loginOrigin, ownerSnapshot } = {}) {
+  googleLogin, syntheticProvider, loginOrigin, ownerSnapshot, listenPort = 0 } = {}) {
+  // Still only 127.0.0.1. A fixed port lets a container publish the same number
+  // on the host's loopback, so the browser's Host is exactly this server's.
+  if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
+    throw new TypeError("The listen port must be 0 or 1024 to 65535");
+  }
   const on = enabled === true;
   // The synthetic login is mounted only with all three, and the login state core's own origin.
   const loginOn = on && googleLogin !== undefined;
@@ -437,7 +442,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
           officeCsp = OFFICE_PREVIEW_CSP;
         }
         const listening = once(server, "listening");
-        server.listen(0, "127.0.0.1");
+        server.listen(listenPort, "127.0.0.1");
         await listening;
         origin = `http://127.0.0.1:${server.address().port}`;
         return origin;

@@ -47,3 +47,16 @@
 !cloudflare-room/src/account-workspace-read.mjs
 !cloudflare-room/src/portable-account-server.mjs
 !cloudflare-room/src/account-ui.mjs
+!cloudflare-room/schema/office-account-signin-postgres.sql
+!cloudflare-room/schema/office-account-oidc-postgres.sql
+!cloudflare-room/src/account-email-otp.mjs
+!cloudflare-room/src/account-login-admission.mjs
+!cloudflare-room/src/office-account-meeting-read-pg.mjs
+!cloudflare-room/src/office-account-oidc-pg.mjs
+!cloudflare-room/src/office-account-oidc.mjs
+!cloudflare-room/src/office-account-signin-pg.mjs
+!cloudflare-room/src/office-account-signin.mjs
+!cloudflare-room/src/portable-google-login.mjs
+!cloudflare-room/src/portable-google-synthetic-provider.mjs
+!tests/portable-runtime/account-login-runtime.mjs
+!tests/portable-runtime/account-login.mjs

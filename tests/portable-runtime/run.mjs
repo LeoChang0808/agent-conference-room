@@ -17,6 +17,8 @@ const ORIGIN_FILE = "/tmp/ai-office-runtime.origin";
 const MCP_FILE = "/tmp/ai-office-runtime.mcp";
 const PG_BIN = "/usr/lib/postgresql/17/bin";
 const DB = "office_synthetic_test";
+// The one port the explicit login mode serves on, published only on the host's 127.0.0.1.
+const ACCOUNT_LOGIN_PORT = 8787;
 const command = promisify(execFile);
 const postgres = (program, args) => command(join(PG_BIN, program), args, {
   env: { PATH: "/usr/bin:/bin", LANG: "C" },
@@ -65,11 +67,11 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled) {
+async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled, accountLoginEnabled = false) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
-  let notification, reportHint, notificationTimer;
+  let notification, reportHint, notificationTimer, accountLogin, accountLoginOrigin, accountRelay;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -97,7 +99,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
   }
 
   try {
-    const preRenderedScene = previewEnabled || accountShellEnabled
+    const preRenderedScene = previewEnabled || accountShellEnabled || accountLoginEnabled
       ? await readFile(new URL("./scene.svg", import.meta.url), "utf8") : undefined;
     const startPostgres = () => {
       startAttempted = true;
@@ -174,6 +176,21 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
       await writeFile(MCP_FILE, mcpUrl, { flag: "wx", mode: 0o600 });
       mcpWritten = true;
     }
+    if (accountLoginEnabled) {
+      const { createAccountLoginRuntime } = await import("./account-login-runtime.mjs");
+      // The smoke stays on an ephemeral loopback port; only the explicit mode takes the fixed one.
+      accountLogin = await createAccountLoginRuntime({ pool: pool(DB, 4), sceneSvg: preRenderedScene, signal: stop.signal,
+        listenPort: smokeEnabled ? 0 : ACCOUNT_LOGIN_PORT });
+      accountLoginOrigin = await accountLogin.start();
+      checkStopping();
+      if (!smokeEnabled) {
+        const { containerAddress, loopbackRelay } = await import("./account-login.mjs");
+        const address = containerAddress();
+        if (!address) throw new Error("No container interface to publish");
+        accountRelay = await loopbackRelay({ address, port: ACCOUNT_LOGIN_PORT });
+        console.log("synthetic_account_login_ready");
+      }
+    }
     if (previewEnabled) {
       const { createRuntimeOfficePreview } = await import("./office-preview.mjs");
       const { createRuntimeQuotaFixture, assertRuntimeQuota: checkQuota } = await import("./quota-preview.mjs");
@@ -221,6 +238,12 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
       if (mcpCredentialEnabled) console.log("synthetic_mcp_credential_revoked");
+      if (accountLoginEnabled) {
+        const { smokeAccountLogin } = await import("./account-login.mjs");
+        await smokeAccountLogin({ runtime: accountLogin, origin: accountLoginOrigin, signal: stop.signal });
+        checkStopping();
+        console.log("synthetic_account_login_workspace_office_logout");
+      }
       if (accountShellEnabled) {
         const { smokeAccountShell } = await import("./account-shell.mjs");
         await smokeAccountShell({ pool: pool(DB, 2), sceneSvg: preRenderedScene, signal: stop.signal });
@@ -289,6 +312,8 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
     }
     if (originWritten) await cleanup(() => rm(ORIGIN_FILE));
     if (mcpWritten) await cleanup(() => rm(MCP_FILE));
+    if (accountRelay) await cleanup(() => accountRelay.close());
+    if (accountLogin) await cleanup(() => accountLogin.close());
     if (preview) await cleanup(() => preview.close());
     if (meeting) await cleanup(() => meeting.close());
     const workerStopped = !runtime || await cleanup(() => runtime.stop());
@@ -315,8 +340,8 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell", "--synthetic --smoke --account-login", "--synthetic --account-login"].includes(args)) {
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"), args.endsWith("--account-login"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;

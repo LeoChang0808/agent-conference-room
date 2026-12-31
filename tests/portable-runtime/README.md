@@ -104,3 +104,59 @@ docker run --rm --pull never --network none --read-only --init \
 ```
 
 走完既有 task/MCP smoke 後，程式在同一個一次性 PostgreSQL 初始化獨立的 `account_synthetic` schema。另一個容器內 loopback listener 在同一 origin 提供 `/` 和 `/account`。驗證匿名工作區與 snapshot 都回 401；用程序記憶體中的合成 cookie 讀工作區、驗證缺少 CSRF 時登出被拒，再驗證合規登出會撤銷 session。帶合成 cookie 的 snapshot 仍回 401。資料庫只寫 session 和 CSRF digest，原值只由 smoke HTTP client 使用。沒有瀏覽器發放入口。預期日誌包含 `synthetic_account_shell_read_logout` 與 `runtime_stopped`，退出碼 0。這個模式不啟動獨立的 Office 資料預覽或登入流程。
+
+## 選用：明確的合成 owner 登入（Chrome 驗收）
+
+沿用同一個 `preview` target（建置步驟同上，需要預渲染場景）。這個模式在同一個一次性 PostgreSQL 建立 `account_synthetic`，種一個固定的合成 owner（subject `synthetic-runtime-owner`）與它的一間房間和一場合成會議。登入走 `/auth/google/test-login` 的合成 Test 登入：server 端的合成 provider、固定 subject、沒有網路、沒有憑證、沒有真 Google。沒有 pending-account 政策，所以只有這個已種好的 owner 能登入。原本的模式都不變。
+
+先跑無網路 smoke（login → workspace → Office snapshot → logout，全在容器內 loopback）：
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-preview-test:local --synthetic --smoke --account-login
+```
+
+預期依序出現 `runtime_synthetic_ready`、`synthetic_smoke_ready`、`synthetic_mcp_meeting_9_of_9`、`synthetic_account_login_workspace_office_logout`、`runtime_stopped`，退出碼 0。
+
+### 給本機 Chrome 的互動模式
+
+只在 host 的 `127.0.0.1:8787` 發布，沒有 PG port。用一個關閉 NAT 的專用 bridge 網路，以減少外連。合成 provider 不呼叫外部服務；不要視關閉 NAT 為完整 egress 防火牆。Docker Desktop 29.10.2 實測 --internal 網路無法發布此 host port，故下例僅發布 loopback，並且不掛載任何實際資料或憑證：
+
+```sh
+docker network create --driver bridge -o com.docker.network.bridge.enable_ip_masquerade=false ai-office-login-test
+docker run -d --name ai-office-login-test --pull never --network ai-office-login-test -p 127.0.0.1:8787:8787 \
+  --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-preview-test:local --synthetic --account-login
+docker logs ai-office-login-test   # 等到出現 synthetic_account_login_ready
+```
+
+Account server 仍只綁容器內的 `127.0.0.1:8787`，Host 必須剛好是 `127.0.0.1:8787`、Origin 必須剛好是 `http://127.0.0.1:8787`；容器內另有一個只轉送位元組的 relay，從容器自己的網路介面接到同一個 port，不讀、不改、不記錄內容。用 `localhost` 開會因 Host 不符被拒，請一律用 `127.0.0.1`。
+
+Chrome 驗收（建議用新的訪客或無痕視窗，避免其他 cookie）：
+
+1. 開 `http://127.0.0.1:8787/account`：看到「未登入」狀態和「合成 Test 登入」連結。
+2. 開 `http://127.0.0.1:8787/`：Office 畫面顯示無法讀取資料（未登入時 `/snapshot` 是 401）。
+3. 開 `http://127.0.0.1:8787/auth/google/test-login`，按「以合成 Test 身分登入」，在同意頁按「繼續」，應回到 `/account` 並顯示房間「Synthetic owner workspace」。
+4. DevTools → Application → Cookies → `http://127.0.0.1:8787`：應有 `__Host-office-account-test`（HttpOnly、Secure、SameSite=Lax）與 `__Host-office-csrf-test`（Secure、非 HttpOnly），`__Host-office-google-test` 已清除。若沒有這兩個 cookie，代表 Chrome 沒有在 HTTP loopback 上保存 Secure cookie，請記錄 Chrome 版本並停止，不要放寬 cookie。
+5. 回到 `/`：Office 顯示合成會議（proposal 階段、Dot 已核准）。
+6. 在 `/account` 按登出：回到未登入；再開 `/` 時 Office 又回到無法讀取。
+7. 失敗頁：直接開 `http://127.0.0.1:8787/account?signin=failed` 應看到「合成 Test 登入未完成」與重新開始連結。
+
+停止與清理（資料都在 tmpfs，停止即消失）：
+
+```sh
+docker stop -t 22 ai-office-login-test
+docker logs ai-office-login-test | tail -1   # 預期 runtime_stopped
+docker rm ai-office-login-test
+docker network rm ai-office-login-test
+```
+
+沒有 restart policy，不是常駐服務；`docker rm` 之後不留任何容器、網路或資料。
+
+家機驗收（Docker Desktop 29.10.2、獨立 Chromium 149.0.7827.55）：實際 127.0.0.1 port publish、錯 Host 403、匿名 401；無預植 cookie 的正常登入取得兩個 Secure/Lax cookie、授權 workspace 與 Office proposal、登出清除 cookie 並重新載入顯示未知。Docker smoke（account-login、account-shell、preview、notify、mcp-credentials、default）均通過，已清理一次性容器及網路。這不是實際 Google、Email 或外部代理連線的驗收。
