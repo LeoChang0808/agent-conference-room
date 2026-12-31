@@ -79,5 +79,10 @@ export async function createRuntimeMeeting({ openStore }) {
     }
   }
 
-  return Object.freeze({ start: server.start, close: server.close, smoke });
+  // The caller may build a read-only preview without receiving the operator context.
+  const previewSnapshot = async options => {
+    const { createPortableOfficeSnapshot } = await import("../../cloudflare-room/src/portable-office-preview.mjs");
+    return createPortableOfficeSnapshot({ ...options, scope, meeting, meetingContext: operator, meetingId: roomId, enabled: true });
+  };
+  return Object.freeze({ start: server.start, close: server.close, smoke, previewSnapshot });
 }

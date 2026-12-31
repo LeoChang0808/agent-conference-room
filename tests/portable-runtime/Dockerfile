@@ -3,7 +3,7 @@ WORKDIR /runner
 COPY tests/portable-runtime/package.json tests/portable-runtime/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
-FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS runtime
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
@@ -33,3 +33,13 @@ ENV HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "/runner/tests/portable-runtime/run.mjs"]
 CMD ["--health-only"]
+
+FROM runtime AS preview
+COPY cloudflare-room/src/portable-office-preview.mjs cloudflare-room/src/portable-office-preview.mjs
+COPY cloudflare-room/src/portable-office-preview/index.html cloudflare-room/src/portable-office-preview/index.html
+COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/portable-office-preview/preview.js
+COPY office_motion.js office_motion.js
+COPY tests/portable-runtime/office-preview.mjs tests/portable-runtime/office-preview.mjs
+COPY --from=office_scene /scene.svg tests/portable-runtime/scene.svg
+
+FROM runtime AS default-runtime

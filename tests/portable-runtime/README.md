@@ -29,3 +29,34 @@ docker compose --env-file /dev/null -f tests/portable-runtime/compose.yaml run -
 - 首次建置需要取得已鎖定 digest 的 Node 與 PostgreSQL 映像，以及 runtime lockfile 的 npm 套件。Lockfile 只收錄既有 PG runner 的 14 個鎖定套件與 Cloudflare lockfile 的 15 個 MCP 相關套件，固定 SDK client/server 2.6.0 和 zod 4.6.7。沒有套件版本更新。執行期沒有網路。安裝使用 `npm ci --ignore-scripts --omit=optional --no-audit --no-fund`。
 - PostgreSQL 使用同 UID 之私有 socket 的合成 trust 設定，從新資料目錄起步。初始化只對該臨時 instance 執行 schema 與 seed。沒有持久化資料保留、外接資料庫、真實登入或 provider callback。
 - Readiness 要求真 PostgreSQL schema；健康檢查在容器內請求兩個 API endpoint，並確認 MCP listener 對 GET 正確回 405。MCP 的授權與會議讀寫由一次性 smoke 驗證。健康模式的 `/readyz` 為 503。所有行程日誌均為固定狀態；容器關閉先停止 MCP listener 和 session，再停止 worker 與 task HTTP，關閉 pool 後才停止 PostgreSQL。若階段失敗或外層期限耗盡，行程以非零碼退出。容器與其 tmpfs 可安全丟棄。
+
+## 選用 Office 預覽 smoke
+
+預設映像與既有 Compose 流程仍不啟動預覽。另行建置 `preview` target，再指定 `--synthetic --smoke --preview` 才會開啟有限的 loopback 預覽。從家機 repo 根目錄執行，BuildKit 的 named context 只放既有場景產生器輸出的 SVG。普通 Compose build 不需要此 context。
+
+```sh
+scene_dir=$(mktemp -d /tmp/ai-office-runtime-scene.XXXXXX)
+python3 -B -c 'from office_scene import render_office; print(render_office())' > "$scene_dir/scene.svg"
+docker build --target preview --build-context office_scene="$scene_dir" \
+  -f tests/portable-runtime/Dockerfile -t ai-office-portable-preview-test:local .
+rm -f "$scene_dir/scene.svg"
+rmdir "$scene_dir"
+```
+
+使用既有核准的映像與 npm lock/cache。此 target 不安裝 Python，也不帶入任何 `data/`。Dot PNG 未納入此基準的追蹤檔案，容器使用原 SVG 的向量 fallback。若未提供預渲染場景，預覽模式會在初始化資料庫前失敗。
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-preview-test:local --synthetic --smoke --preview
+```
+
+程序只為這次 smoke 生成記憶體中的合成 cookie。它不會出現在 URL、HTML、磁碟或日誌，也沒有公開的 cookie 核發入口。先檢查無 cookie、錯 cookie 與跨 Origin 拒絕，再以固定 viewer 讀取實際初始狀態。任務 worker 寫入 ready 且官方 MCP client 完成三輪後，驗證同一預覽 instance 的實際 9/9 和任務 readiness。最後刻意停止該次臨時 PG，檢查 HTTP 503 unknown；重啟同一資料庫後確認同一 listener 回到真資料。預期出現 `synthetic_office_preview_recovered`、`runtime_stopped` 並以 0 退出。SIGTERM／SIGINT 沿用同一清理路徑，先關預覽，再關 MCP、task runtime、pools 和 PG。
+
+此 smoke 沒有 host port，不提供外部瀏覽器 URL。可用預渲染檔和家機既有 SDK 執行較小的記憶體後端回歸。
+
+```sh
+OFFICE_PREVIEW_TEST_SCENE=/path/to/scene.svg node --test tests/portable-runtime/office-preview.test.mjs
+```

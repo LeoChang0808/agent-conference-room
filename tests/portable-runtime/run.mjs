@@ -64,10 +64,10 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled) {
+async function run(enabled, smokeEnabled, previewEnabled) {
   const pools = [];
   const stop = new AbortController();
-  let directory, runtime, meeting, startAttempted = false, originWritten = false, mcpWritten = false;
+  let directory, runtime, meeting, preview, previewInstance, previewTimer, startAttempted = false, originWritten = false, mcpWritten = false;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -95,6 +95,13 @@ async function run(enabled, smokeEnabled) {
   }
 
   try {
+    const preRenderedScene = previewEnabled
+      ? await readFile(new URL("./scene.svg", import.meta.url), "utf8") : undefined;
+    const startPostgres = () => {
+      startAttempted = true;
+      return postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "8", "-l", join(directory, "postgres.log"),
+        "-o", `-h '' -k '${directory}' -p 5432`, "start"]);
+    };
     let options = {};
     let apiPool, mcpUrl;
     if (enabled) {
@@ -103,9 +110,7 @@ async function run(enabled, smokeEnabled) {
       await postgres("initdb", ["-D", data, "-U", "synthetic", "--auth-local=trust", "--auth-host=reject",
         "-E", "UTF8", "--locale=C"]);
       checkStopping();
-      startAttempted = true;
-      await postgres("pg_ctl", ["-D", data, "-w", "-t", "8", "-l", join(directory, "postgres.log"),
-        "-o", `-h '' -k '${directory}' -p 5432`, "start"]);
+      await startPostgres();
       checkStopping();
       const admin = pool("postgres", 1);
       await query(admin, "CREATE DATABASE office_synthetic_test");
@@ -136,6 +141,26 @@ async function run(enabled, smokeEnabled) {
       await writeFile(MCP_FILE, mcpUrl, { flag: "wx", mode: 0o600 });
       mcpWritten = true;
     }
+    if (previewEnabled) {
+      const { createRuntimeOfficePreview } = await import("./office-preview.mjs");
+      const previewPool = pool(DB, 2);
+      const scope = { environment: "test", officeId: "office-syn-a", roomId: "room-syn-a" };
+      const openStore = scope => createPgRoomStoragePort({ ...scope, pool: previewPool });
+      const { createRoomTaskService } = await import("../../cloudflare-room/src/office-room-task-service.mjs");
+      const taskService = createRoomTaskService({ ...scope, enabled: true, openStore, now: Date.now, limits: RUNTIME.taskLimits });
+      const operatorGrantRef = "grant-syn-preview";
+      await taskService.putGrant({ grantRef: operatorGrantRef, kind: "operator", seat: null, expiresAt: Date.now() + 60000 });
+      const snapshot = await meeting.previewSnapshot({ openStore, taskId: "t", operatorGrantRef });
+      preview = createRuntimeOfficePreview({ snapshot, scope, sceneSvg: preRenderedScene });
+      await preview.start();
+      checkStopping();
+      previewInstance = await preview.initial(stop.signal);
+      previewTimer = setTimeout(() => {
+        console.error("runtime_preview_smoke_timeout");
+        process.exitCode = 1;
+        requestStop();
+      }, 35000).unref();
+    }
     await writeFile(ORIGIN_FILE, origin, { flag: "wx", mode: 0o600 });
     originWritten = true;
     clearTimeout(bootTimer);
@@ -146,6 +171,16 @@ async function run(enabled, smokeEnabled) {
       await meeting.smoke(mcpUrl, stop.signal);
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
+      if (preview) {
+        await preview.completed(stop.signal, previewInstance);
+        await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "immediate", "stop"]);
+        startAttempted = false;
+        try { await preview.unavailable(stop.signal); }
+        finally { if (!stop.signal.aborted) await startPostgres(); }
+        checkStopping();
+        await preview.completed(stop.signal, previewInstance);
+        console.log("synthetic_office_preview_recovered");
+      }
     } else await stopped;
   } catch {
     if (!stop.signal.aborted) {
@@ -154,6 +189,7 @@ async function run(enabled, smokeEnabled) {
     }
   } finally {
     clearTimeout(bootTimer);
+    clearTimeout(previewTimer);
     requestStop();
     async function cleanup(work) {
       try { await work(); }
@@ -164,6 +200,7 @@ async function run(enabled, smokeEnabled) {
     }
     if (originWritten) await cleanup(() => rm(ORIGIN_FILE));
     if (mcpWritten) await cleanup(() => rm(MCP_FILE));
+    if (preview) await cleanup(() => preview.close());
     if (meeting) await cleanup(() => meeting.close());
     if (runtime) await cleanup(() => runtime.stop());
     await cleanup(async () => {
@@ -184,8 +221,8 @@ async function run(enabled, smokeEnabled) {
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.endsWith("--smoke"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview"].includes(args)) {
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;

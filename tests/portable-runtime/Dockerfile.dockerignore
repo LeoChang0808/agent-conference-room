@@ -24,3 +24,8 @@
 !cloudflare-room/src/portable-meeting-mcp-http.mjs
 !cloudflare-room/src/portable-meeting-mcp.mjs
 !tests/portable-runtime/meeting.mjs
+!cloudflare-room/src/portable-office-preview.mjs
+!cloudflare-room/src/portable-office-preview/index.html
+!cloudflare-room/src/portable-office-preview/preview.js
+!office_motion.js
+!tests/portable-runtime/office-preview.mjs
