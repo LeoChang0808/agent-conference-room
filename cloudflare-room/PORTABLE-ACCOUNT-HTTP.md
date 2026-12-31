@@ -12,7 +12,7 @@ createPortableAccountServer({ enabled, scope: { officeId, roomId }, reader, refr
 | `GET /api/workspace` | 200 workspace／401／403／503。讀取與 idle 延展走 [refresh](ACCOUNT-REFRESH.md) |
 | `POST /auth/logout` | 204（清兩個 cookie）／401／403／503。走 [logout](ACCOUNT-LOGOUT.md) |
 
-其他：`enabled` 非 `true` 時全部 404；錯方法 405；有 body 400。
+其他：`enabled` 非 `true` 時全部 404；錯方法 405；有 body 400。另外注入登入服務時才有的合成 Test 登入路由，見 [PORTABLE-GOOGLE-LOGIN.md](PORTABLE-GOOGLE-LOGIN.md)。
 
 - **Host** 必須等於 `127.0.0.1:<port>`。帶 `Origin` 時必須等於 server origin；`POST` 一定要帶。
 - **來意**（兩條路由，在呼叫任何 service 前判斷；不符回 403）。因為讀房間會延展 idle 期限，帶著 cookie 的連結或跨站請求不能觸發它：

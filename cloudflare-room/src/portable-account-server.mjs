@@ -9,6 +9,9 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { accountUi } from "./account-ui.mjs";
+import { LOGIN_MS } from "./account-login-admission.mjs";
+import { SYNTHETIC_AUTHORIZE } from "./portable-google-synthetic-provider.mjs";
+import { CALLBACK_PATH } from "./office-account-oidc.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
 
@@ -21,6 +24,43 @@ const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"
 const OFFICE_ASSETS = new Map([["/", "document"], ["/preview.js", "script"],
   ["/office_motion.js", "script"]]);
 const STATUS = { unauthenticated: 401, forbidden: 403 };
+// The synthetic Google login, only when a login service is injected.
+const LOGIN_COOKIE = "__Host-office-google-test";
+const GOOGLE_START = "/auth/google/start";
+const TEST_LOGIN = "/auth/google/test-login";
+const TEST_LOGIN_SCRIPT = "/auth/google/test-login.js";
+const CONSENT = "/auth/google/synthetic-authorize";
+const SIGNED_IN = "/account";
+const SIGNIN_FAILED = "/account?signin=failed";
+const FAILED_PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>合成 Test 登入未完成</title>
+</head><body><h1>合成 Test 登入未完成</h1><p>這次合成 Test 登入沒有完成，也沒有建立新的登入狀態。</p>
+<p><a href="${TEST_LOGIN}">重新開始合成 Test 登入</a></p></body></html>`;
+const SESSION_SECONDS = 43_200;
+const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'none'; connect-src 'self'; form-action 'self'; " +
+  "frame-ancestors 'none'; base-uri 'none'";
+const LOGIN_PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>合成 Test 登入</title>
+<script src="${TEST_LOGIN_SCRIPT}" defer></script></head><body>
+<h1>合成 Test 登入</h1><p>本機 Test · 合成身分，不是 Google，也不會連到任何外部網站。</p>
+<button id="start" type="button">以合成 Test 身分登入</button><p id="status" role="status"></p></body></html>`;
+const LOGIN_SCRIPT = `const status = document.getElementById("status");
+document.getElementById("start").addEventListener("click", async () => {
+  status.textContent = "";
+  try {
+    const boot = await fetch("${GOOGLE_START}", { headers: { Accept: "application/json" } });
+    if (!boot.ok) throw Error();
+    const { csrf } = await boot.json();
+    const started = await fetch("${GOOGLE_START}", { method: "POST", headers: { Accept: "application/json", "X-Account-CSRF": csrf } });
+    if (!started.ok) throw Error();
+    const next = new URL((await started.json()).location, location.origin);
+    if (next.origin !== location.origin || next.pathname !== "${CONSENT}") throw Error();
+    location.assign(next.href);
+  } catch { status.textContent = "無法開始，請稍後再試。"; }
+});
+`;
+const consentPage = state => `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>合成 Test 登入</title>
+</head><body><h1>合成 Test 登入</h1><p>以合成 Test 身分繼續。這不是 Google 帳號。</p>
+<form method="post" action="${CONSENT}"><input type="hidden" name="state" value="${state}">
+<button type="submit">繼續</button></form></body></html>`;
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const cleared = (name, httpOnly) => name + "=; Path=/; Max-Age=0; Secure" + (httpOnly ? "; HttpOnly" : "") + "; SameSite=Lax";
@@ -63,12 +103,23 @@ function intendedAsset(headers, dest) {
   return is(site, "same-origin") && is(target, dest) && is(mode, "cors", "no-cors", "same-origin") && !user;
 }
 
-/** The one session token of the one Cookie header, or null. */
-function sessionToken(values) {
+/** The one value of the named cookie in the one Cookie header, or null. */
+function cookieValue(values, name) {
   if (values?.length !== 1) return null;
-  const matches = values[0].split(";").map(part => part.trim()).filter(part => part.startsWith(COOKIE + "="));
-  const token = matches.length === 1 ? matches[0].slice(COOKIE.length + 1) : "";
+  const matches = values[0].split(";").map(part => part.trim()).filter(part => part.startsWith(name + "="));
+  const token = matches.length === 1 ? matches[0].slice(name.length + 1) : "";
   return OPAQUE.test(token) ? token : null;
+}
+const sessionToken = values => cookieValue(values, COOKIE);
+const setCookie = (name, value, seconds, httpOnly = true) =>
+  name + "=" + value + "; Path=/; Max-Age=" + seconds + "; Secure" + (httpOnly ? "; HttpOnly" : "") + "; SameSite=Lax";
+
+/** A top-level navigation this origin started, or a client that sends no metadata. */
+function sameOriginNavigation(headers) {
+  const [site, mode, dest, user] = ["site", "mode", "dest", "user"].map(name => headers["sec-fetch-" + name]);
+  if (!site && !mode && !dest && !user) return true;
+  const is = (values, ...allowed) => values?.length === 1 && allowed.includes(values[0]);
+  return is(site, "same-origin") && is(mode, "navigate") && is(dest, "document") && (!user || is(user, "?1"));
 }
 
 /**
@@ -77,8 +128,16 @@ function sessionToken(values) {
  * start() binds 127.0.0.1 on an ephemeral port and returns its origin.
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
-  uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64 } = {}) {
+  uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
+  googleLogin, syntheticProvider, loginOrigin } = {}) {
   const on = enabled === true;
+  // The synthetic login is mounted only with all three, and the login state core's own origin.
+  const loginOn = on && googleLogin !== undefined;
+  if (loginOn && (["bootstrap", "start", "finish"].some(name => typeof googleLogin?.[name] !== "function") ||
+      typeof syntheticProvider?.grant !== "function" || typeof syntheticProvider.bind !== "function" || typeof loginOrigin !== "string" ||
+      !/^https:\/\/(?:[a-z0-9-]+\.)+invalid$/.test(loginOrigin))) {
+    throw new TypeError("The synthetic login needs a login service, its provider and its .invalid origin");
+  }
   const officeOn = on && uiPreview === true && officeShell === true;
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
@@ -126,6 +185,11 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         "X-Content-Type-Options": "nosniff", Connection: "close",
       });
       return res.end(body);
+    }
+    if (loginOn && (req.url === GOOGLE_START || req.url === TEST_LOGIN || req.url === TEST_LOGIN_SCRIPT || req.url === SIGNIN_FAILED ||
+        req.url === CONSENT || req.url.startsWith(CONSENT + "?") || req.url.startsWith(CALLBACK_PATH + "?") ||
+        req.url === CALLBACK_PATH)) {
+      return handleLogin(req, res, headers);
     }
     const asset = on && uiPreview === true && ASSETS.get(req.url);
     if (asset) {
@@ -193,6 +257,138 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     }
     const status = STATUS[result?.status];
     return status ? refuse(res, status, result.status) : refuse(res, 503, "unavailable");
+  }
+
+  const noBody = req => req.headers["transfer-encoding"] === undefined && Number(req.headers["content-length"] ?? 0) === 0;
+  const page = (res, type, body, extra = {}) => {
+    res.writeHead(200, { "Content-Type": type + "; charset=utf-8", "Content-Length": Buffer.byteLength(body),
+      "Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff", Connection: "close", ...extra });
+    res.end(body);
+  };
+  const go = (res, location, cookies) => reply(res, 303, null, { Location: location, ...(cookies ? { "Set-Cookie": cookies } : {}) });
+  /** Runs login work within the deadline and the active bound; null when it was refused for load. */
+  async function bounded(work) {
+    if (active >= maxActive) return null;
+    return withinDeadline(requestTimeoutMs, () => {
+      active++;
+      return Promise.resolve().then(work).finally(() => { active--; });
+    });
+  }
+  /** A small urlencoded body with exactly one state, or null. */
+  async function formState(req) {
+    const type = req.headers["content-type"];
+    const length = Number(req.headers["content-length"]);
+    if (type !== "application/x-www-form-urlencoded" || req.headers["transfer-encoding"] !== undefined ||
+        !Number.isSafeInteger(length) || length < 1 || length > 256) return null;
+    let text = "";
+    for await (const chunk of req) {
+      text += chunk;
+      if (text.length > 256) return null;
+    }
+    const form = new URLSearchParams(text);
+    const state = form.get("state");
+    return [...form.keys()].length === 1 && form.getAll("state").length === 1 && OPAQUE.test(state ?? "") ? state : null;
+  }
+
+  async function handleLogin(req, res, headers) {
+    const url = req.url;
+    if (url === TEST_LOGIN || url === TEST_LOGIN_SCRIPT || url === SIGNIN_FAILED) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intendedAsset(headers, url === TEST_LOGIN_SCRIPT ? "script" : "document")) return refuse(res, 403, "forbidden");
+      if (!noBody(req)) return refuse(res, 400, "invalid_request");
+      if (url === SIGNIN_FAILED) return page(res, "text/html", FAILED_PAGE);
+      return url === TEST_LOGIN ? page(res, "text/html", LOGIN_PAGE) : page(res, "text/javascript", LOGIN_SCRIPT);
+    }
+    const browser = cookieValue(headers.cookie, LOGIN_COOKIE);
+    const priorToken = sessionToken(headers.cookie);
+    // Who may consent to a state: the browser and prior session that opened it.
+    const who = browser && { browserHash: digest(browser), priorHash: priorToken && digest(priorToken) };
+
+    if (url === GOOGLE_START) {
+      if (req.method !== "GET" && req.method !== "POST") return refuse(res, 405, "method_not_allowed", { Allow: "GET, POST" });
+      if (!intended(headers)) return refuse(res, 403, "forbidden");
+      if (!noBody(req)) return refuse(res, 400, "invalid_request");
+      if (req.method === "GET") {
+        // An anonymous signed value; nothing is stored.
+        let issued;
+        try {
+          issued = await bounded(() => googleLogin.bootstrap());
+        } catch {
+          return refuse(res, 503, "unavailable");
+        }
+        if (!issued) return refuse(res, 503, "unavailable");
+        return reply(res, 200, { csrf: issued.browser }, { "Set-Cookie": setCookie(LOGIN_COOKIE, issued.browser, LOGIN_MS / 1000) });
+      }
+      const csrf = headers["x-account-csrf"];
+      // The value must come back both as the cookie and as the header, from this exact Origin.
+      if (!headers.origin || !browser || csrf?.length !== 1 || csrf[0] !== browser) return refuse(res, 403, "forbidden");
+      let result;
+      try {
+        result = await bounded(() => googleLogin.start({ browser, priorToken }));
+      } catch {
+        return refuse(res, 503, "unavailable");
+      }
+      if (result?.status === "opened") {
+        // Only the fixed synthetic provider is mapped, onto this origin; nothing else is followed.
+        if (typeof result.location !== "string" || !result.location.startsWith(SYNTHETIC_AUTHORIZE + "?")) {
+          return refuse(res, 503, "unavailable");
+        }
+        const query = new URLSearchParams(result.location.slice(SYNTHETIC_AUTHORIZE.length + 1));
+        if (query.getAll("state").length !== 1 || !syntheticProvider.bind(query.get("state"), who)) {
+          return refuse(res, 503, "unavailable");
+        }
+        return reply(res, 200, { location: CONSENT + result.location.slice(SYNTHETIC_AUTHORIZE.length) });
+      }
+      if (result?.status === "stale") return refuse(res, 409, "stale_login");
+      if (result?.status === "busy") return refuse(res, 409, "login_in_progress");
+      if (result?.status === "limited") return refuse(res, 429, "rate_limited", { "Retry-After": String(LOGIN_MS / 1000) });
+      return refuse(res, 503, "unavailable");
+    }
+
+    if (url === CONSENT || url.startsWith(CONSENT + "?")) {
+      if (req.method === "GET") {
+        if (!sameOriginNavigation(headers)) return refuse(res, 403, "forbidden");
+        if (!noBody(req)) return refuse(res, 400, "invalid_request");
+        const query = new URLSearchParams(url.slice(CONSENT.length + 1));
+        const state = query.get("state");
+        if (url === CONSENT || query.getAll("state").length !== 1 || !OPAQUE.test(state ?? "")) {
+          return refuse(res, 400, "invalid_request");
+        }
+        // The form posts with this origin's Origin header, which no-referrer would hide.
+        return page(res, "text/html", consentPage(state), { "Referrer-Policy": "same-origin" });
+      }
+      if (req.method !== "POST" || url !== CONSENT) return refuse(res, 405, "method_not_allowed", { Allow: "GET, POST" });
+      if (!headers.origin || !sameOriginNavigation(headers) || !browser) return refuse(res, 403, "forbidden");
+      const state = await formState(req);
+      if (!state) return refuse(res, 400, "invalid_request");
+      let code;
+      try {
+        code = await bounded(() => syntheticProvider.grant(state, who));
+      } catch {
+        return refuse(res, 503, "unavailable");
+      }
+      if (!code) return go(res, SIGNIN_FAILED);
+      return go(res, CALLBACK_PATH + "?" + new URLSearchParams({ state, code }));
+    }
+
+    // The callback.
+    if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+    if (!sameOriginNavigation(headers)) return refuse(res, 403, "forbidden");
+    if (!noBody(req)) return refuse(res, 400, "invalid_request");
+    if (!browser) return go(res, SIGNIN_FAILED);
+    let result;
+    try {
+      // The one fixed mapping: this exact path and query, under the login core's origin.
+      result = await bounded(() => googleLogin.finish({ browser, priorToken, callback: loginOrigin + url }));
+    } catch {
+      // The outcome may be unknown, so no cookie is set or cleared.
+      return refuse(res, 503, "unavailable");
+    }
+    if (result === null) return refuse(res, 503, "unavailable");
+    if (result.status !== "signed_in") return go(res, SIGNIN_FAILED);
+    return go(res, SIGNED_IN, [setCookie(COOKIE, result.token, SESSION_SECONDS),
+      setCookie(CSRF_COOKIE, result.csrf, SESSION_SECONDS, false), setCookie(LOGIN_COOKIE, "", 0)]);
   }
 
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 2000, requestTimeout: 5000,
