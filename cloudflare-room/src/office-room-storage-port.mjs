@@ -16,6 +16,7 @@ const POSITION = "[1-9][0-9]*";
 // The same record names as the S1 model writes below its own root.
 const RECORD = new RegExp(`^(?:${[
   "seq",
+  "meeting-state",
   "grant:grant-syn-[A-Za-z0-9._-]+",
   `task:${ID}`,
   `event:${POSITION}`,
@@ -93,6 +94,8 @@ function validTask(value, taskId) {
 
 /** The value check for a record name, or null for records that are stored as given. */
 function checkFor(record) {
+  if (record === "meeting-state") return value => hasShape(value, ["state"]) &&
+    value.state !== null && typeof value.state === "object" && !Array.isArray(value.state);
   if (record.startsWith("grant:")) return validGrant;
   if (record.startsWith("task:")) return value => validTask(value, record.slice("task:".length));
   return null;
