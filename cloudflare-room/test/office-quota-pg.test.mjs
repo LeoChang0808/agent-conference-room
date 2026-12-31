@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createSyntheticQuotaPgView } from "../src/office-quota-pg.mjs";
+import { createSyntheticQuotaPgIngest, createSyntheticQuotaPgView } from "../src/office-quota-pg.mjs";
 
 const scope = { environment: "test", officeId: "office-syn-a", workspace: "personal",
   accountId: "account-syn-a", connectionId: "connection-syn-a", provider: "provider-syn-a",
@@ -138,5 +138,67 @@ test("a failed release or late disconnect never confirms a quota reading", async
     assert.deepEqual(await view.read({}), unknown, mode);
     assert.deepEqual(releases, [mode === "query_error"]);
     assert.doesNotThrow(() => client.emit("error", new Error("Later socket teardown")), mode);
+  }
+});
+
+test("synthetic ingestion refuses caller provenance, forged contexts and future readings without checkout", async () => {
+  const sourceKind = "lead_self_report", issued = Object.freeze({});
+  let connects = 0;
+  const options = { pool: { async connect() { connects++; throw new Error("Unexpected checkout"); } }, scope,
+    sourceKind, now: () => "2030-01-01T04:30:00+08:00", maxObservationAgeMs: 86400000,
+    resolveContext: context => context === issued ? { ...scope, sourceKind } : undefined };
+  const input = { windowId: "short", reading: record() };
+  assert.equal((await createSyntheticQuotaPgIngest(options).submit(issued, input)).reason, "disabled");
+  const writer = createSyntheticQuotaPgIngest({ ...options, enabled: true });
+  assert.equal((await writer.submit({}, input)).reason, "forbidden");
+  assert.equal((await createSyntheticQuotaPgIngest({ ...options, enabled: true, sourceKind: "official" }).submit(issued, input)).reason, "forbidden");
+  for (const fake of [
+    { ...input, sourceKind: "official" }, { ...input, workspace: "company" }, { ...input, seat: "grok" },
+    { ...input, reading: record({ source: "official" }) }, { ...input, reading: record({ remaining: NaN }) },
+    { ...input, reading: record({ observedAt: "2030-01-01T04:00:00.0001+08:00" }) },
+  ]) assert.equal((await writer.submit(issued, fake)).reason, "invalid");
+  assert.equal((await writer.submit(issued, { ...input, reading: record({
+    observedAt: "2030-01-01T04:31:00+08:00",
+  }) })).reason, "future");
+  assert.equal(connects, 0);
+});
+
+test("synthetic ingestion rechecks authority under the pool lock before storing evidence", async () => {
+  const sourceKind = "official", context = {}, queries = [];
+  let granted = true, released;
+  const pool = { async connect() { return {
+    async query(sql) {
+      queries.push(sql);
+      if (sql.startsWith("SELECT pg_advisory_xact_lock")) granted = false;
+      return { rows: [], command: sql };
+    },
+    release(destroy) { released = destroy; },
+  }; } };
+  const ingest = createSyntheticQuotaPgIngest({ pool, scope, sourceKind, enabled: true, maxObservationAgeMs: 3600000,
+    now: () => "2030-01-01T04:30:00+08:00", resolveContext: key => granted && key === context ? { ...scope, sourceKind } : undefined });
+  assert.deepEqual(await ingest.submit(context, { windowId: "short", reading: record() }),
+    { status: "rejected", reason: "forbidden" });
+  assert.equal(queries.at(-1), "ROLLBACK");
+  assert.equal(queries.some(sql => sql.startsWith("INSERT")), false);
+  assert.equal(released, false);
+});
+
+test("duplicate or malformed rows elsewhere in the locked pool prevent any write", async () => {
+  const sourceKind = "official";
+  const good = row("official", {}, "short");
+  for (const rows of [[good, good], [good, row("manual_snapshot", { observedAt: "invalid" }, "other")]]) {
+    const sqls = [];
+    const pool = { async connect() { return {
+      async query(sql) {
+        sqls.push(sql);
+        return { rows: sql.startsWith("SELECT window_id") ? rows : [], command: sql };
+      },
+      release() {},
+    }; } };
+    const writer = createSyntheticQuotaPgIngest({ pool, scope, sourceKind, enabled: true, maxObservationAgeMs: 3600000,
+      now: () => "2030-01-01T04:30:00+08:00", resolveContext: () => ({ ...scope, sourceKind }) });
+    assert.deepEqual(await writer.submit({}, { windowId: "short", reading: record() }), { status: "unavailable" });
+    assert.equal(sqls.at(-1), "ROLLBACK");
+    assert.equal(sqls.some(sql => sql.startsWith("INSERT")), false);
   }
 });
