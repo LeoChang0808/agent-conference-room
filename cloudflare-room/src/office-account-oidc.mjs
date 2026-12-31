@@ -5,6 +5,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { LOGIN_MS, isLiveBootstrap, issueBootstrap, readBootstrap } from "./account-login-admission.mjs";
+import { sharedAdmissionOption, sharedRefusal, sharedWrite } from "./office-account-login-admission.mjs";
 import { AccountReadError, monotonicClock, unavailable } from "./office-account-read.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 
@@ -41,10 +42,13 @@ function callbackParams(callback, redirectUri) {
  * exchangeAndVerify({ code, verifier, nonce }) → { issuer, sub } } and is bound
  * to `clientId` and to `origin + CALLBACK_PATH` by whoever injects it.
  * `secret` signs the anonymous browser value. `admissionLimit` bounds the states
- * opened in any LOGIN_MS window, across all browsers.
+ * opened in any LOGIN_MS window, across all browsers. `sharedAdmission`, off by
+ * default, is { limit } and needs a store made with sharedAdmission: true: the
+ * shared login gate is then judged and written in the same transaction as the
+ * opening, before this method's own rules, which all still apply.
  */
 export function createAccountGoogleLogin({ store, provider, secret, origin, clientId, admissionLimit, environment, now,
-  timeoutMs = 3000, exchangeTimeoutMs = 5000, enabled = false } = {}) {
+  timeoutMs = 3000, exchangeTimeoutMs = 5000, enabled = false, sharedAdmission = null } = {}) {
   if (["open", "claim", "settle", "purge"].some(name => typeof store?.[name] !== "function") ||
       typeof provider?.authorizationUrl !== "function" || typeof provider.exchangeAndVerify !== "function" ||
       typeof now !== "function") {
@@ -58,6 +62,7 @@ export function createAccountGoogleLogin({ store, provider, secret, origin, clie
   if (!bounded(admissionLimit, 999_999) || !bounded(timeoutMs, 10000) || !bounded(exchangeTimeoutMs, 10000)) {
     throw new TypeError("The admission limit and deadlines must be explicit and bounded");
   }
+  const shared = sharedAdmissionOption(sharedAdmission);
   const redirectUri = origin + CALLBACK_PATH;
   const clock = monotonicClock(now);
   const gate = () => {
@@ -90,23 +95,37 @@ export function createAccountGoogleLogin({ store, provider, secret, origin, clie
     } catch {
       throw unavailable();
     }
-    const status = await inStore("open", { browserHash: digest(browser) }, async (row, openedSince) => {
-      // The lock may have been waited for: the browser value is judged again under it.
+    const status = await inStore("open", { browserHash: digest(browser) }, async (row, openedSince, gate) => {
+      // With the shared gate configured, a store that did not take it admits nothing.
+      if (shared !== null && typeof gate?.countSince !== "function") throw unavailable();
+      const across = shared === null ? null : gate;
+      // The locks may have been waited for: the browser value is judged again under them.
       const seen = clock();
       if (!isLiveBootstrap(expiry, seen)) return { value: "stale", write: null };
+      // The shared gate is judged first; a refusal writes nothing anywhere.
+      const refused = across && sharedRefusal({ method: "google", generation: across.generation, bootstrapExpiry: expiry,
+        at: seen });
+      if (refused) return { value: refused, write: null };
       // Only a fresh or released generation that has not expired opens again.
       // The table allows no claimed or consumed row without a state.
       if (row && !(row.stateHash === null && row.expiresAt > seen)) {
         return { value: "busy", write: null };
       }
       if (!(await openedSince(seen) < admissionLimit)) return { value: "limited", write: null };
+      if (across && !(await across.countSince(seen) < shared.limit)) return { value: "limited", write: null };
       // Counting may also have taken time. One instant, read after every wait, decides
-      // and stamps the write; the count at an earlier instant can only be larger.
+      // and stamps the write, for this method and the shared gate alike; the counts at
+      // an earlier instant can only be larger, since both gates are held.
       const at = clock();
       if (!isLiveBootstrap(expiry, at) || (row && !(row.expiresAt > at))) return { value: "stale", write: null };
-      return { value: "opened", write: { at, admissionId: randomUUID(), expiresAt: at + LOGIN_MS,
+      if (across && sharedRefusal({ method: "google", generation: across.generation, bootstrapExpiry: expiry, at })) {
+        return { value: "stale", write: null };
+      }
+      const admissionId = randomUUID();
+      return { value: "opened", write: { at, admissionId, expiresAt: at + LOGIN_MS,
         staleBefore: at - SKEW_MS, stateHash: digest(state), priorHash: priorTokenHash, clientId, redirectUri,
-        nonce, verifier } };
+        nonce, verifier, shared: across && sharedWrite({ method: "google", generation: across.generation,
+          bootstrapExpiry: expiry, at, admissionId }) } };
     });
     return Object.freeze(status === "opened" ? { status, location } : { status });
   }

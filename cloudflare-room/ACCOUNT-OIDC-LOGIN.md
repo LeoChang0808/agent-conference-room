@@ -60,3 +60,5 @@ ROOM_PG_BIN=<含 initdb 的目錄> \
 ```
 
 Schema 順序：read → （sign-in，只有銜接測試需要）→ `office-account-oidc-postgres.sql`，只用專用的合成資料庫。
+
+可選的共用登入 admission（`sharedAdmission`，預設關閉）：見 [ACCOUNT-LOGIN-ADMISSION.md](ACCOUNT-LOGIN-ADMISSION.md) 的「接線」；開啟時同一交易先取共用 gate 再取 `oidc_open`，本方法的名額仍保留。開啟時角色另需 `account_login_admissions` 的 SELECT、INSERT、DELETE 與 `account_login_generations` 的 SELECT、INSERT、UPDATE、DELETE。

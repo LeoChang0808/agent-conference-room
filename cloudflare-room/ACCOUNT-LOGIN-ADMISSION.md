@@ -1,8 +1,8 @@
-# 共用登入 admission（合成、預設關閉、尚未接線）
+# 共用登入 admission（合成、預設關閉、可選擇接入 Google open／Email send）
 
 `src/office-account-login-admission.mjs` 與 `src/office-account-login-admission-pg.mjs`：Google OIDC 與 Email OTP 兩種合成登入**共用**的名額與瀏覽器 generation。目前 Google 與 Email 各有自己的 ledger（`account_oidc_admissions` 與 Email 的計數），兩者加起來可以超過單一上限；這個模組是之後把兩者收斂到一個 server scope 上限的 port。
 
-**尚未接線**：沒有任何 core、Worker、HTTP route、runtime 匯入它；[Google](ACCOUNT-OIDC-LOGIN.md)、[Email](ACCOUNT-EMAIL-LOGIN.md)、[sign-in](ACCOUNT-SIGNIN.md) core 都沒改。不寄信、不呼叫 provider、不建立帳號或 session、不授予任何權限。
+**接線狀態**：Google core 的 `start`（open）與 Email core 的 `send` 可透過 `sharedAdmission` 選項（**預設關閉**）在方法自己的**同一個 PostgreSQL 交易**裡取共用 gate；見下方「接線」。沒有任何 Worker、HTTP route、runtime、sign-in core 匯入或改動；不寄信、不呼叫 provider、不建立帳號或 session、不授予任何權限。
 
 ```
 createAccountLoginAdmission({ store, limit, environment: "test", now, timeoutMs, enabled, newAdmissionId })
@@ -39,15 +39,32 @@ createAccountLoginAdmission({ store, limit, environment: "test", now, timeoutMs,
 
 所有 admission 由每個 environment 一把 advisory lock（`hashtext('account_synthetic.login_admission')`、`hashtext(environment)`）排序；generation 的 UPSERT 在 SQL 裡重複一次規則（有效的 generation 不換方法、不延長），違反時交易失敗。admission 角色只需兩張表的 `SELECT, INSERT, DELETE`（generation 另加 `UPDATE`）。
 
-## 鎖順序（給之後的接線）
+## 鎖順序
 
-**共用 gate 永遠最先**，然後才是方法自己的鎖（`account_synthetic.oidc_open` 或 Email 的鎖），最後是列鎖。持有方法鎖時不可再等共用 gate，否則兩種方法互等會死鎖。
+**共用 gate 永遠最先**，然後才是方法自己的鎖（`account_synthetic.oidc_open` 或 `account_synthetic.email_otp`），最後是列鎖。持有方法鎖時不可再等共用 gate，否則兩種方法互等會死鎖。目前會同時取兩把鎖的只有 Google open 與 Email send，兩者都先呼叫 `enterSharedGate`；Google claim／settle／purge、Email settle／claim 不取共用鎖、不碰共用列。共用列只在共用 gate 下刪除：成功 admission 的順手清理，以及 `purge()`（現在也先取 gate）。
 
-## 之後怎麼接（未做）
+## 接線（預設關閉）
 
-最小安全接法：方法 core 的 open／send 在**同一個交易**裡先取共用 gate 並呼叫同樣的 decide，再取自己的鎖；方法 core 拒絕時整個交易回滾（共用 slot 也不寫）。在共用 gate 有家機真 PG 證據之前，不要拿掉方法自己的 ledger；先並存（兩個上限都要過），驗證跨方法 concurrency／TTL／duplicate id 後再考慮移除。分開的兩個交易（先 admit 再開 state）會在中間失敗時白佔 slot，只能當保守的過渡。
+```
+createPgAccountOidcStore({ pool, sharedAdmission: true })
+createAccountGoogleLogin({ ..., sharedAdmission: { limit } })
+createPgAccountEmailStore({ pool, sharedAdmission: true })
+createAccountEmailLogin({ ..., sharedAdmission: { limit } })
+```
+
+- 兩邊都要開：core 設了 `sharedAdmission` 而 store 沒取 gate → `E_ACCOUNT_UNAVAILABLE`、零寫入（fail closed）；store 取了 gate 而 core 沒判斷 → 交易失敗。都不設時行為與原本完全相同。
+- 交易內順序：共用 gate → 讀共用 generation → 方法 gate → 方法自己的讀取 → decide → 寫入（共用列與方法列一起 COMMIT 或一起回滾）。
+- **判斷順序**：先判共用（`stale`／`busy`／`limited`），再判方法自己的規則（Google 的 pending／released、自己的 `admissionLimit`；Email 的 per-address／source／all 計數與 generation 規則）。**方法自己的 ledger 全部保留**，兩個上限都要過。
+- **拒絕不寫**：共用拒絕時什麼都不寫（Email 也不扣 send 預算）。方法拒絕時不寫共用列；Google 方法拒絕本來就不寫。**例外（保留原規則）**：Email 的 generation 被拒（已 claim、過期或不是自己的 challenge）時，原本就會扣一次 send 預算（與 D1 batch 相同），這筆方法 ledger 仍照寫，但不寫共用列、不寫 challenge／generation。
+- **時間來源**：使用方法 core 注入的 `monotonicClock`。目前僅驗收同一合成 runtime/process 的共同 clock source；兩個 pool 可併發，但不代表跨 host/process 時鐘偏差已受控。不同機器或實際部署前須另外以可信的共用時間或 fail-closed skew 檢查保證期限、窗口與清理安全。每次 await（等兩把鎖、兩邊計數）之後重新取時間；最後一次取得的時刻同時用來判斷 browser 值期限、共用 generation 期限、方法自己的期限，並同時蓋在共用列與方法列上。任何期限在等待中過期 → `stale`（Email 對外仍是 `accepted`）、零寫入。共用計數用較早時刻：兩把 gate 都持有，較早時刻的計數只會較大，不會多放。
+- Google 的共用 `admission_id` 與自己的 admission id 相同；Email 用 challenge id。
+- Email 送信失敗（settle 撤回 challenge）不退還共用 slot（保守）。
+- 只有在共用 generation 到期後才能換方法；它不超過 browser 值，所以有效的同一個 browser 值不會跨方法。這只對**同一個** browser 值成立：兩種方法必須用同一個簽章 secret 與 origin 產生 browser 值，才能互相辨識；分別簽發的 browser 值彼此沒有隔離保證。
+- COMMIT 結果不明：兩邊都回錯誤、不給 location、不寄信；可能兩邊都已寫入（一起），等到期即可。
 
 ## 測試
 
 - `node --test test/office-account-login-admission.test.mjs`：設定與預設關閉、輸入、方法綁定、等鎖／計數後時鐘跨期限、蓋章時刻、共用上限、id 錯誤／重複、store 失敗與逾時。
+- `node --test test/office-account-login-admission-wiring.test.mjs`：選項驗證與預設關閉、store 未取 gate 時 fail closed、共用拒絕優先且零寫入（含 Email 預算）、單一時刻同時蓋兩邊。
+- `ROOM_PG_BIN=<bin> node --test test/office-account-login-admission-wiring-pg.integration.mjs`：兩個 pool 混合 Google／Email 同時進行恰好填滿共用上限；方法在共用 gate 判斷後拒絕不留共用列；持有共用 gate 或 OIDC gate 時期限過期 → stale、所有表零寫入；同一 browser 值 Google→Email 與 Email→Google 都被拒；purge 等待共用 gate；COMMIT 前後遺失時兩邊一致；重啟後仍有效。
 - `ROOM_PG_BIN=<bin> node --test test/office-account-login-admission-pg.integration.mjs`（可加 `ROOM_PG_CLIENT=pg`）：兩個 pool 混合兩種方法同時 admission 恰好 `limit` 個、拒絕不寫；窗口邊界（+299999 limited、+300000 admitted）；跨方法 busy、到期後可換、generation 不超過 browser 值；同一瀏覽器兩種方法同時只綁一種；另一 session 持有 gate 時時鐘跨過期限 → stale、零寫入；計數期間跨過期限 → stale；store 自身拒絕改綁／延長；重複 id；COMMIT 前後遺失；gate 逾時；清理；重啟後仍有效；角色權限與 CHECK。

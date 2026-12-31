@@ -60,3 +60,6 @@
 !cloudflare-room/src/portable-google-synthetic-provider.mjs
 !tests/portable-runtime/account-login-runtime.mjs
 !tests/portable-runtime/account-login.mjs
+!cloudflare-room/schema/office-account-admission-postgres.sql
+!cloudflare-room/src/office-account-login-admission.mjs
+!cloudflare-room/src/office-account-login-admission-pg.mjs

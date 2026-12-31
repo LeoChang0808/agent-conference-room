@@ -6,7 +6,8 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { WINDOW_MS, canonicalEmail, otp } from "./account-email-otp.mjs";
 import { LOGIN_MS, isLiveBootstrap, issueBootstrap, readBootstrap } from "./account-login-admission.mjs";
-import { AccountReadError, monotonicClock } from "./office-account-read.mjs";
+import { sharedAdmissionOption, sharedRefusal, sharedWrite } from "./office-account-login-admission.mjs";
+import { AccountReadError, monotonicClock, unavailable } from "./office-account-read.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 
 export const CHALLENGE_MS = 120_000;
@@ -29,9 +30,12 @@ const withinCaps = (action, used) => used.email < CAPS[action][0] && used.source
  * `deliver({ environment, purpose, email, code })` must resolve to true for the
  * code to become usable. `key` keys the code digests and `secret` signs the
  * anonymous browser value. `source` is the server's own label for the caller.
+ * `sharedAdmission`, off by default, is { limit } and needs a store made with
+ * sharedAdmission: true: a send that would issue a code is then also judged and
+ * written by the shared login gate, in the same transaction.
  */
 export function createAccountEmailLogin({ store, deliver, key, secret, origin, source = "local-fixture", environment, now,
-  timeoutMs = 3000, deliveryTimeoutMs = 3000, enabled = false } = {}) {
+  timeoutMs = 3000, deliveryTimeoutMs = 3000, enabled = false, sharedAdmission = null } = {}) {
   if (["send", "settle", "claim"].some(name => typeof store?.[name] !== "function") ||
       typeof deliver !== "function" || typeof now !== "function") {
     throw new TypeError("A transactional store, a delivery function and a clock are required");
@@ -46,6 +50,7 @@ export function createAccountEmailLogin({ store, deliver, key, secret, origin, s
   if (typeof source !== "string" || !source || source.length > 100 || !bounded(timeoutMs) || !bounded(deliveryTimeoutMs)) {
     throw new TypeError("The source label and deadlines must be bounded");
   }
+  const shared = sharedAdmissionOption(sharedAdmission);
   const clock = monotonicClock(now);
   const seal = (email, id, code) =>
     createHmac("sha256", key).update(JSON.stringify([environment, "login", email, id, code])).digest("hex");
@@ -85,11 +90,25 @@ export function createAccountEmailLogin({ store, deliver, key, secret, origin, s
     const browserHash = digest(browser), id = randomUUID();
     const nothing = { value: null, write: null };
     const sent = await inStore("send", { email: address, browserHash }, async seen => {
-      // The browser value may have expired while this waited for the gate, or for the count.
+      // With the shared gate configured, a store that did not take it admits nothing.
+      if (shared !== null && typeof seen.shared?.countSince !== "function") throw unavailable();
+      const across = shared === null ? null : seen.shared;
+      // The browser value may have expired while this waited for the gates, or for the count.
       if (!live()) return nothing;
+      if (across) {
+        // The shared gate is judged first; its refusal writes nothing, not even the send budget.
+        const before = clock();
+        if (sharedRefusal({ method: "email", generation: across.generation, bootstrapExpiry: expiry, at: before }) ||
+            !(await across.countSince(before) < shared.limit)) return nothing;
+      }
+      // admit reads the clock after its own count, the last wait: that one instant
+      // decides this method and the shared gate alike.
       const admitted = await admit("send", seen.used);
       if (!admitted?.allowed || !isLiveBootstrap(expiry, admitted.at)) return nothing;
       const { at, window } = admitted;
+      if (across && sharedRefusal({ method: "email", generation: across.generation, bootstrapExpiry: expiry, at })) {
+        return nothing;
+      }
       const { existing, generation } = seen;
       // A browser may replace only its own pending challenge for this address.
       const previous = existing?.browserHash === browserHash ? existing.id : null;
@@ -103,7 +122,9 @@ export function createAccountEmailLogin({ store, deliver, key, secret, origin, s
         priorHash: priorTokenHash, expiresAt: at + CHALLENGE_MS,
         // Never outlives the browser value, so pruning it cannot open a second one.
         generationExpiresAt: Math.min(at + LOGIN_MS, expiry),
-        supersededBrowser: existing && existing.browserHash !== browserHash ? existing : null };
+        supersededBrowser: existing && existing.browserHash !== browserHash ? existing : null,
+        shared: across && sharedWrite({ method: "email", generation: across.generation, bootstrapExpiry: expiry, at,
+          admissionId: id }) };
     });
     if (sent === null) return accepted;
 

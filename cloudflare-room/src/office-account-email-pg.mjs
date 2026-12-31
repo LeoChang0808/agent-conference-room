@@ -1,7 +1,12 @@
 // PostgreSQL store for Email OTP login, on the refresh store's transaction and
 // teardown. One advisory lock per environment serialises it, as D1 serialises
 // writes, so the counters and the one challenge per address cannot race.
+// With sharedAdmission: true (default off) a send first takes the shared login
+// gate of office-account-login-admission-pg.mjs, then this method's gate:
+// shared first, in every transaction that takes both. Settle and claim take no
+// shared lock and touch no shared row.
 
+import { enterSharedGate, writeShared } from "./office-account-login-admission-pg.mjs";
 import { primaryTransaction } from "./office-account-refresh-pg.mjs";
 
 const GENERATIONS = "account_synthetic.account_email_generations";
@@ -47,8 +52,9 @@ const challengeOf = row => row && { browserHash: row.browser_hash, id: row.chall
 const generationOf = row => row && { challengeId: row.challenge_id, priorHash: row.prior_hash,
   expiresAt: Number(row.expires_at), claimed: row.claimed === "true" };
 
-export function createPgAccountEmailStore({ pool } = {}) {
+export function createPgAccountEmailStore({ pool, sharedAdmission = false } = {}) {
   if (typeof pool?.connect !== "function") throw new TypeError("An injected pool is required");
+  if (typeof sharedAdmission !== "boolean") throw new TypeError("sharedAdmission must be a boolean");
   const written = async (run, sql, values) => {
     if ((await run(sql, values)).rowCount !== 1) throw new Error("Row was not written");
   };
@@ -69,8 +75,15 @@ export function createPgAccountEmailStore({ pool } = {}) {
     send(request, decide) {
       const { environment, email, browserHash, source, signal } = request;
       return primaryTransaction(pool, signal, async ({ one, run }) => {
-        const out = await decide(await seenBy(one, run, request, "send"));
+        // Shared gate first, then this method's gate.
+        const shared = sharedAdmission ? await enterSharedGate({ one, run }, environment, browserHash) : undefined;
+        const seen = await seenBy(one, run, request, "send");
+        const out = await decide(shared ? { ...seen, shared } : seen);
         if (out.write === null) return out.value;
+        if ((out.shared ?? null) !== null) {
+          if (!shared || out.write !== "challenge") throw new Error("The shared admission does not fit this send");
+          await writeShared({ run }, environment, browserHash, out.shared);
+        } else if (shared && out.write === "challenge") throw new Error("The shared gate was not judged");
         await written(run, SPEND, [environment, out.eventId, "send", email, source, out.window]);
         await run(PRUNE_LIMITS, [environment, out.window]);
         if (out.write !== "challenge") return out.value;

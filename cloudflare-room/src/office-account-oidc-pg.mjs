@@ -1,8 +1,11 @@
 // PostgreSQL store for the Google login state, on the refresh store's
 // transaction and teardown. Openings are serialised by one advisory lock per
 // environment, so the admission window cannot be overrun; a browser's row is
-// locked for claim and settle.
+// locked for claim and settle. With sharedAdmission: true (default off) an
+// opening first takes the shared login gate of office-account-login-admission-pg.mjs,
+// then this method's gate: shared first, in every transaction that takes both.
 
+import { enterSharedGate, writeShared } from "./office-account-login-admission-pg.mjs";
 import { primaryTransaction } from "./office-account-refresh-pg.mjs";
 
 const LOGINS = "account_synthetic.account_oidc_logins";
@@ -37,8 +40,9 @@ const view = row => row && { stateHash: row.state_hash, priorHash: row.prior_has
   redirectUri: row.redirect_uri, nonce: row.nonce, verifier: row.verifier, expiresAt: Number(row.expires_at),
   claimed: row.claimed === "true", consumed: row.consumed === "true" };
 
-export function createPgAccountOidcStore({ pool } = {}) {
+export function createPgAccountOidcStore({ pool, sharedAdmission = false } = {}) {
   if (typeof pool?.connect !== "function") throw new TypeError("An injected pool is required");
+  if (typeof sharedAdmission !== "boolean") throw new TypeError("sharedAdmission must be a boolean");
   const written = async (run, sql, values) => {
     if ((await run(sql, values)).rowCount !== 1) throw new Error("Row was not written");
   };
@@ -46,10 +50,16 @@ export function createPgAccountOidcStore({ pool } = {}) {
   return Object.freeze({
     open({ environment, browserHash, signal }, decide) {
       return primaryTransaction(pool, signal, async ({ one, run }) => {
+        // Shared gate first, then this method's gate.
+        const shared = sharedAdmission ? await enterSharedGate({ one, run }, environment, browserHash) : undefined;
         await run(GATE, [environment]);
         const row = view(await one(ROW, [environment, browserHash]));
-        const { value, write } = await decide(row, async at => Number((await one(COUNT, [environment, at])).n));
+        const { value, write } = await decide(row, async at => Number((await one(COUNT, [environment, at])).n), shared);
         if (write === null) return value;
+        if ((write.shared ?? null) !== null) {
+          if (!shared) throw new Error("No shared gate was taken");
+          await writeShared({ run }, environment, browserHash, write.shared);
+        } else if (shared) throw new Error("The shared gate was not judged");
         await written(run, ADMIT, [environment, write.admissionId, write.expiresAt]);
         await written(run, OPEN, [environment, browserHash, write.stateHash, write.priorHash, write.clientId,
           write.redirectUri, write.nonce, write.verifier, write.expiresAt]);

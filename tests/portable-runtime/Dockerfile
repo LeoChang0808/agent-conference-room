@@ -71,6 +71,9 @@ COPY cloudflare-room/src/portable-google-login.mjs cloudflare-room/src/portable-
 COPY cloudflare-room/src/portable-google-synthetic-provider.mjs cloudflare-room/src/portable-google-synthetic-provider.mjs
 COPY tests/portable-runtime/account-login-runtime.mjs tests/portable-runtime/account-login-runtime.mjs
 COPY tests/portable-runtime/account-login.mjs tests/portable-runtime/account-login.mjs
+COPY cloudflare-room/schema/office-account-admission-postgres.sql cloudflare-room/schema/office-account-admission-postgres.sql
+COPY cloudflare-room/src/office-account-login-admission.mjs cloudflare-room/src/office-account-login-admission.mjs
+COPY cloudflare-room/src/office-account-login-admission-pg.mjs cloudflare-room/src/office-account-login-admission-pg.mjs
 COPY --from=office_scene /scene.svg tests/portable-runtime/scene.svg
 
 FROM runtime AS default-runtime

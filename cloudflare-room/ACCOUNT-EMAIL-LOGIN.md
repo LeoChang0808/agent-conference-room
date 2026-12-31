@@ -53,3 +53,5 @@ ROOM_PG_BIN=<含 initdb 的目錄> \
 ```
 
 Schema：read →（sign-in，只有銜接測試需要）→ `office-account-email-postgres.sql`，只用專用的合成資料庫。
+
+可選的共用登入 admission（`sharedAdmission`，預設關閉）：見 [ACCOUNT-LOGIN-ADMISSION.md](ACCOUNT-LOGIN-ADMISSION.md) 的「接線」；開啟時 send 在同一交易先取共用 gate 再取 `email_otp`，本方法的計數仍保留。上面表格與清單中「沒有 admission」描述的是預設關閉時的行為。
