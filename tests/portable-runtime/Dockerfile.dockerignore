@@ -4,6 +4,7 @@
 !tests/portable-runtime/package-lock.json
 !cloudflare-room/schema/office-room-storage-postgres.sql
 !cloudflare-room/src/office-auth-fixture.mjs
+!cloudflare-room/src/office-room-notify-http.mjs
 !cloudflare-room/src/office-room-outbox.mjs
 !cloudflare-room/src/office-room-recovery.mjs
 !cloudflare-room/src/office-room-storage-pg.mjs

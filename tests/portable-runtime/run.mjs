@@ -1,5 +1,6 @@
 // Test-only container entrypoint. Every database is created inside this process's
 // private temporary directory. No caller can supply an existing DB destination.
+import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -64,10 +65,11 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled, previewEnabled) {
+async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
+  let notification, reportHint, notificationTimer;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -103,7 +105,7 @@ async function run(enabled, smokeEnabled, previewEnabled) {
         "-o", `-h '' -k '${directory}' -p 5432`, "start"]);
     };
     let options = {};
-    let apiPool, mcpUrl;
+    let apiPool, mcpUrl, notificationEvidence;
     if (enabled) {
       directory = await mkdtemp("/tmp/ai-office-runtime-");
       const data = join(directory, "data");
@@ -124,6 +126,27 @@ async function run(enabled, smokeEnabled, previewEnabled) {
       }
       const who = await identities(apiPool, Date.now);
       options = { ...RUNTIME, ...who, pool: apiPool, workerPool: pool(DB, 4), startTimeoutMs: 2500, stopTimeoutMs: 3000 };
+      if (notifyEnabled) {
+        const { createRoomNotificationHttp } = await import("../../cloudflare-room/src/office-room-notify-http.mjs");
+        const { createSyntheticRecipientSink } = await import("../../cloudflare-room/src/office-room-outbox.mjs");
+        const { officeId, roomId, grantRef } = RUNTIME.registry[0];
+        const scope = { environment: "test", officeId, roomId };
+        const openStore = scope => createPgRoomStoragePort({ ...scope, pool: options.workerPool });
+        const { batchSize, maxAttempts, leaseMs, deliveryTtlMs } = RUNTIME.workerLimits;
+        const sink = createSyntheticRecipientSink({ ...scope, grantRef, recipient: "dot", openStore,
+          enabled: true, now: Date.now, limits: { batchSize, maxAttempts, leaseMs, deliveryTtlMs } });
+        notification = createRoomNotificationHttp({ ...scope, recipient: "dot", sink, enabled: true });
+        await notification.start();
+        options.registry = [RUNTIME.registry[0]];
+        options.transport = async (message, receive, signal) => {
+          await notification.transport(message, receive, signal);
+          if (message.seq === 4) reportHint = message;
+        };
+        const storage = openStore({ ...scope, enabled: true });
+        notificationEvidence = () => storage.transaction(tx => Promise.all([
+          tx.get("receipt:4:dot"), tx.get("start:t:1:e3"), tx.get("ready:t:1:e3"),
+        ]));
+      }
     }
     checkStopping();
     runtime = createPortableRuntime({ ...options, enabled });
@@ -174,12 +197,41 @@ async function run(enabled, smokeEnabled, previewEnabled) {
     originWritten = true;
     clearTimeout(bootTimer);
     console.log(enabled ? "runtime_synthetic_ready" : "runtime_health_only");
+    if (notifyEnabled) {
+      notificationTimer = setTimeout(() => {
+        console.error("runtime_notification_smoke_timeout");
+        process.exitCode = 1;
+        requestStop();
+      }, 35000).unref();
+    }
     if (smokeEnabled) {
       await smoke(origin, apiPool, stop.signal);
       checkStopping();
       await meeting.smoke(mcpUrl, stop.signal);
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
+      if (notification) {
+        assert.ok(reportHint, "Worker did not deliver the report over HTTP");
+        const before = await notificationEvidence();
+        assert.equal(before[0]?.schema, "ai-office.receipt.v1");
+        assert.equal(before[0].deliveryId, reportHint.deliveryId);
+        assert.ok(before[1] && before[2]);
+        await notification.send(reportHint, stop.signal);
+        assert.deepEqual(await notificationEvidence(), before);
+        console.log("synthetic_notification_receipt_replayed");
+
+        await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "immediate", "stop"]);
+        startAttempted = false;
+        try {
+          await assert.rejects(notification.send(reportHint, stop.signal), { code: /^(E_NOTIFY_UNAVAILABLE|E_NOTIFY_REJECTED)$/ });
+        } finally {
+          if (!stop.signal.aborted) await startPostgres();
+        }
+        checkStopping();
+        await notification.send(reportHint, stop.signal);
+        assert.deepEqual(await notificationEvidence(), before);
+        console.log("synthetic_notification_receipt_recovered");
+      }
       if (preview) {
         assertRuntimeQuota(await preview.completed(stop.signal, previewInstance));
         await query(previewQuotaPool, "ALTER TABLE office_quota_synthetic.readings RENAME TO unavailable_readings");
@@ -208,29 +260,36 @@ async function run(enabled, smokeEnabled, previewEnabled) {
   } finally {
     clearTimeout(bootTimer);
     clearTimeout(previewTimer);
+    clearTimeout(notificationTimer);
     requestStop();
     async function cleanup(work) {
-      try { await work(); }
+      try { await work(); return true; }
       catch {
         console.error("runtime_cleanup_failed");
         process.exitCode = 1;
+        return false;
       }
     }
     if (originWritten) await cleanup(() => rm(ORIGIN_FILE));
     if (mcpWritten) await cleanup(() => rm(MCP_FILE));
     if (preview) await cleanup(() => preview.close());
     if (meeting) await cleanup(() => meeting.close());
-    if (runtime) await cleanup(() => runtime.stop());
-    await cleanup(async () => {
-      const ended = await Promise.allSettled(pools.map(value => value.end()));
-      if (ended.some(result => result.status === "rejected")) throw new Error("Pool cleanup failed");
-    });
-    let canRemove = !startAttempted;
-    if (startAttempted) await cleanup(async () => {
-      await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "fast", "stop"]);
-      canRemove = true;
-    });
-    if (directory && canRemove) await cleanup(() => rm(directory, { recursive: true, force: true }));
+    const workerStopped = !runtime || await cleanup(() => runtime.stop());
+    const channelDrained = !notification || await cleanup(() => notification.close());
+    // A receiver can still hold a checkout if its bounded drain failed. Leave
+    // teardown to the disposable container in that case.
+    if (!notification || (workerStopped && channelDrained)) {
+      await cleanup(async () => {
+        const ended = await Promise.allSettled(pools.map(value => value.end()));
+        if (ended.some(result => result.status === "rejected")) throw new Error("Pool cleanup failed");
+      });
+      let canRemove = !startAttempted;
+      if (startAttempted) await cleanup(async () => {
+        await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "fast", "stop"]);
+        canRemove = true;
+      });
+      if (directory && canRemove) await cleanup(() => rm(directory, { recursive: true, force: true }));
+    }
     // Keep the unref'ed watchdog armed if a leaked handle prevents process exit.
     if (process.exitCode !== 1) console.log("runtime_stopped");
   }
@@ -239,8 +298,8 @@ async function run(enabled, smokeEnabled, previewEnabled) {
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify"].includes(args)) {
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;

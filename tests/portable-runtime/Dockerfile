@@ -9,6 +9,7 @@ COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
 COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
+COPY cloudflare-room/src/office-room-notify-http.mjs cloudflare-room/src/office-room-notify-http.mjs
 COPY cloudflare-room/src/office-room-outbox.mjs cloudflare-room/src/office-room-outbox.mjs
 COPY cloudflare-room/src/office-room-recovery.mjs cloudflare-room/src/office-room-recovery.mjs
 COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs

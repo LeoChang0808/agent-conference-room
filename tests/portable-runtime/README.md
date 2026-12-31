@@ -24,6 +24,22 @@ docker compose --env-file /dev/null -f tests/portable-runtime/compose.yaml run -
 
 預期日誌依序出現 `runtime_synthetic_ready`、`synthetic_smoke_ready`、`synthetic_mcp_meeting_9_of_9`、`runtime_stopped`，退出碼為 0。Marker 只證明合成 worker 已達可執行狀態。重複與遺漏 hint 的覆蓋由既有 runtime 合約套件提供。
 
+## 選用通知 smoke
+
+使用已建好的同一個固定 runtime 映像。此模式不需預覽場景或 Compose 部署。
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-runtime-test:local --synthetic --smoke --notify
+```
+
+這個選項讓 worker 用固定合成房間與 Dot 席次，透過容器內臨時 loopback HTTP 傳送提示。Smoke 驗證 report 確實收到 HTTP 確認，並從同一 PostgreSQL 讀回對應的 receipt、acceptance-start 和 ready 記錄。重送不得改變這三筆記錄。接著停止這次的臨時 PG，要求傳送失敗，重啟同一 PG 後在原通道重送，再比對同一組持久記錄。預期出現 `synthetic_notification_receipt_replayed`、`synthetic_notification_receipt_recovered` 與 `runtime_stopped`，退出碼 0。HTTP 204 只代表本機合成接收端確認，沒有喚醒實際 agent。
+
+停止時依序等待 worker 停止、通知通道 drain、pool 關閉，再停止 PG。worker 或通道逾時會以失敗退出，由一次性容器清理剩餘程序，避免在仍有收據操作時先關 pool。既有模式不啟動這個通知通道。
+
 ## 邊界
 
 - 首次建置需要取得已鎖定 digest 的 Node 與 PostgreSQL 映像，以及 runtime lockfile 的 npm 套件。Lockfile 只收錄既有 PG runner 的 14 個鎖定套件與 Cloudflare lockfile 的 15 個 MCP 相關套件，固定 SDK client/server 2.6.0 和 zod 4.6.7。沒有套件版本更新。執行期沒有網路。安裝使用 `npm ci --ignore-scripts --omit=optional --no-audit --no-fund`。
