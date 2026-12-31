@@ -35,3 +35,10 @@
 !cloudflare-room/src/portable-api-pg-readiness.mjs
 !cloudflare-room/test/portable-api-pg.integration.mjs
 !cloudflare-room/test/portable-api-server.test.mjs
+!cloudflare-room/src/portable-runtime.mjs
+!cloudflare-room/test/portable-runtime.test.mjs
+!cloudflare-room/test/portable-runtime-pg.integration.mjs
+!cloudflare-room/test/support/runtime-harness.mjs
+!cloudflare-room/test/support/runtime-client.mjs
+!cloudflare-room/test/support/runtime-settings.mjs
+!cloudflare-room/test/support/runtime-smoke.mjs
