@@ -83,8 +83,18 @@ Dot 統籌驗收；Claude Duet 承擔近期帳號與實作，Grok Bot 主席作�
 - `e105dd2af5bc32c840553b89eeaf11454276ab0d`（Duet patch cc39a4c，tree 915e7fb）：Claude/Grok 合成席各自實行完整任務，跨席操作拒絕、Dot 分別核對；撤銷持有 cursor 的主管後實際 PG crash restart、重建 gate/context，撤銷席讀取/ACK/重送皆拒絕，另一席從未 ACK 項目恢復，start/verification 不重複。獨立記憶體 4/4、PG17 pg/minimal 各 5/5（含父測試）、Node 436 pass（1 PG 另驗）。兩片皆是測試與文件，沒有改 runtime 或新授權。
 - Grok 在公開已推 branch 作 read-only 靜態審查與契約提案，未執行測試、未修改程式。Duet 提交測試與獨立權限提案。Dot 已獨立驗收及分開 push；main/develop 原 Cloudflare 基線不變。8787 已依 Leo 指示關閉；無部署、真 Agent 或真通知，也未開 Production。
 
-## 下一片：獨立合成席授權（待 Leo 核准）
+## 02:11 獨立合成席授權提案（歷史：02:34 已核准）
 
 - 建議獨立 Test-only MCP 工具 `office_task_write/read`、`office_event_read`、`office_inbox_read/ack`，分別綁 `office.task:write/read`、`office.inbox:read/ack`；只有既有 task model 才能決定角色、房間、事件與 attempt，身份不可由 client 參數指定。Dot 可建立（內含分派）、核對、要求重做、關閉或取消別席工作；Grok/Claude 只讀寫自己的已分派任務及自己的 inbox/ACK。Owner 保持原唯讀權，operator 仅測試 fixture，不可經 MCP 建立／撤銷 grant。既有 meeting scopes/tools 不變且不能升級。無對外 HTTP 或 ingress。
 - 合成憑證只在獨立暫時 PG，隨機 fake bearer 僅在測試 client 記憶體、DB 只存 digest；每席每房最多一張有效，期限建議最長 1h、換發不延長原 Grant；cursor 最長 15 分鐘，綁 grant/epoch/recipient/room/purpose，拒絕跨域及過期，從 last ACK 重讀而不跳過。撤銷必須在 operation 同一交易／鎖邊界有效；不得僅於 resolver 驗證後放行 stale credential。覆蓋雙 pool 撤銷與 commit race、重放、舊 scope、default-off 無 schema/tool、回應與 log 無 bearer/digest/grantRef/internal records；限流及 audit 容量於孤立合成測試明訂有界值。驗收不得將 fake credentials 稱為真實 agent 身份。
 - 真實 provider、永久資料、外部 agent manual-pull、備份復原 quarantine（獨立可信 revocation/checkpoint、epoch、receipt reconciliation）、真通知及喚醒另行設計與驗證核准。先完成最小三席協作，再擴展 S4 dashboard/mobile；不提前 Production。待 Leo 核准上述合成席讀寫範圍才進入實作。
+
+
+## 01/01 03:45 S3 合成三席獨立權限驗收
+
+- Leo 02:34 核准僅隔離的合成 Test 三席權限（四 scopes、五 MCP tools，無實際 Agent 或真憑證）。Duet 主管分兩片實作，Grok 主席在 e318546 做靜態 QA，未執行測試；Dot 重現憑證原文／digest／grantRef 被任務內容回傳的缺陷，退回修正。
+- A `b4f831f5cb3be17f79b296d83cea1fd700aca7ed`（修訂 8584e0c，tree `3d081034c59cffa98791de2068e90eaaeed8f330`）：預設關閉的持久合成逐席憑證、房間交易內的 credential／grant／scope／role／rate 限制；同房最多 64 張合成歷史憑證，任一席只有一張有效，最長 1h 且不得超過 grant 到期。測試拒絕 5 個額外原樣 canary（bearer、digest、grantRef、bearer body、uppercase digest），不存原始 bearer；PG17 pg/minimal 各 10/10，Node 444 pass、1 PG 另驗。編碼、切片或混淆的憑證不是完整 DLP 問題已解決，不可接真實憑證或敏感資料。
+- B `c3d6835a21daeab2fa0ade56ec1bde340b3c0958`（Duet B'' 477cecf，原 tree 8c12bf2；Dot 僅另修測試 ID 前綴，最終 tree `b89af973ffc1e9cc2a4e4a4e31922c86d4fc241d`）：既有 loopback /mcp binding 顯式 opt-in，五個 task/inbox 工具與原三個會議工具／scope 隔離，禁止 client 選 room、seat 或 grant；保留既有 owner 唯讀。cursor 在同一交易內綁定 seat/grant/credential epoch、room、position、purpose、generation，<=15 分鐘，重讀不延長原期限；過期重讀保留未 ACK 項目，新 generation 與舊不同；舊 token 不復活。拒絕 accessor，先複製純資料。每席每 room 每目的每 inbox position 僅一個 slot（不是整庫清理機制）。沒有新增 HTTP 路徑、runtime 模式、通知或任何真實 Agent 權限。
+- 驗收：鎖定 MCP SDK 2.6.0，Node 全套 446 pass、1 PG 另驗；實際 PG17 pg 8.23.1 及 minimal 各 13/13（兩個 test suite，含父測試）。Duet 自報 PG16 初次 MCP 測試偶發失敗；Dot 在 PG17 重現：隨機 bearer body 可能以 - 或 _ 開頭，SDK 先拒絕不合法 taskId，測試誤期待 domain error。測試修正 alphanumeric 前綴使資料進入正確安全 gate；產品拒絕並無越權。修正後兩種 PG17 driver 各追加 10 次 MCP PG 完整測試（每次 2/2），全通過。沒有將 PG16 原因宣稱已實際在 PG16 驗證。
+- Docker 本機新映像 `sha256:8612a8cf5f963bf398430d0021538078793f9fcc21b7281d627e6d4e6d218a0b`：標準無網路 build 的 npm ci 未完成，停止該次 build；在一次性追蹤原始碼副本中僅替換 Dockerfile 的依賴安裝 stage 為原已驗收鎖定映像（SDK client/server 2.6.0、pg 8.23.1、zod 4.6.7），其餘 pinned PG base、copy graph 及預覽 target 照原 Dockerfile 建置，不改 repo Dockerfile／依賴鎖。Network-none default、mcp-credentials、notify、preview、account-shell、account-login、email-login 七模式各退出 0、runtime_stopped。這是既有模式回歸；B 工具尚未接線 runtime mode，實際 B 工具由隔離記憶體／PG17 官方 SDK loopback 測試。沒有啟動 8787 互動預覽，沒有真外部通知、真 Agent 或正式部署。
+- A/B 分開 commit/push，main/develop 保持 7e38ee3。下一步優先規劃受控的 runtime 測試接線與最小私有 manual pull，以獨立可信的 restore/quarantine/revocation checkpoint、隔離 credentials、真 identity/authorization、接入能力和 user 批准為前提；先完成可用的三席交接，再做實際喚醒通知（hint-only 送達與 wake 分開驗證）、S4 真額度 dashboard、mobile。現在只證明合成三席 task/inbox 及隔離；未連上真 Grok/Duet/Dot，也不能稱為正式可用。Production 1.0.0 仍關閉，後續另行核准。
