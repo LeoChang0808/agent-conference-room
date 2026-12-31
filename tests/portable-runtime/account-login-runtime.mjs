@@ -16,6 +16,10 @@ import { createPgAccountSignInStore } from "../../cloudflare-room/src/office-acc
 import { createSyntheticMeetingContextSource, createSyntheticMeetingService } from "../../cloudflare-room/src/office-room-meeting-service.mjs";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
+import { createPgAccountEmailStore } from "../../cloudflare-room/src/office-account-email-pg.mjs";
+import { createAccountEmailLogin } from "../../cloudflare-room/src/office-account-email.mjs";
+import { createPortableEmailLogin } from "../../cloudflare-room/src/portable-email-login.mjs";
+import { createSyntheticEmailMailbox } from "../../cloudflare-room/src/portable-email-synthetic-mailbox.mjs";
 import { createPortableGoogleLogin } from "../../cloudflare-room/src/portable-google-login.mjs";
 import { createSyntheticGoogleProvider } from "../../cloudflare-room/src/portable-google-synthetic-provider.mjs";
 
@@ -23,12 +27,16 @@ const scope = { officeId: "office-syn-login", roomId: "room-syn-login" };
 const loginOrigin = "https://account-runtime.invalid";
 const subject = "synthetic-runtime-owner";
 const title = "Synthetic owner workspace";
+// The one address the optional synthetic Email login accepts. It is not seeded:
+// it signs in as a new, pending account with no membership, never as the owner.
+export const SYNTHETIC_EMAIL = "pending-person@account-runtime.invalid";
+const PENDING_POLICY = Object.freeze({ stock: 5, window: 5, windowMs: 3_600_000 });
 
-export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0 }) {
+export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0, emailLogin: emailOn = false }) {
   signal?.throwIfAborted();
   const client = await pool.connect();
   try {
-    for (const file of ["read", "signin", "oidc"]) {
+    for (const file of ["read", "signin", "oidc", ...(emailOn === true ? ["email", "admission"] : [])]) {
       const schema = await readFile(new URL(`../../cloudflare-room/schema/office-account-${file}-postgres.sql`, import.meta.url), "utf8");
       for (const sql of schema.replace(/^\s*--.*$/gm, "").split(";").map(value => value.trim()).filter(Boolean)) {
         signal?.throwIfAborted();
@@ -49,7 +57,14 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listen
     }
   } finally { client.release(); }
 
+  // One single-process synthetic clock for every core and store here. With the
+  // Email opt-in both login methods judge the shared admission by this same
+  // clock in this one process; no multi-host clock-skew guarantee is made.
   const common = { environment: "test", enabled: true, now: Date.now };
+  // Shared cross-method admission is wired only with the Email opt-in; the
+  // default and Google-only modes are unchanged.
+  const sharedAdmission = emailOn === true;
+  const SHARED_LIMIT = 8;
   const contexts = createSyntheticMeetingContextSource();
   const meetingScope = { ...scope, environment: common.environment };
   const meeting = createSyntheticMeetingService({ ...common, ...scope, contexts,
@@ -69,15 +84,30 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listen
   await meeting.agent(agent, "submit", { roomId: meetingId, phase: "proposal", text: "Synthetic fixture outline." });
 
   const syntheticProvider = createSyntheticGoogleProvider({ subject, now: common.now });
-  const login = createAccountGoogleLogin({ ...common, store: createPgAccountOidcStore({ pool }),
+  // One ephemeral signing secret and one origin: the Email login, when enabled,
+  // reuses the same signed browser generation and cookie as the Google login.
+  const secret = randomBytes(32).toString("base64url");
+  const login = createAccountGoogleLogin({ ...common, store: createPgAccountOidcStore({ pool, ...(sharedAdmission ? { sharedAdmission: true } : {}) }),
     provider: syntheticProvider, origin: loginOrigin, clientId: "synthetic-runtime",
-    secret: randomBytes(32).toString("base64url"), admissionLimit: 8 });
+    secret, admissionLimit: 8, ...(sharedAdmission ? { sharedAdmission: { limit: SHARED_LIMIT } } : {}) });
+  const email = {};
+  if (emailOn === true) {
+    // Explicitly fake delivery: codes stay in this process's memory for the
+    // requesting browser only. No mail, SMTP or provider exists here.
+    const syntheticMailbox = createSyntheticEmailMailbox({ now: common.now });
+    const core = createAccountEmailLogin({ ...common, store: createPgAccountEmailStore({ pool, sharedAdmission: true }),
+      sharedAdmission: { limit: SHARED_LIMIT }, deliver: syntheticMailbox.deliver,
+      key: randomBytes(32).toString("base64url"), secret, origin: loginOrigin });
+    email.syntheticMailbox = syntheticMailbox;
+    email.emailLogin = createPortableEmailLogin({ ...common, login: core, signInStore: createPgAccountSignInStore({ pool }),
+      policy: PENDING_POLICY, addresses: [SYNTHETIC_EMAIL] });
+  }
   // With no pending-account policy, only an already seeded identity may sign in.
   const googleLogin = createPortableGoogleLogin({ ...common, login, signInStore: createPgAccountSignInStore({ pool }) });
   const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId });
   const server = createPortableAccountServer({
     enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
-    listenPort,
+    listenPort, ...email,
     reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
     refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
     logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),

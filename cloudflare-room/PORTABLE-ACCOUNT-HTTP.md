@@ -28,6 +28,11 @@ createPortableAccountServer({ enabled, scope: { officeId, roomId }, reader, refr
 
 與 D1 的差異（刻意更嚴）：D1 未帶參數時挑該帳號第一個已核准房間，這裡是 server 固定一間（其他帳號得 403）；D1 接受單一 `officeId`、任意順序、百分號編碼與多餘參數，這裡都拒絕；帶 body 回 400；D1 接受沒有 `Origin` 也沒有 metadata 的 `GET`（包含直接開網址），這裡一律 403，比對測試因此讓每個請求帶明確的 `Origin`；錯 Host／Origin 回 403（D1 以 URL origin 回 404）。
 
+## 合成 Email OTP 登入（預設關閉）
+
+只有注入 `emailLogin` 與 `syntheticMailbox` 時才有 `/auth/email/*`；否則 404。細節、假的瀏覽器內信箱與限制見
+PORTABLE-EMAIL-LOGIN.md。它沿用 Google 合成登入的簽章瀏覽器 cookie，不另建 cookie 機制；不宣稱跨方法隔離。
+
 ## 正式上線前的門檻（未做，也沒有授予任何權限）
 
 1. **DB 層不可復活：** 欄位權限擋不住把 `revoked_at` 改回 `NULL`。需 trigger 禁止清除撤銷，或受限的 `SECURITY DEFINER` 函式。

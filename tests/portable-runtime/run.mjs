@@ -67,7 +67,8 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled, accountLoginEnabled = false) {
+async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled, accountLoginEnabled = false,
+  emailLoginEnabled = false) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
@@ -180,7 +181,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
       const { createAccountLoginRuntime } = await import("./account-login-runtime.mjs");
       // The smoke stays on an ephemeral loopback port; only the explicit mode takes the fixed one.
       accountLogin = await createAccountLoginRuntime({ pool: pool(DB, 4), sceneSvg: preRenderedScene, signal: stop.signal,
-        listenPort: smokeEnabled ? 0 : ACCOUNT_LOGIN_PORT });
+        listenPort: smokeEnabled ? 0 : ACCOUNT_LOGIN_PORT, emailLogin: emailLoginEnabled });
       accountLoginOrigin = await accountLogin.start();
       checkStopping();
       if (!smokeEnabled) {
@@ -189,6 +190,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
         if (!address) throw new Error("No container interface to publish");
         accountRelay = await loopbackRelay({ address, port: ACCOUNT_LOGIN_PORT });
         console.log("synthetic_account_login_ready");
+        if (emailLoginEnabled) console.log("synthetic_email_login_ready");
       }
     }
     if (previewEnabled) {
@@ -243,6 +245,13 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
         await smokeAccountLogin({ runtime: accountLogin, origin: accountLoginOrigin, signal: stop.signal });
         checkStopping();
         console.log("synthetic_account_login_workspace_office_logout");
+        if (emailLoginEnabled) {
+          const { smokeEmailLogin } = await import("./account-login.mjs");
+          const { SYNTHETIC_EMAIL } = await import("./account-login-runtime.mjs");
+          await smokeEmailLogin({ runtime: accountLogin, origin: accountLoginOrigin, email: SYNTHETIC_EMAIL, signal: stop.signal });
+          checkStopping();
+          console.log("synthetic_email_login_pending_403_owner_denied_logout");
+        }
       }
       if (accountShellEnabled) {
         const { smokeAccountShell } = await import("./account-shell.mjs");
@@ -340,8 +349,10 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell", "--synthetic --smoke --account-login", "--synthetic --account-login"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"), args.endsWith("--account-login"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell", "--synthetic --smoke --account-login", "--synthetic --account-login", "--synthetic --account-login --email-login", "--synthetic --smoke --account-login --email-login"].includes(args)) {
+  // The synthetic Email login is off unless one of the two named Email modes is given.
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"), args.endsWith("--account-login") || args.endsWith("--email-login"),
+    args.endsWith("--account-login --email-login"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;

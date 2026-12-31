@@ -63,9 +63,10 @@ export function createPortableEmailLogin({ login, signInStore, policy = null, ad
 
   return Object.freeze({
     /** A signed anonymous browser value. Writes nothing. */
-    async bootstrap() {
+    async bootstrap({ reuse = null } = {}) {
       gate();
-      return login.bootstrap();
+      // Only a value the core itself verifies as signed and live is reused.
+      return login.bootstrap({ reuse: typeof reuse === "string" && OPAQUE.test(reuse) ? reuse : null });
     },
     /** Always "accepted": whether a code was sent is not told. */
     async send({ browser, csrf, priorToken = null, email } = {}) {

@@ -69,11 +69,16 @@ COPY cloudflare-room/src/office-account-signin-pg.mjs cloudflare-room/src/office
 COPY cloudflare-room/src/office-account-signin.mjs cloudflare-room/src/office-account-signin.mjs
 COPY cloudflare-room/src/portable-google-login.mjs cloudflare-room/src/portable-google-login.mjs
 COPY cloudflare-room/src/portable-google-synthetic-provider.mjs cloudflare-room/src/portable-google-synthetic-provider.mjs
+COPY cloudflare-room/schema/office-account-email-postgres.sql cloudflare-room/schema/office-account-email-postgres.sql
+COPY cloudflare-room/src/office-account-email-pg.mjs cloudflare-room/src/office-account-email-pg.mjs
+COPY cloudflare-room/src/office-account-email.mjs cloudflare-room/src/office-account-email.mjs
+COPY cloudflare-room/src/portable-email-login.mjs cloudflare-room/src/portable-email-login.mjs
+COPY cloudflare-room/src/portable-email-synthetic-mailbox.mjs cloudflare-room/src/portable-email-synthetic-mailbox.mjs
+COPY cloudflare-room/schema/office-account-admission-postgres.sql cloudflare-room/schema/office-account-admission-postgres.sql
+COPY cloudflare-room/src/office-account-login-admission-pg.mjs cloudflare-room/src/office-account-login-admission-pg.mjs
+COPY cloudflare-room/src/office-account-login-admission.mjs cloudflare-room/src/office-account-login-admission.mjs
 COPY tests/portable-runtime/account-login-runtime.mjs tests/portable-runtime/account-login-runtime.mjs
 COPY tests/portable-runtime/account-login.mjs tests/portable-runtime/account-login.mjs
-COPY cloudflare-room/schema/office-account-admission-postgres.sql cloudflare-room/schema/office-account-admission-postgres.sql
-COPY cloudflare-room/src/office-account-login-admission.mjs cloudflare-room/src/office-account-login-admission.mjs
-COPY cloudflare-room/src/office-account-login-admission-pg.mjs cloudflare-room/src/office-account-login-admission-pg.mjs
 COPY --from=office_scene /scene.svg tests/portable-runtime/scene.svg
 
 FROM runtime AS default-runtime

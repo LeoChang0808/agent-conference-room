@@ -71,10 +71,18 @@ export function createAccountGoogleLogin({ store, provider, secret, origin, clie
   const inStore = (name, request, decide) =>
     withinDeadline(timeoutMs, signal => store[name]({ environment, ...request, signal }, decide));
 
-  /** A signed anonymous browser value. Writes nothing. */
-  async function bootstrap() {
+  /**
+   * A signed anonymous browser value. Writes nothing. `reuse`, when given, is the
+   * value the browser already holds: it is returned unchanged (reused: true, same
+   * expiry, never extended) only if this core's own verification finds it signed
+   * for this origin and still live; anything else gets a fresh value.
+   */
+  async function bootstrap({ reuse = null } = {}) {
     gate();
-    return Object.freeze({ browser: await issueBootstrap(secret, origin, clock()) });
+    if (typeof reuse === "string" && isLiveBootstrap(await readBootstrap(secret, origin, reuse), clock())) {
+      return Object.freeze({ browser: reuse, reused: true });
+    }
+    return Object.freeze({ browser: await issueBootstrap(secret, origin, clock()), reused: false });
   }
 
   /**

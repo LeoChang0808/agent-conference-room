@@ -60,6 +60,11 @@
 !cloudflare-room/src/portable-google-synthetic-provider.mjs
 !tests/portable-runtime/account-login-runtime.mjs
 !tests/portable-runtime/account-login.mjs
-!cloudflare-room/schema/office-account-admission-postgres.sql
+!cloudflare-room/schema/office-account-email-postgres.sql
+!cloudflare-room/src/office-account-email-pg.mjs
+!cloudflare-room/src/office-account-email.mjs
+!cloudflare-room/src/portable-email-login.mjs
+!cloudflare-room/src/portable-email-synthetic-mailbox.mjs
 !cloudflare-room/src/office-account-login-admission.mjs
 !cloudflare-room/src/office-account-login-admission-pg.mjs
+!cloudflare-room/schema/office-account-admission-postgres.sql

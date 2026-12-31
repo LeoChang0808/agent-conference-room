@@ -51,9 +51,10 @@ export function createPortableGoogleLogin({ login, signInStore, policy = null, e
   const priorHash = token => (typeof token === "string" && OPAQUE.test(token) ? digest(token) : null);
 
   return Object.freeze({
-    async bootstrap() {
+    async bootstrap({ reuse = null } = {}) {
       gate();
-      return login.bootstrap();
+      // Only a value the core itself verifies as signed and live is reused.
+      return login.bootstrap({ reuse: typeof reuse === "string" && OPAQUE.test(reuse) ? reuse : null });
     },
     /** "opened" with the provider location, or "stale", "busy", "limited". */
     async start({ browser, priorToken = null } = {}) {

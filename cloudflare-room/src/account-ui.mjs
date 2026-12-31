@@ -123,7 +123,7 @@ const copy = {
   zh: {
     brand:"AI 辦公室", test:"合成 Test", heading:"帳號與工作區", intro:"登入後，查看你有權限存取的合成工作區。",
     loadingTitle:"檢查登入狀態", loading:"正在載入…", signIn:"登入工作區", signInText:"請使用合成 Test 帳號。",
-    syntheticLogin:"合成 Test 登入", officeLink:"前往辦公室", localLoginIntro:"本機 Docker Test · 合成資料。可使用合成 Test 登入；Email 驗證和帳號連結目前無法使用。",
+    syntheticLogin:"合成 Test 登入", syntheticEmailLogin:"合成 Test Email 登入（不寄出真實郵件）", officeLink:"前往辦公室", localLoginIntro:"本機 Docker Test · 合成資料。可使用合成 Test 登入；Email 驗證和帳號連結目前無法使用。",
     localTestOnly:"本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。",
     googleTestOnly:"請使用獲准的 Google 測試帳號。工作區僅顯示合成資料。", google:"使用 Google 登入", or:"或使用 Email", email:"合成 Email 地址", send:"發送驗證碼", resend:"重新發送",
     otp:"八位數驗證碼", verify:"驗證並登入", sent:"若地址符合條件，將收到驗證碼。", working:"正在處理…",
@@ -138,7 +138,7 @@ const copy = {
   en: {
     brand:"AI Office", test:"Synthetic Test", heading:"Account & workspace", intro:"Sign in to view your approved synthetic workspace.",
     loadingTitle:"Checking sign-in", loading:"Loading…", signIn:"Sign in", signInText:"Use a synthetic Test account.",
-    syntheticLogin:"Synthetic Test sign-in", officeLink:"Open Office", localLoginIntro:"Local Docker Test · Synthetic data. Synthetic Test sign-in is available. Email verification and account linking are unavailable.",
+    syntheticLogin:"Synthetic Test sign-in", syntheticEmailLogin:"Synthetic Test Email sign-in (no real email is sent)", officeLink:"Open Office", localLoginIntro:"Local Docker Test · Synthetic data. Synthetic Test sign-in is available. Email verification and account linking are unavailable.",
     localTestOnly:"Local Docker Test · Synthetic data. Google sign-in, Email verification and account linking are currently unavailable.",
     googleTestOnly:"Use an approved Google Test account. The workspace contains synthetic data only.", google:"Continue with Google", or:"or use Email", email:"Synthetic email address", send:"Send verification code", resend:"Resend code",
     otp:"Eight-digit verification code", verify:"Verify and sign in", sent:"If the address is eligible, a code will be sent.", working:"Working…",
@@ -176,6 +176,8 @@ function render() {
   $("signed-out").hidden = localPreview || state !== "signedOut";
   const syntheticEntry = $("synthetic-login-entry");
   if (syntheticEntry) syntheticEntry.hidden = state !== "signedOut";
+  const syntheticEmailEntry = $("synthetic-email-login-entry");
+  if (syntheticEmailEntry) syntheticEmailEntry.hidden = state !== "signedOut";
   const officeEntry = $("office-entry");
   if (officeEntry) officeEntry.hidden = state !== "workspace";
   $("otp-form").hidden = !email;
@@ -404,7 +406,7 @@ document.querySelectorAll("[data-lang]").forEach(button => button.addEventListen
 void refresh();
 `;
 
-export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, officeLink = false } = {}) {
+export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false } = {}) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
@@ -423,6 +425,10 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
     body = body.replace('data-copy="localTestOnly">本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。',
       'data-copy="localLoginIntro">本機 Docker Test · 合成資料。可使用合成 Test 登入；Email 驗證和帳號連結目前無法使用。')
       .replace('<div id="signed-out" hidden>', '<a id="synthetic-login-entry" href="/auth/google/test-login" data-copy="syntheticLogin" hidden>合成 Test 登入</a><div id="signed-out" hidden>');
+  }
+  // Only with the explicit synthetic Email opt-in: a fake in-browser mailbox, no provider.
+  if (path === "/account" && localPreview === true && syntheticLogin === true && syntheticEmailLogin === true) {
+    body = body.replace('<div id="signed-out" hidden>', '<a id="synthetic-email-login-entry" href="/auth/email/test-login" data-copy="syntheticEmailLogin" hidden>合成 Test Email 登入（不寄出真實郵件）</a><div id="signed-out" hidden>');
   }
   if (path === "/account" && localPreview === true && officeLink === true) {
     body = body.replace('<div class="actions">', '<div class="actions"><a id="office-entry" href="/" data-copy="officeLink" hidden>前往辦公室</a>');

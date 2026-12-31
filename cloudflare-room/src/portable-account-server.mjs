@@ -62,6 +62,59 @@ const consentPage = state => `<!doctype html><html lang="zh-Hant"><head><meta ch
 <form method="post" action="${CONSENT}"><input type="hidden" name="state" value="${state}">
 <button type="submit">繼續</button></form></body></html>`;
 
+// The synthetic Email OTP login, only when an Email login service and the fake
+// mailbox are injected. It shares the signed browser cookie with Google above.
+const EMAIL_START = "/auth/email/start";
+const EMAIL_SEND = "/auth/email/send";
+const EMAIL_MAILBOX = "/auth/email/synthetic-mailbox";
+const EMAIL_VERIFY = "/auth/email/verify";
+const EMAIL_PAGE = "/auth/email/test-login";
+const EMAIL_SCRIPT = "/auth/email/test-login.js";
+const EMAIL_ROUTES = new Set([EMAIL_START, EMAIL_SEND, EMAIL_MAILBOX, EMAIL_VERIFY, EMAIL_PAGE, EMAIL_SCRIPT]);
+const EMAIL_LOGIN_PAGE = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>合成 Test Email 登入</title>
+<script src="${EMAIL_SCRIPT}" defer></script></head><body>
+<h1>合成 Test Email 登入</h1><p>本機 Test · 只接受伺服器設定的合成 .invalid 地址。不會寄出任何真實 Email。</p>
+<p><label>合成地址 <input id="email" type="email" autocomplete="off"></label>
+<button id="send" type="button">寄送驗證碼（合成）</button></p>
+<section aria-label="合成 Test 信箱"><h2>合成 Test 信箱（假的，非真實 Email）</h2>
+<p>驗證碼只顯示給剛才要求它的同一個瀏覽器，一次，且很快失效。</p>
+<button id="mailbox" type="button">開啟合成 Test 信箱</button><p id="message"></p></section>
+<p><label>驗證碼 <input id="code" inputmode="numeric" autocomplete="off" maxlength="8"></label>
+<button id="verify" type="button">登入</button></p><p id="status" role="status"></p></body></html>`;
+const EMAIL_LOGIN_SCRIPT = `const $ = id => document.getElementById(id);
+let csrf = null;
+const post = (path, body) => fetch(path, { method: "POST", headers: { Accept: "application/json",
+  "Content-Type": "application/json", "X-Account-CSRF": csrf }, body: JSON.stringify(body ?? {}) });
+$("send").addEventListener("click", async () => {
+  $("status").textContent = "";
+  try {
+    const boot = await fetch("${EMAIL_START}", { headers: { Accept: "application/json" } });
+    if (!boot.ok) throw Error();
+    csrf = (await boot.json()).csrf;
+    const sent = await post("${EMAIL_SEND}", { email: $("email").value });
+    if (!sent.ok) throw Error();
+    $("status").textContent = "若地址可用，驗證碼已放入合成 Test 信箱。";
+  } catch { $("status").textContent = "無法寄送，請稍後再試。"; }
+});
+$("mailbox").addEventListener("click", async () => {
+  $("message").textContent = "";
+  try {
+    const box = await post("${EMAIL_MAILBOX}");
+    if (!box.ok) throw Error();
+    const held = await box.json();
+    $("message").textContent = held.available ? "合成驗證碼：" + held.code : "合成 Test 信箱是空的。";
+  } catch { $("message").textContent = "合成 Test 信箱是空的。"; }
+});
+$("verify").addEventListener("click", async () => {
+  $("status").textContent = "";
+  try {
+    const done = await post("${EMAIL_VERIFY}", { email: $("email").value, code: $("code").value });
+    if (!done.ok) throw Error();
+    location.assign("${SIGNED_IN}");
+  } catch { $("status").textContent = "登入未完成，請重新開始。"; }
+});
+`;
+
 const digest = value => createHash("sha256").update(value).digest("hex");
 const cleared = (name, httpOnly) => name + "=; Path=/; Max-Age=0; Secure" + (httpOnly ? "; HttpOnly" : "") + "; SameSite=Lax";
 
@@ -129,7 +182,7 @@ function sameOriginNavigation(headers) {
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
-  googleLogin, syntheticProvider, loginOrigin, ownerSnapshot, listenPort = 0 } = {}) {
+  googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0 } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -142,6 +195,12 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       typeof syntheticProvider?.grant !== "function" || typeof syntheticProvider.bind !== "function" || typeof loginOrigin !== "string" ||
       !/^https:\/\/(?:[a-z0-9-]+\.)+invalid$/.test(loginOrigin))) {
     throw new TypeError("The synthetic login needs a login service, its provider and its .invalid origin");
+  }
+  // The synthetic Email login is mounted only with its service and the fake mailbox.
+  const emailOn = on && emailLogin !== undefined;
+  if (emailOn && (["bootstrap", "send", "finish"].some(name => typeof emailLogin?.[name] !== "function") ||
+      typeof syntheticMailbox?.run !== "function" || typeof syntheticMailbox.take !== "function")) {
+    throw new TypeError("The synthetic Email login needs a login service and its synthetic mailbox");
   }
   const officeOn = on && uiPreview === true && officeShell === true;
   const snapshotOn = officeOn && ownerSnapshot !== undefined;
@@ -220,6 +279,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         req.url === CALLBACK_PATH)) {
       return handleLogin(req, res, headers);
     }
+    if (emailOn && EMAIL_ROUTES.has(req.url)) return handleEmail(req, res, headers);
     const asset = on && uiPreview === true && ASSETS.get(req.url);
     if (asset) {
       if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
@@ -227,7 +287,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
         return refuse(res, 400, "invalid_request");
       }
-      const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, officeLink: snapshotOn });
+      const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn, officeLink: snapshotOn });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);
@@ -342,12 +402,16 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         // An anonymous signed value; nothing is stored.
         let issued;
         try {
-          issued = await bounded(() => googleLogin.bootstrap());
+          // Re-use the live signed common bootstrap this browser already holds, so
+          // switching between login methods keeps one browser digest.
+          issued = await bounded(() => googleLogin.bootstrap({ reuse: browser }));
         } catch {
           return refuse(res, 503, "unavailable");
         }
         if (!issued) return refuse(res, 503, "unavailable");
-        return reply(res, 200, { csrf: issued.browser }, { "Set-Cookie": setCookie(LOGIN_COOKIE, issued.browser, LOGIN_MS / 1000) });
+        // A reused value keeps its cookie as set: no new Set-Cookie, no longer lifetime.
+        return reply(res, 200, { csrf: issued.browser },
+          issued.reused === true ? {} : { "Set-Cookie": setCookie(LOGIN_COOKIE, issued.browser, LOGIN_MS / 1000) });
       }
       const csrf = headers["x-account-csrf"];
       // The value must come back both as the cookie and as the header, from this exact Origin.
@@ -418,6 +482,112 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (result.status !== "signed_in") return go(res, SIGNIN_FAILED);
     return go(res, SIGNED_IN, [setCookie(COOKIE, result.token, SESSION_SECONDS),
       setCookie(CSRF_COOKIE, result.csrf, SESSION_SECONDS, false), setCookie(LOGIN_COOKIE, "", 0)]);
+  }
+
+  /** A small JSON object with exactly the named string fields, or null. */
+  async function jsonFields(req, names) {
+    const type = req.headers["content-type"];
+    const length = Number(req.headers["content-length"]);
+    if (type !== "application/json" || req.headers["transfer-encoding"] !== undefined ||
+        !Number.isSafeInteger(length) || length < 2 || length > 512) return null;
+    let text = "";
+    for await (const chunk of req) {
+      text += chunk;
+      if (text.length > 512) return null;
+    }
+    let value;
+    try { value = JSON.parse(text); } catch { return null; }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    const keys = Object.keys(value);
+    if (keys.length !== names.length || names.some(name => typeof value[name] !== "string" || value[name].length > 254)) return null;
+    return value;
+  }
+
+  async function handleEmail(req, res, headers) {
+    const url = req.url;
+    if (url === EMAIL_PAGE || url === EMAIL_SCRIPT) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intendedAsset(headers, url === EMAIL_SCRIPT ? "script" : "document")) return refuse(res, 403, "forbidden");
+      if (!noBody(req)) return refuse(res, 400, "invalid_request");
+      return url === EMAIL_PAGE ? page(res, "text/html", EMAIL_LOGIN_PAGE) : page(res, "text/javascript", EMAIL_LOGIN_SCRIPT);
+    }
+    if (url === EMAIL_START) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intended(headers)) return refuse(res, 403, "forbidden");
+      if (!noBody(req)) return refuse(res, 400, "invalid_request");
+      // The same signed browser cookie as the Google login; nothing is stored.
+      let issued;
+      try {
+        issued = await bounded(() => emailLogin.bootstrap({ reuse: cookieValue(headers.cookie, LOGIN_COOKIE) }));
+      } catch {
+        return refuse(res, 503, "unavailable");
+      }
+      if (!issued) return refuse(res, 503, "unavailable");
+      // A reused value keeps its cookie as set: no new Set-Cookie, no longer lifetime.
+      return reply(res, 200, { csrf: issued.browser },
+        issued.reused === true ? {} : { "Set-Cookie": setCookie(LOGIN_COOKIE, issued.browser, LOGIN_MS / 1000) });
+    }
+    if (req.method !== "POST") return refuse(res, 405, "method_not_allowed", { Allow: "POST" });
+    const browser = cookieValue(headers.cookie, LOGIN_COOKIE);
+    const csrf = headers["x-account-csrf"];
+    // Before any body, service or storage: same-origin fetch, this exact Origin, and
+    // the signed value back both as cookie and as header.
+    if (!intended(headers) || !headers.origin || !browser || csrf?.length !== 1 || csrf[0] !== browser) {
+      return refuse(res, 403, "forbidden");
+    }
+    const priorToken = sessionToken(headers.cookie);
+    const who = { browserHash: digest(browser), priorHash: priorToken && digest(priorToken) };
+
+    if (url === EMAIL_MAILBOX) {
+      if (!noBody(req) && !(req.headers["content-type"] === "application/json" && Number(req.headers["content-length"]) <= 2)) {
+        return refuse(res, 400, "invalid_request");
+      }
+      for await (const chunk of req) void chunk;
+      // The cookie/header echo alone is insufficient: revalidate the signed,
+      // unexpired bootstrap before exposing the one-use synthetic code.
+      let issued;
+      try {
+        issued = await bounded(() => emailLogin.bootstrap({ reuse: browser }));
+      } catch {
+        return refuse(res, 503, "unavailable");
+      }
+      if (!issued) return refuse(res, 503, "unavailable");
+      if (issued.reused !== true || issued.browser !== browser) {
+        return reply(res, 200, { available: false, synthetic: true });
+      }
+      // Process memory only; the code is shown here once and never put in a URL.
+      const held = syntheticMailbox.take(who);
+      return reply(res, 200, held ? { available: true, synthetic: true, email: held.email, code: held.code }
+        : { available: false, synthetic: true });
+    }
+    if (url === EMAIL_SEND) {
+      const body = await jsonFields(req, ["email"]);
+      if (!body) return refuse(res, 400, "invalid_request");
+      let result;
+      try {
+        result = await bounded(() => syntheticMailbox.run(who, () =>
+          emailLogin.send({ browser, csrf: csrf[0], priorToken, email: body.email })));
+      } catch {
+        return refuse(res, 503, "unavailable");
+      }
+      if (result === null) return refuse(res, 503, "unavailable");
+      // The same answer whether or not the address may sign in.
+      return reply(res, 202, { status: "accepted" });
+    }
+    // Verify.
+    const body = await jsonFields(req, ["email", "code"]);
+    if (!body) return refuse(res, 400, "invalid_request");
+    let result;
+    try {
+      result = await bounded(() => emailLogin.finish({ browser, csrf: csrf[0], priorToken, email: body.email, code: body.code }));
+    } catch {
+      // The outcome may be unknown, so no cookie is set or cleared.
+      return refuse(res, 503, "unavailable");
+    }
+    if (result === null) return refuse(res, 503, "unavailable");
+    if (result.status !== "signed_in") return refuse(res, 401, "signin_failed");
+    return reply(res, 200, { location: SIGNED_IN }, { "Set-Cookie": [setCookie(COOKIE, result.token, SESSION_SECONDS),
+      setCookie(CSRF_COOKIE, result.csrf, SESSION_SECONDS, false), setCookie(LOGIN_COOKIE, "", 0)] });
   }
 
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 2000, requestTimeout: 5000,

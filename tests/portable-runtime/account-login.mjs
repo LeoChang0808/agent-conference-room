@@ -101,6 +101,50 @@ export async function smokeAccountLogin({ runtime, origin, signal }) {
   assert.deepEqual(await runtime.readMeeting(createHash("sha256").update(token).digest("hex")), { available: false });
 }
 
+/**
+ * Opt-in synthetic Email smoke, no network and no real mail: start -> send ->
+ * explicitly fake in-process mailbox -> verify -> a new pending account whose
+ * workspace is 403 and which reads nothing of the owner's Office or meeting.
+ */
+export async function smokeEmailLogin({ runtime, origin, email, signal }) {
+  const { jar, send } = browser(origin, signal);
+  const post = (path, body, extra = {}) => {
+    const text = body === undefined ? undefined : JSON.stringify(body);
+    return send(path, { method: "POST", body: text, headers: { ...FETCH, origin, "x-account-csrf": jar.get(LOGIN),
+      ...(text ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(text)) } : {}), ...extra } });
+  };
+  assert.equal((await send("/auth/email/test-login", { headers: NAV })).status, 200);
+  const boot = await send("/auth/email/start", { headers: FETCH });
+  assert.equal(boot.status, 200);
+  assert.ok(jar.has(LOGIN));
+  // The same signed value comes back while live; it is not reissued.
+  const again = await send("/auth/email/start", { headers: FETCH });
+  assert.equal(again.json.csrf, boot.json.csrf);
+  assert.equal((await post("/auth/email/send", { email }, { origin: "https://foreign.invalid" })).status, 403);
+  assert.equal((await post("/auth/email/send", { email })).status, 202);
+  // Another browser sees no mailbox entry.
+  const other = browser(origin, signal);
+  await other.send("/auth/email/start", { headers: FETCH });
+  const foreign = await other.send("/auth/email/synthetic-mailbox", { method: "POST",
+    headers: { ...FETCH, origin, "x-account-csrf": other.jar.get(LOGIN) } });
+  assert.deepEqual([foreign.status, foreign.json.available], [200, false]);
+  const box = await post("/auth/email/synthetic-mailbox");
+  assert.deepEqual([box.status, box.json.available, box.json.synthetic], [200, true, true]);
+  // One use: the code is not shown twice.
+  assert.equal((await post("/auth/email/synthetic-mailbox")).json.available, false);
+  const done = await post("/auth/email/verify", { email, code: box.json.code });
+  assert.equal(done.status, 200);
+  const token = jar.get(SESSION), csrf = jar.get(CSRF);
+  assert.ok(token && csrf && !jar.has(LOGIN));
+  // Pending: no workspace, no owner Office snapshot, no meeting read.
+  assert.equal((await send("/api/workspace", { headers: FETCH })).status, 403);
+  assert.equal((await send("/snapshot", { headers: FETCH })).json?.available, false);
+  assert.deepEqual(await runtime.readMeeting(createHash("sha256").update(token).digest("hex")), { available: false });
+  const logout = await send("/auth/logout", { method: "POST", headers: { ...FETCH, origin, "x-account-csrf": csrf } });
+  assert.equal(logout.status, 204);
+  assert.equal((await send("/api/workspace", { headers: FETCH })).status, 401);
+}
+
 /** The container's one non-loopback IPv4 address, or null. */
 export function containerAddress() {
   const found = Object.values(networkInterfaces()).flat().filter(entry => entry && entry.family === "IPv4" && !entry.internal);

@@ -51,6 +51,8 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     assert.match(shell.text, /href="\/account"/);
     const account = await send("/account", { headers: NAV });
     assert.match(account.text, /href="\/auth\/google\/test-login"/);
+    // The synthetic Email entry exists only with the explicit Email opt-in.
+    assert.doesNotMatch(account.text, /synthetic-email-login-entry|\/auth\/email\//);
     assert.match(account.text, /id="office-entry" href="\/"/);
     assert.deepEqual((await send("/snapshot", { headers: FETCH })).body, { available: false });
     const control = await send("/auth/google/test-login", { headers: NAV });
