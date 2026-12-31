@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { createAccountOfficeOwnerReader } from "../src/office-account-read.mjs";
 import { createPgAccountReadSource } from "../src/office-account-read-pg.mjs";
 import { createOfficeRoomAuthTaskPgFixture, createSyntheticRoomContextSource } from "../src/office-room-task-pg-fixture.mjs";
 import { CASES, NOW, ROWS, hash, repository, seed } from "./contracts/account-read-cases.mjs";
@@ -111,6 +112,43 @@ test("account read on a real PostgreSQL", async t => {
     assert.deepEqual(statements, ["BEGIN", "SET", "SET", "SELECT", "ROLLBACK"]);
   });
 
+  const ownerRoom = (overrides = {}) => createAccountOfficeOwnerReader({
+    enabled: true, source: sources[0], environment: "test", officeId: "office-b", roomId: "room-b",
+    now: () => NOW, ...overrides,
+  });
+  const ownerSession = { tokenHash: hash("owner-b") };
+  const denied = { available: false };
+  await t.test("Office room metadata follows one primary snapshot and active owner membership", async () => {
+    await driver.reset();
+    await seed(driver);
+    const projection = ownerRoom();
+    const membership = { environment: "test", office_id: "office-b", account_id: "owner-b" };
+    const session = { environment: "test", token_hash: ownerSession.tokenHash };
+    const account = { environment: "test", account_id: "owner-b" };
+    const before = await driver.dump();
+    assert.deepEqual(await projection.read(ownerSession), { available: true,
+      room: { synthetic: true, title: "Synthetic B secret", status: "open", revision: 6 } });
+    assert.deepEqual(await driver.dump(), before);
+    for (const reader of [ownerRoom({ roomId: "room-a" }), ownerRoom({ officeId: "office-a", roomId: "room-a" })]) {
+      assert.deepEqual(await reader.read(ownerSession), denied);
+    }
+    assert.deepEqual(await projection.read({ tokenHash: hash("viewer") }), denied);
+    assert.deepEqual(await projection.read({ tokenHash: hash("foreign") }), denied);
+    for (const role of ["member", "viewer", "owner"]) {
+      await driver.update("account_memberships", membership, { role, revoked_at: role === "owner" ? NOW : null });
+      assert.deepEqual(await projection.read(ownerSession), denied);
+    }
+    await driver.update("account_memberships", membership, { revoked_at: null });
+    for (const [table, key] of [["accounts", account], ["account_sessions", session]]) {
+      await driver.update(table, key, { revoked_at: NOW });
+      assert.deepEqual(await projection.read(ownerSession), denied);
+      await driver.update(table, key, { revoked_at: null });
+    }
+    assert.deepEqual(await ownerRoom({ now: () => NOW + 3600000 }).read(ownerSession), denied);
+    await driver.remove("account_workspace_mappings", { environment: "test", office_id: "office-b" });
+    assert.deepEqual(await projection.read(ownerSession), denied);
+  });
+
   await t.test("a database outage denies, and reading works again afterwards", async () => {
     await driver.reset();
     await seed(driver);
@@ -119,8 +157,11 @@ test("account read on a real PostgreSQL", async t => {
     const other = repository(driver, 1);
     assert.equal((await repo.readWorkspace(viewer)).status, "ok");
     assert.equal((await other.readWorkspace(viewer)).status, "ok");
+    const projection = ownerRoom();
+    assert.equal((await projection.read(ownerSession)).available, true);
     cluster.stop();
     down = true;
+    await assert.rejects(projection.read(ownerSession), unavailable);
     // At once, so a pool may still hand out a connection that is already dead.
     await assert.rejects(other.readWorkspace(viewer), unavailable);
     for (let i = 0; i < 2; i++) await assert.rejects(repo.readWorkspace(viewer), unavailable);

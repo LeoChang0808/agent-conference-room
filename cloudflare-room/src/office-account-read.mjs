@@ -79,7 +79,7 @@ export function decideWorkspace(snapshot, { active, accountId, officeId, roomId 
  * from one snapshot of the authoritative store. officeId and roomId may be null.
  * The server picks the environment and clock; a request supplies neither.
  */
-export function createAccountReadRepository({ source, environment, now, timeoutMs = 3000, enabled = false } = {}) {
+function createSnapshotLoader({ source, environment, now, timeoutMs = 3000, enabled = false } = {}) {
   if (typeof source?.read !== "function" || typeof now !== "function") {
     throw new TypeError("A snapshot source and a clock are required");
   }
@@ -116,6 +116,12 @@ export function createAccountReadRepository({ source, environment, now, timeoutM
     }
   }
 
+  return load;
+}
+
+export function createAccountReadRepository(options) {
+  const load = createSnapshotLoader(options);
+
   /** The account of a live session, or null. */
   async function readSession({ tokenHash } = {}) {
     const found = await load(tokenHash, null, null);
@@ -134,4 +140,31 @@ export function createAccountReadRepository({ source, environment, now, timeoutM
   }
 
   return Object.freeze({ readSession, readWorkspace });
+}
+
+/**
+ * One server-fixed Office room. This read boundary returns display metadata
+ * from the Account projection only. It confers no agent or operator authority.
+ */
+export function createAccountOfficeOwnerReader({ officeId, roomId, ...options } = {}) {
+  if (scopeId(officeId) === null || scopeId(roomId) === null) {
+    throw new TypeError("A fixed office and room are required");
+  }
+  const load = createSnapshotLoader(options);
+  const unavailableProjection = Object.freeze({ available: false });
+
+  return Object.freeze({
+    async read(input) {
+      if (input === null || typeof input !== "object" ||
+          Reflect.ownKeys(input).length !== 1 || !Object.hasOwn(input, "tokenHash")) return unavailableProjection;
+      const snapshot = await load(input.tokenHash, officeId, roomId);
+      if (!snapshot.active || snapshot.membership?.role !== "owner") return unavailableProjection;
+      const result = decideWorkspace(snapshot, {
+        active: true, accountId: snapshot.session.accountId, officeId, roomId,
+      });
+      if (result.status !== "ok") return unavailableProjection;
+      const { title, status, revision, synthetic } = result.workspace;
+      return Object.freeze({ available: true, room: Object.freeze({ title, status, revision, synthetic }) });
+    },
+  });
 }

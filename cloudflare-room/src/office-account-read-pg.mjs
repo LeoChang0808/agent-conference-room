@@ -49,7 +49,7 @@ export function createPgAccountReadSource({ pool } = {}) {
         await client.query("ROLLBACK");
         const row = rows.length === 1 ? rows[0] : null;
         // A standby may lag behind a revocation; authorization reads the primary.
-        if (row === null || row.standby !== "false") throw new Error("Not an authoritative read");
+        if (destroy || signal?.aborted || row === null || row.standby !== "false") throw new Error("Not an authoritative read");
         return {
           session: row.account_id === null ? null : { accountId: row.account_id, expiresAt: number(row.expires_at),
             idleExpiresAt: number(row.idle_expires_at), revokedAt: number(row.session_revoked_at) },

@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { readWorkspace as d1Read } from "../src/account-workspace-read.mjs";
 import { createPgAccountReadSource } from "../src/office-account-read-pg.mjs";
-import { createAccountReadRepository } from "../src/office-account-read.mjs";
+import { createAccountOfficeOwnerReader, createAccountReadRepository } from "../src/office-account-read.mjs";
 import { CASES, NOW, OFFICES, ROOMS, ROWS, SESSIONS, hash, repository, seed } from "./contracts/account-read-cases.mjs";
 import { memoryDriver } from "./support/account-read-memory.mjs";
 import { query, readOnlyRole } from "./support/account-read-pool.mjs";
@@ -231,4 +231,39 @@ test("a malformed account or mapped room id is never accepted", async () => {
       read: async () => ({ session: live(), account: { revokedAt: null }, membership: null, mappedRoomId: null, room: null }) } });
     assert.deepEqual(await repo.readWorkspace({ ...SCOPE, accountId: id }), { status: "unauthenticated" });
   }
+});
+
+test("Office projection checks fresh owner membership in one fixed, read-only snapshot", async () => {
+  let now = NOW;
+  let calls = 0;
+  const input = { tokenHash: hash("owner-b") };
+  const snapshot = {
+    session: { accountId: "owner-b", revokedAt: null, expiresAt: NOW + 1000, idleExpiresAt: NOW + 500 },
+    account: { revokedAt: null }, membership: { role: "owner", revokedAt: null },
+    mappedRoomId: "room-b", room: { title: "Synthetic B", status: "open", revision: 6, synthetic: 1 },
+  };
+  const opts = { environment: "test", officeId: "office-b", roomId: "room-b", now: () => now, source: {
+    async read(key) {
+      calls++;
+      assert.deepEqual({ ...key, signal: undefined }, { environment: "test", ...input,
+        officeId: "office-b", roomId: "room-b", signal: undefined });
+      return structuredClone(snapshot);
+    },
+  } };
+  await assert.rejects(createAccountOfficeOwnerReader(opts).read(input), { code: "E_ACCOUNT_DISABLED" });
+  const reader = createAccountOfficeOwnerReader({ ...opts, enabled: true });
+  assert.deepEqual(await reader.read({ ...input, role: "owner", roomId: "room-a" }), { available: false });
+  assert.equal(calls, 0);
+  assert.deepEqual(await reader.read(input), { available: true,
+    room: { title: "Synthetic B", status: "open", revision: 6, synthetic: true } });
+  assert.equal(calls, 1);
+  for (const role of ["viewer", "member"]) {
+    snapshot.membership.role = role;
+    assert.deepEqual(await reader.read(input), { available: false });
+  }
+  snapshot.membership.role = "owner";
+  now = NOW + 500;
+  assert.deepEqual(await reader.read(input), { available: false });
+  now = NOW;
+  assert.deepEqual(await reader.read(input), { available: false });
 });
