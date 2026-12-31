@@ -17,6 +17,30 @@ function nextIdle({ expiresAt, idleExpiresAt }, at) {
 }
 
 /**
+ * Settles with work(signal) or fails after timeoutMs and aborts the signal.
+ * Every failure crosses as the same 503 without detail.
+ */
+export async function withinDeadline(timeoutMs, work) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      work(controller.signal),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(unavailable());
+        }, timeoutMs);
+      }),
+    ]);
+  } catch {
+    throw unavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * `store.transact({ environment, tokenHash, officeId, roomId, signal }, decide)`
  * locks the rows of one snapshot, calls decide(snapshot) once while they are
  * locked, writes its `idleExpiresAt` if not null, commits, and returns `value`.
@@ -35,8 +59,6 @@ export function createAccountSessionRefresh({ store, environment, now, timeoutMs
     if (enabled !== true) throw new AccountReadError("E_ACCOUNT_DISABLED", 404);
     if (typeof tokenHash !== "string" || !HASH.test(tokenHash)) return Object.freeze({ status: "unauthenticated" });
     const office = scopeId(officeId), room = scopeId(roomId);
-    const controller = new AbortController();
-    let timer;
     const decide = snapshot => {
       // After the locks: what is judged cannot change before the commit.
       const at = clock();
@@ -44,21 +66,8 @@ export function createAccountSessionRefresh({ store, environment, now, timeoutMs
       const value = decideWorkspace(snapshot, { active, accountId, officeId: office, roomId: room });
       return { value, idleExpiresAt: value.status === "ok" ? nextIdle(snapshot.session, at) : null };
     };
-    try {
-      return await Promise.race([
-        store.transact({ environment, tokenHash, officeId: office, roomId: room, signal: controller.signal }, decide),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            controller.abort();
-            reject(unavailable());
-          }, timeoutMs);
-        }),
-      ]);
-    } catch {
-      throw unavailable();
-    } finally {
-      clearTimeout(timer);
-    }
+    return withinDeadline(timeoutMs, signal =>
+      store.transact({ environment, tokenHash, officeId: office, roomId: room, signal }, decide));
   }
 
   return Object.freeze({ readWorkspaceAndRefresh });

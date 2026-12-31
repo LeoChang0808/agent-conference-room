@@ -33,24 +33,46 @@ const EXTEND = `UPDATE account_synthetic.account_sessions SET idle_expires_at = 
 
 const number = value => value === null ? null : Number(value);
 
+/**
+ * Runs work({ one, run }) in one locked transaction on the primary and returns
+ * its value only after a real COMMIT. Shared by the account write stores.
+ */
+export async function primaryTransaction(pool, signal, work) {
+  const client = await pool.connect();
+  let destroy = false;
+  const lost = () => { destroy = true; };
+  client.on?.("error", lost);
+  // Once the caller has given up, nothing more is written or committed.
+  const run = async (sql, values) => {
+    if (signal?.aborted) throw new Error("Account write abandoned");
+    return client.query(sql, values);
+  };
+  const one = async (sql, values) => (await run(sql, values)).rows[0] ?? null;
+  try {
+    for (const statement of SETUP) await run(statement);
+    if ((await one(PRIMARY)).standby !== "false") throw new Error("Not the primary");
+    const value = await work({ one, run });
+    // An aborted transaction answers ROLLBACK here, without an error. A lost
+    // connection leaves the outcome unknown. Neither returns the answer, and
+    // nothing is retried.
+    if ((await run("COMMIT")).command !== "COMMIT") throw new Error("Not committed");
+    return value;
+  } catch (error) {
+    // Closing the connection rolls an open transaction back.
+    destroy = true;
+    throw error;
+  } finally {
+    if (!destroy) client.off?.("error", lost);
+    client.release(destroy);
+  }
+}
+
 export function createPgAccountRefreshStore({ pool } = {}) {
   if (typeof pool?.connect !== "function") throw new TypeError("An injected pool is required");
 
   return Object.freeze({
-    async transact({ environment, tokenHash, officeId, roomId, signal }, decide) {
-      const client = await pool.connect();
-      let destroy = false;
-      const lost = () => { destroy = true; };
-      client.on?.("error", lost);
-      // Once the caller has given up, nothing more is written or committed.
-      const run = async (sql, values) => {
-        if (signal?.aborted) throw new Error("Account refresh abandoned");
-        return client.query(sql, values);
-      };
-      const one = async (sql, values) => (await run(sql, values)).rows[0] ?? null;
-      try {
-        for (const statement of SETUP) await run(statement);
-        if ((await one(PRIMARY)).standby !== "false") throw new Error("Not the primary");
+    transact({ environment, tokenHash, officeId, roomId, signal }, decide) {
+      return primaryTransaction(pool, signal, async ({ one, run }) => {
         const s = await one(SESSION, [environment, tokenHash]);
         const a = s && await one(ACCOUNT, [environment, s.account_id]);
         const m = s && officeId !== null ? await one(MEMBERSHIP, [environment, officeId, s.account_id]) : null;
@@ -67,19 +89,8 @@ export function createPgAccountRefreshStore({ pool } = {}) {
         if (idleExpiresAt !== null && (await run(EXTEND, [environment, tokenHash, idleExpiresAt])).rowCount !== 1) {
           throw new Error("Idle deadline was not written");
         }
-        // An aborted transaction answers ROLLBACK here, without an error. A lost
-        // connection leaves the outcome unknown. Neither returns the answer, and
-        // nothing is retried: a repeated request writes at most the same forward move.
-        if ((await run("COMMIT")).command !== "COMMIT") throw new Error("Not committed");
         return value;
-      } catch (error) {
-        // Closing the connection rolls the transaction back.
-        destroy = true;
-        throw error;
-      } finally {
-        if (!destroy) client.off?.("error", lost);
-        client.release(destroy);
-      }
+      });
     },
   });
 }
