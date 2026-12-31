@@ -90,3 +90,17 @@ docker run --rm --pull never --network none --read-only --init \
 ```sh
 OFFICE_PREVIEW_TEST_SCENE=/path/to/scene.svg node --test tests/portable-runtime/office-preview.test.mjs
 ```
+
+## 選用 Account／Office 同源 shell smoke
+
+沿用上面的 `preview` target 與預渲染場景。使用同一組隔離參數，將容器參數換成 `--synthetic --smoke --account-shell`：
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-preview-test:local --synthetic --smoke --account-shell
+```
+
+走完既有 task/MCP smoke 後，程式在同一個一次性 PostgreSQL 初始化獨立的 `account_synthetic` schema。另一個容器內 loopback listener 在同一 origin 提供 `/` 和 `/account`。驗證匿名工作區與 snapshot 都回 401；用程序記憶體中的合成 cookie 讀工作區、驗證缺少 CSRF 時登出被拒，再驗證合規登出會撤銷 session。帶合成 cookie 的 snapshot 仍回 401。資料庫只寫 session 和 CSRF digest，原值只由 smoke HTTP client 使用。沒有瀏覽器發放入口。預期日誌包含 `synthetic_account_shell_read_logout` 與 `runtime_stopped`，退出碼 0。這個模式不啟動獨立的 Office 資料預覽或登入流程。

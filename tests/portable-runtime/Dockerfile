@@ -47,6 +47,17 @@ COPY cloudflare-room/src/portable-office-preview/index.html cloudflare-room/src/
 COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/portable-office-preview/preview.js
 COPY office_motion.js office_motion.js
 COPY tests/portable-runtime/office-preview.mjs tests/portable-runtime/office-preview.mjs
+COPY tests/portable-runtime/account-shell.mjs tests/portable-runtime/account-shell.mjs
+COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
+COPY cloudflare-room/src/office-account-logout-pg.mjs cloudflare-room/src/office-account-logout-pg.mjs
+COPY cloudflare-room/src/office-account-logout.mjs cloudflare-room/src/office-account-logout.mjs
+COPY cloudflare-room/src/office-account-read-pg.mjs cloudflare-room/src/office-account-read-pg.mjs
+COPY cloudflare-room/src/office-account-read.mjs cloudflare-room/src/office-account-read.mjs
+COPY cloudflare-room/src/office-account-refresh-pg.mjs cloudflare-room/src/office-account-refresh-pg.mjs
+COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-account-refresh.mjs
+COPY cloudflare-room/src/account-workspace-read.mjs cloudflare-room/src/account-workspace-read.mjs
+COPY cloudflare-room/src/portable-account-server.mjs cloudflare-room/src/portable-account-server.mjs
+COPY cloudflare-room/src/account-ui.mjs cloudflare-room/src/account-ui.mjs
 COPY --from=office_scene /scene.svg tests/portable-runtime/scene.svg
 
 FROM runtime AS default-runtime

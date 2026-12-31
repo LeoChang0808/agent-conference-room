@@ -65,7 +65,7 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled) {
+async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
@@ -97,7 +97,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
   }
 
   try {
-    const preRenderedScene = previewEnabled
+    const preRenderedScene = previewEnabled || accountShellEnabled
       ? await readFile(new URL("./scene.svg", import.meta.url), "utf8") : undefined;
     const startPostgres = () => {
       startAttempted = true;
@@ -221,6 +221,12 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
       if (mcpCredentialEnabled) console.log("synthetic_mcp_credential_revoked");
+      if (accountShellEnabled) {
+        const { smokeAccountShell } = await import("./account-shell.mjs");
+        await smokeAccountShell({ pool: pool(DB, 2), sceneSvg: preRenderedScene, signal: stop.signal });
+        checkStopping();
+        console.log("synthetic_account_shell_read_logout");
+      }
       if (notification) {
         assert.ok(reportHint, "Worker did not deliver the report over HTTP");
         const before = await notificationEvidence();
@@ -309,8 +315,8 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell"].includes(args)) {
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;

@@ -36,3 +36,14 @@
 !cloudflare-room/src/office-quota-model.mjs
 !cloudflare-room/src/office-quota-pg.mjs
 !tests/portable-runtime/quota-preview.mjs
+!tests/portable-runtime/account-shell.mjs
+!cloudflare-room/schema/office-account-read-postgres.sql
+!cloudflare-room/src/office-account-logout-pg.mjs
+!cloudflare-room/src/office-account-logout.mjs
+!cloudflare-room/src/office-account-read-pg.mjs
+!cloudflare-room/src/office-account-read.mjs
+!cloudflare-room/src/office-account-refresh-pg.mjs
+!cloudflare-room/src/office-account-refresh.mjs
+!cloudflare-room/src/account-workspace-read.mjs
+!cloudflare-room/src/portable-account-server.mjs
+!cloudflare-room/src/account-ui.mjs
