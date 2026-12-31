@@ -69,7 +69,7 @@ function reachable(state) {
     state.phase === (firstIncomplete === -1 ? "awaiting_human" : PHASES[firstIncomplete]);
 }
 
-function readState(record) {
+export function readMeetingState(record) {
   const state = record?.state;
   if (!exact(state, ["id", "open", "topic", "context", "tasks", "createdAt", "phase", "rounds", "grants", "audit"]) ||
       !uuid(state.id) || typeof state.open !== "boolean" || typeof state.topic !== "string" ||
@@ -117,7 +117,7 @@ export function createSyntheticMeetingService({
     return store.transaction(async tx => {
       const stored = await tx.get(RECORD);
       if (stored !== undefined) {
-        readState(stored);
+        readMeetingState(stored);
         throw new RoomError("Meeting already exists", 409);
       }
       const state = createRoom(args, now());
@@ -135,7 +135,7 @@ export function createSyntheticMeetingService({
     return store.transaction(async tx => {
       const stored = await tx.get(RECORD);
       if (stored === undefined) throw new RoomError("Unknown meeting", 404);
-      const state = readState(stored);
+      const state = readMeetingState(stored);
       if (input.roomId !== state.id) throw new RoomError("Stale or wrong room/phase", 409);
       const before = state.audit.length;
       const result = role === "agent"

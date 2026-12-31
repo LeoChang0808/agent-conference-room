@@ -4,14 +4,14 @@
 
 // Every join is on the full key, starting from the one session row. The outer
 // SELECT always returns one row, so a standby is detected without a session.
-const SNAPSHOT = `
+const snapshotSql = meeting => `
   SELECT pg_catalog.pg_is_in_recovery()::text AS standby,
     s.account_id, s.expires_at::text AS expires_at, s.idle_expires_at::text AS idle_expires_at,
     s.revoked_at::text AS session_revoked_at,
     a.account_id AS live_account_id, a.revoked_at::text AS account_revoked_at,
     m.role, m.revoked_at::text AS membership_revoked_at,
     w.room_id AS mapped_room_id,
-    p.title, p.status, p.revision::text AS revision, p.synthetic::text AS synthetic
+    p.title, p.status, p.revision::text AS revision, p.synthetic::text AS synthetic${meeting ? ", r.value::text AS meeting_record" : ""}
   FROM (SELECT 1) AS one
   LEFT JOIN account_synthetic.account_sessions AS s
     ON s.environment = $1::text AND s.token_hash = $2::text
@@ -23,6 +23,13 @@ const SNAPSHOT = `
     ON w.environment = m.environment AND w.office_id = m.office_id
   LEFT JOIN account_synthetic.account_room_projections AS p
     ON p.environment = w.environment AND p.office_id = w.office_id AND p.room_id = $4::text
+  ${meeting ? `LEFT JOIN office_synthetic.room_records AS r
+    ON r.environment = p.environment AND r.office_id = p.office_id AND r.room_id = p.room_id
+    AND r.record = 'meeting-state' AND w.room_id = p.room_id AND p.synthetic = 1
+    AND m.role = 'owner' AND m.revoked_at IS NULL
+    AND a.account_id IS NOT NULL AND a.revoked_at IS NULL AND s.revoked_at IS NULL
+    AND s.expires_at > $5::bigint AND s.idle_expires_at > $5::bigint
+    AND pg_catalog.pg_is_in_recovery() IS FALSE` : ""}
 `;
 
 const SETUP = [
@@ -33,11 +40,14 @@ const SETUP = [
 
 const number = value => value === null ? null : Number(value);
 
-export function createPgAccountReadSource({ pool } = {}) {
+export const createPgAccountReadSource = options => createReadSource(options, false);
+export const createPgAccountMeetingReadSource = options => createReadSource(options, true);
+
+function createReadSource({ pool } = {}, meeting) {
   if (typeof pool?.connect !== "function") throw new TypeError("An injected pool is required");
 
   return Object.freeze({
-    async read({ environment, tokenHash, officeId, roomId, signal }) {
+    async read({ environment, tokenHash, officeId, roomId, at, signal }) {
       const client = await pool.connect();
       let destroy = false;
       const lost = () => { destroy = true; };
@@ -45,12 +55,15 @@ export function createPgAccountReadSource({ pool } = {}) {
       try {
         if (signal?.aborted) throw new Error("Account read abandoned");
         for (const statement of SETUP) await client.query(statement);
-        const { rows } = await client.query(SNAPSHOT, [environment, tokenHash, officeId, roomId]);
+        const params = [environment, tokenHash, officeId, roomId];
+        if (meeting) params.push(at);
+        const { rows } = await client.query(snapshotSql(meeting), params);
         await client.query("ROLLBACK");
         const row = rows.length === 1 ? rows[0] : null;
         // A standby may lag behind a revocation; authorization reads the primary.
         if (destroy || signal?.aborted || row === null || row.standby !== "false") throw new Error("Not an authoritative read");
         return {
+          ...(meeting ? { meetingRecord: row.meeting_record } : {}),
           session: row.account_id === null ? null : { accountId: row.account_id, expiresAt: number(row.expires_at),
             idleExpiresAt: number(row.idle_expires_at), revokedAt: number(row.session_revoked_at) },
           account: row.live_account_id === null ? null : { revokedAt: number(row.account_revoked_at) },

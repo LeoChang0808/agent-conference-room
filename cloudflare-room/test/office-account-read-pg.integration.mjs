@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { SCOPES } from "../src/core.mjs";
+import { createPgAccountOfficeSnapshot } from "../src/office-account-meeting-read-pg.mjs";
+import { createSyntheticMeetingContextSource, createSyntheticMeetingService } from "../src/office-room-meeting-service.mjs";
+import { createPgRoomStoragePort } from "../src/office-room-storage-pg.mjs";
 import { createAccountOfficeOwnerReader } from "../src/office-account-read.mjs";
 import { createPgAccountReadSource } from "../src/office-account-read-pg.mjs";
 import { createOfficeRoomAuthTaskPgFixture, createSyntheticRoomContextSource } from "../src/office-room-task-pg-fixture.mjs";
@@ -149,6 +153,73 @@ test("account read on a real PostgreSQL", async t => {
     assert.deepEqual(await projection.read(ownerSession), denied);
   });
 
+  await t.test("Account owner and redacted meeting are read by one authoritative statement", async () => {
+    await driver.reset();
+    await seed(driver);
+    const scope = { environment: "test", officeId: "office-syn-owner", roomId: "room-syn-owner" };
+    const schema = await readFile(new URL("../schema/office-room-storage-postgres.sql", import.meta.url), "utf8");
+    for (const sql of schema.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) await query(owner, sql);
+    await query(owner, "GRANT USAGE ON SCHEMA office_synthetic TO account_reader");
+    await query(owner, "GRANT SELECT ON office_synthetic.room_records TO account_reader");
+    const accountScope = { environment: "test", office_id: scope.officeId };
+    const membership = { ...accountScope, account_id: "owner-b" };
+    await driver.insert("account_offices", accountScope);
+    await driver.insert("account_memberships", { ...membership, role: "owner" });
+    await driver.insert("account_room_projections", { ...accountScope, room_id: scope.roomId,
+      title: "private Account title", status: "open", revision: 1, synthetic: 1 });
+    await driver.insert("account_workspace_mappings", { ...accountScope, room_id: scope.roomId });
+
+    const contexts = createSyntheticMeetingContextSource();
+    const op = contexts.issue({ ...scope, kind: "operator" });
+    const service = createSyntheticMeetingService({ ...scope, contexts, enabled: true, now: () => NOW,
+      openStore: scope => createPgRoomStoragePort({ ...scope, pool: owner }) });
+    const { id: meetingId } = await service.initialize(op, {
+      title: "private title", context: "private context", tasks: {}, confirm: true, synthetic: true,
+    });
+    await service.operate(op, "open", { roomId: meetingId, confirm: true });
+    const grantId = "00000000-0000-0000-0000-000000000005";
+    const dot = contexts.issue({ ...scope, kind: "agent", seat: "dot", grantId, userId: "1234", approvedAt: NOW, scopes: SCOPES });
+    await service.agent(dot, "request_access", { roomId: meetingId });
+    await service.operate(op, "approve", { roomId: meetingId, grantId, confirm: true });
+    await service.agent(dot, "submit", { roomId: meetingId, phase: "proposal", text: "private answer" });
+
+    const base = readOnlyRole(readers[0]);
+    const statements = [];
+    const pool = { async connect() {
+      const client = await base.connect();
+      return { ...client, query(sql, params) {
+        statements.push(sql.trim());
+        return client.query(sql, params);
+      } };
+    } };
+    const options = { ...scope, meetingId, pool, enabled: true, now: () => NOW };
+    const read = createPgAccountOfficeSnapshot(options).read;
+    const token = ownerSession.tokenHash;
+    const raw = () => query(owner, "SELECT value::text AS value, xmin::text FROM office_synthetic.room_records");
+    const prior = await driver.dump();
+    const priorRoom = await raw();
+    assert.deepEqual(await read(token), { available: true, meeting: {
+      open: true, phase: "proposal", counts: { proposal: 1, review: 0, revision: 0 },
+      seats: { dot: "approved", claude: "not_requested", grok: "not_requested" },
+    }, task: null, quota: [] });
+    assert.deepEqual(statements.map(sql => sql.split(/\s+/)[0]), ["BEGIN", "SET", "SET", "SELECT", "ROLLBACK"]);
+    assert.match(statements[3], /account_synthetic\.account_sessions[\s\S]*office_synthetic\.room_records/);
+    assert.deepEqual(await driver.dump(), prior);
+    assert.deepEqual(await raw(), priorRoom);
+    assert.deepEqual(await read(hash("viewer")), denied);
+    assert.deepEqual(await createPgAccountOfficeSnapshot({ ...options, roomId: "room-syn-other" }).read(token), denied);
+    assert.deepEqual(await createPgAccountOfficeSnapshot({ ...options, now: () => NOW + 3600000 }).read(token), denied);
+    await driver.update("account_memberships", membership, { role: "member" });
+    assert.deepEqual(await read(token), denied);
+    await driver.update("account_memberships", membership, { role: "owner" });
+    const session = { environment: "test", token_hash: token };
+    await driver.update("account_sessions", session, { revoked_at: NOW });
+    assert.deepEqual(await read(token), denied);
+    await driver.update("account_sessions", session, { revoked_at: null });
+    await query(owner, "UPDATE office_synthetic.room_records SET value = '{}'::json WHERE record = 'meeting-state'");
+    assert.deepEqual(await read(token), denied);
+  });
+
   await t.test("a database outage denies, and reading works again afterwards", async () => {
     await driver.reset();
     await seed(driver);
@@ -192,8 +263,6 @@ test("account read on a real PostgreSQL", async t => {
   });
 
   await t.test("an account session is no agent seat grant", async () => {
-    const storage = (await readFile(new URL("../schema/office-room-storage-postgres.sql", import.meta.url), "utf8"));
-    for (const sql of storage.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) await query(owner, sql);
     const account = await repository(driver).readSession({ tokenHash: hash("viewer") });
     const gate = createOfficeRoomAuthTaskPgFixture({ pool: owner, environment: "test", officeId: "office-syn-a",
       roomId: "room-syn-a", contexts: createSyntheticRoomContextSource(), now: () => NOW, enabled: true,

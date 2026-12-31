@@ -101,6 +101,18 @@ function checkFor(record) {
   return null;
 }
 
+function openRecord(stored, partition, record, check) {
+  const ours = hasShape(stored, [...Object.keys(partition), "record", "value"]) && stored.record === record &&
+    Object.entries(partition).every(([key, expected]) => stored[key] === expected);
+  return ours && check(stored.value) ? stored.value : undefined;
+}
+
+/** Validate a meeting envelope obtained by an independent read-only query. */
+export function openSyntheticMeetingRecord(stored, { officeId, roomId }) {
+  return openRecord(stored, { schema: ENVELOPE, environment: "test", officeId, roomId },
+    "meeting-state", checkFor("meeting-state"));
+}
+
 /**
  * `storage.transaction(work)` is the backend adapter. See ROOM-STORAGE-PORT.md
  * for what it must guarantee.
@@ -117,13 +129,8 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
   // IDs cannot contain ":", so two partitions can never produce the same prefix.
   const prefix = `office:v2:test:${officeId}:${roomId}:`;
   const partition = { schema: ENVELOPE, environment: "test", officeId, roomId };
-  const stamp = [...Object.keys(partition), "record", "value"];
-
-  /** Return the value of a stored envelope that belongs exactly here, else undefined. */
   function open(stored, record, check) {
-    const ours = hasShape(stored, stamp) && stored.record === record &&
-      Object.entries(partition).every(([key, expected]) => stored[key] === expected);
-    return ours && check(stored.value) ? stored.value : undefined;
+    return openRecord(stored, partition, record, check);
   }
 
   return Object.freeze({

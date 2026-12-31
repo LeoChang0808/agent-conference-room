@@ -16,3 +16,5 @@
 `/snapshot` 在此入口回 401，即使瀏覽器有可讀 Account 工作區的 session。下一階段須先有專用的 Account 授權投影，在每次讀取驗證當前 session、合成環境、固定 office/room 及目前 owner membership，並用獨立唯讀查詢投影必要會議與任務欄位。帳號 session 不得換成 operator context，獨立 smoke 的預覽 cookie 也不代表人類登入。帳號對應的額度資料待另行授權與驗收。
 
 `createAccountOfficeOwnerReader` 已提供 Account 資料層的最小 owner-only 讀取。由伺服器固定 Test office 與 room，讀取方只交付 session digest。現有 PostgreSQL source 在主庫的一次唯讀 SELECT 內查 session、account、membership、mapping 與房間投影。頁面資料僅包含合成房間名稱、開關狀態與 revision，沒有即時會議或任務狀態。此介面尚未掛到 HTTP；`/snapshot` 維持拒絕，直到 Office 顯示資料能以同一權威快照讀取。
+
+`createPgAccountOfficeSnapshot` 是下一階段的專用資料讀取介面。它用 PostgreSQL 主庫的一次唯讀 SELECT 查核 Account 權限和固定房間的 `meeting-state`。伺服器須配置該合成房間與 meeting UUID，並提供具備必要 SELECT 權限的專用 pool。結果只包含會議開關、階段、各輪數量和席次狀態；任務與額度仍未知。此版本尚未掛接 `/snapshot`。

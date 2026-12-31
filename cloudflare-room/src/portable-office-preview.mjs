@@ -20,7 +20,7 @@ const MEETING_TTL_MS = 12 * 60 * 60 * 1000; // Matches the synthetic meeting gra
 const visible = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 const check = condition => { if (!condition) throw new Error("Preview data unavailable"); };
 
-function meetingSnapshot(status, meetingId, now) {
+export function meetingSnapshot(status, meetingId, now) {
   check(status.id === meetingId && typeof status.open === "boolean" &&
     [...PHASES, "awaiting_human", "closed"].includes(status.phase));
   const counts = Object.fromEntries(PHASES.map(phase => {
