@@ -30,7 +30,7 @@ export function call(origin, path, { method = "GET", headers = {}, body, as } = 
     const req = request({ hostname, port, path, method, headers: all, agent: false }, res => {
       let text = "";
       res.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("end", () => resolve({
-        status: res.statusCode, headers: res.headers, text, body: text ? JSON.parse(text) : null,
+        status: res.statusCode, headers: res.headers, text, body: text && res.headers["content-type"]?.startsWith("application/json") ? JSON.parse(text) : null,
         cookies: res.headers["set-cookie"] ?? [] }));
     });
     req.on("error", reject);

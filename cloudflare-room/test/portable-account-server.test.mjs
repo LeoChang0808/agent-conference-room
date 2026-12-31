@@ -256,3 +256,70 @@ test("a request given up does not start the write", () => {
     assert.equal(calls, 0);
   });
 });
+
+test("Account UI is opt-in and requires the Account server to be enabled", async () => {
+  for (const flags of [{}, { uiPreview: "true" }, { enabled: false, uiPreview: true }]) {
+    await using(flags, async ({ origin }) => {
+      for (const path of ["/account", "/account/style.css", "/account/app.js"]) {
+        assert.equal((await call(origin, path)).status, 404);
+      }
+    });
+  }
+});
+
+test("local UI serves existing assets and uses the same-origin session and CSRF routes", () =>
+  using({ uiPreview: true }, async ({ driver, origin }) => {
+    const before = await driver.dump();
+    const nav = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+    const page = await call(origin, "/account", { headers: nav });
+    assert.equal(page.status, 200);
+    assert.match(page.headers["content-type"], /^text\/html/);
+    assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
+    assert.equal(page.headers["cache-control"], "no-store");
+    assert.equal(page.headers["set-cookie"], undefined);
+    const html = page.text;
+    assert.match(html, /data-profile="local-preview"/);
+    assert.match(html, /Google 登入、Email 驗證和帳號連結目前無法使用/);
+    assert.match(html, /id="signed-out" hidden/);
+    assert.match(html, /src="\/account\/app.js"/);
+    assert.match(html, /href="\/account\/style.css"/);
+
+    for (const [path, dest, mode, type] of [
+      ["/account/style.css", "style", "no-cors", "text/css"],
+      ["/account/app.js", "script", "cors", "text/javascript"],
+    ]) {
+      const asset = await call(origin, path, { headers: {
+        "sec-fetch-site": "same-origin", "sec-fetch-mode": mode, "sec-fetch-dest": dest,
+      } });
+      assert.equal(asset.status, 200);
+      assert.ok(asset.headers["content-type"].startsWith(type));
+      assert.equal(asset.headers["x-content-type-options"], "nosniff");
+      const source = asset.text;
+      if (dest === "script") {
+        assert.match(source, /fetch\("\/api\/workspace"\)/);
+        assert.match(source, /post\("\/auth\/logout", csrf\)/);
+        assert.match(source, /localPreview \|\| state !== "signedOut"/);
+      }
+    }
+
+    for (const [path, status, options] of [
+      ["/account", 403, { headers: { ...nav, "sec-fetch-dest": "iframe" } }],
+      ["/account", 403, { headers: { origin: "https://foreign.invalid" } }],
+      ["/account", 403, { headers: { host: "localhost:" + new URL(origin).port } }],
+      ["/account", 405, { method: "POST" }],
+      ["/account?x=1", 404, {}],
+      ["/account/app.js", 403, { headers: { "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "script" } }],
+      ["/auth/google/start", 404, {}],
+      ["/auth/email/start", 404, { method: "POST" }],
+      ["/auth/link/status", 404, {}],
+    ]) assert.equal((await call(origin, path, options)).status, status, path);
+    assert.deepEqual(await driver.dump(), before);
+
+    assert.equal((await call(origin, "/api/workspace", { headers: FETCH })).status, 401);
+    assert.deepEqual((await call(origin, "/api/workspace", { as: "one", headers: FETCH })).body, OK);
+    assert.equal((await logout(origin, "one", { proof: csrf("two"), headers: FETCH })).status, 403);
+    const result = await logout(origin, "one", { headers: FETCH });
+    assert.equal(result.status, 204);
+    assert.ok(result.cookies.every(cookie => /; Secure/.test(cookie)));
+    assert.equal((await call(origin, "/api/workspace", { as: "one", headers: FETCH })).status, 401);
+  }));

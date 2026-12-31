@@ -1,0 +1,10 @@
+# 家機 Docker Test 預覽
+
+目前可在 portable Account server 明確設定 `enabled: true` 與 `uiPreview: true`，使用既有的 `/account`、CSS 與 JS。入口只在 `127.0.0.1` 臨時埠。工作區和登出走既有同源 HTTP 路徑，沿用 session cookie、CSRF、房間授權及合成資料限制。未登入時顯示登入方式暫不可用。頁面不核發 session，也不接 Google、Email 或帳號連結。此切片沒有啟動一般使用者可操作的 Docker 預覽。
+
+等 portable Account 登入路由和驗收完成後，在家用 MacBook Air 準備獨立的本機 Test 專案：
+
+1. 使用固定映像，初始化同一測試專案專用的 PostgreSQL 與合成資料。上線前驗證 migrations、read/refresh/logout、登入 admission、Google／Email 與連結的各自開通門檻。每種登入方式開通前維持停用；外部 OAuth、寄信與回呼需要另行核准。
+2. 以單一同源入口掛載既有 Office 預覽、Account UI 與 Account API。容器端保留各服務的隔離，由專用本機入口轉發。新增 Docker host port 前先查是否空閒，例如 `lsof -nP -iTCP:18865 -sTCP:LISTEN`。候選入口是 `127.0.0.1:18865`，若已使用就另選。避開 8765、8766、8767、18765。發布只用 Docker 的 IPv4 loopback 對應；保留明確 canonical origin、前端 CSRF 與 cookie 屬性。用實際 Chrome 驗證 `Secure`／`__Host-` cookie 行為，必要時使用受信任的本機 HTTPS。
+3. 使用專用瀏覽器 profile。Cookie 依 host 隔離，單換 port 不會隔離 cookie。驗收 signed-out、合成登入、已授權工作區、登出、跨房拒絕與資料庫故障。確認既有服務與 Test 房間不受影響，合成資料有明確標示。
+4. 專用 Compose 檔完成並經驗收後，建議以前景執行 `docker compose -p ai-office-local-preview -f <專用預覽檔> up`。結束時按 Ctrl+C，再執行 `docker compose -p ai-office-local-preview -f <專用預覽檔> down`。目前尚未新增該 Compose 檔，既有 smoke 仍是容器內 loopback。驗收需確認預覽關閉後無 host listener，資料庫與既有開發 PG、Cloudflare Test 和 Production 各自隔離。

@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { accountUi } from "./account-ui.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
 
@@ -16,6 +17,7 @@ const CSRF_COOKIE = "__Host-office-csrf-test";
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const WORKSPACE = "/api/workspace";
 const LOGOUT = "/auth/logout";
+const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
 const STATUS = { unauthenticated: 401, forbidden: 403 };
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -48,6 +50,17 @@ function intended(headers) {
   return is(site, "same-origin") && is(dest, "empty") && (!mode || is(mode, "cors", "same-origin")) && !user;
 }
 
+function intendedAsset(headers, dest) {
+  const [site, mode, target, user] = ["site", "mode", "dest", "user"].map(name => headers["sec-fetch-" + name]);
+  const is = (values, ...allowed) => values?.length === 1 && allowed.includes(values[0]);
+  if (!site && !mode && !target && !user) return dest === "document" || Boolean(headers.origin);
+  if (dest === "document") {
+    return is(target, dest) && is(mode, "navigate") &&
+      is(site, "none", "same-origin", "same-site", "cross-site") && (!user || is(user, "?1"));
+  }
+  return is(site, "same-origin") && is(target, dest) && is(mode, "cors", "no-cors", "same-origin") && !user;
+}
+
 /** The one session token of the one Cookie header, or null. */
 function sessionToken(values) {
   if (values?.length !== 1) return null;
@@ -62,7 +75,7 @@ function sessionToken(values) {
  * start() binds 127.0.0.1 on an ephemeral port and returns its origin.
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
-  requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64 } = {}) {
+  uiPreview = false, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64 } = {}) {
   const on = enabled === true;
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
@@ -89,6 +102,18 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (!address || headers.host?.length !== 1 || headers.host[0] !== `127.0.0.1:${address.port}` ||
         (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
       return refuse(res, 403, "forbidden");
+    }
+    const asset = on && uiPreview === true && ASSETS.get(req.url);
+    if (asset) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intendedAsset(headers, asset)) return refuse(res, 403, "forbidden");
+      if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
+        return refuse(res, 400, "invalid_request");
+      }
+      const response = accountUi(req.url, true, { localPreview: true });
+      const body = await response.text();
+      res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
+      return res.end(body);
     }
     const workspace = req.url === WORKSPACE || req.url.startsWith(WORKSPACE + "?");
     const method = !on ? null : workspace ? "GET" : req.url === LOGOUT ? "POST" : null;
