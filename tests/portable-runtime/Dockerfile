@@ -35,6 +35,10 @@ ENTRYPOINT ["/usr/local/bin/node", "/runner/tests/portable-runtime/run.mjs"]
 CMD ["--health-only"]
 
 FROM runtime AS preview
+COPY cloudflare-room/schema/office-quota-postgres.sql cloudflare-room/schema/office-quota-postgres.sql
+COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
+COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs
+COPY tests/portable-runtime/quota-preview.mjs tests/portable-runtime/quota-preview.mjs
 COPY cloudflare-room/src/portable-office-preview.mjs cloudflare-room/src/portable-office-preview.mjs
 COPY cloudflare-room/src/portable-office-preview/index.html cloudflare-room/src/portable-office-preview/index.html
 COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/portable-office-preview/preview.js

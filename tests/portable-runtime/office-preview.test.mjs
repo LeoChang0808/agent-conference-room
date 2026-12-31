@@ -9,8 +9,9 @@ import { STEPS } from "../../cloudflare-room/test/support/runtime-client.mjs";
 import { RUNTIME } from "../../cloudflare-room/test/support/runtime-settings.mjs";
 import { createRuntimeMeeting } from "./meeting.mjs";
 import { createRuntimeOfficePreview } from "./office-preview.mjs";
+import { assertRuntimeQuota, createRuntimeQuotaFixture } from "./quota-preview.mjs";
 
-test("finite runtime preview reads actual meeting and task data through loopback", async t => {
+test("finite runtime preview shows quota evidence and isolates quota repository failure", async t => {
   const sceneSvg = await readFile(process.env.OFFICE_PREVIEW_TEST_SCENE, "utf8");
   let online = true;
   const memory = createMemoryTransactionFixture();
@@ -29,10 +30,30 @@ test("finite runtime preview reads actual meeting and task data through loopback
   }
   const meeting = await createRuntimeMeeting({ openStore });
   t.after(() => meeting.close());
-  const snapshot = await meeting.previewSnapshot({ openStore, taskId: "t", operatorGrantRef: grants.operator.grantRef });
+  const signal = AbortSignal.timeout(12000);
+  let quotaOnline = true;
+  const persisted = new Map();
+  // Script the PG boundary only. The container smoke tests real SQL and locks.
+  const pool = { async connect() { return {
+    async query(sql, args) {
+      if (/^(?:BEGIN|SET LOCAL|SELECT pg_advisory|COMMIT|ROLLBACK)/.test(sql)) return { command: sql };
+      if (!quotaOnline) throw new Error("Quota schema unavailable");
+      const partition = JSON.stringify(args.slice(0, 9));
+      if (sql.startsWith("SELECT window_id")) return { rows: [...persisted.values()]
+        .filter(row => row.partition === partition)
+        .sort((a, b) => a.window_id.localeCompare(b.window_id) || a.source_kind.localeCompare(b.source_kind)) };
+      assert.match(sql, /^INSERT INTO office_quota_synthetic.readings/);
+      const [, , , , , , , , , window_id, source_kind, reading] = args;
+      persisted.set(JSON.stringify(args.slice(0, 11)), { partition, window_id, source_kind, reading });
+      return { rowCount: 1 };
+    },
+    release() {},
+  }; } };
+  const quota = await createRuntimeQuotaFixture({ pool, scope, signal });
+  assert.equal(persisted.size, 5);
+  const snapshot = await meeting.previewSnapshot({ openStore, taskId: "t", operatorGrantRef: grants.operator.grantRef, quota });
   const preview = createRuntimeOfficePreview({ snapshot, scope, sceneSvg });
   t.after(() => preview.close());
-  const signal = AbortSignal.timeout(12000);
   const mcpUrl = await meeting.start();
   await preview.start();
   const instance = await preview.initial(signal);
@@ -41,11 +62,15 @@ test("finite runtime preview reads actual meeting and task data through loopback
   await createDotReportRecovery(worker).reconcile();
   await createDotExecutionGate(worker).prepare();
   await meeting.smoke(mcpUrl, signal);
-  await preview.completed(signal, instance);
+  assertRuntimeQuota(await preview.completed(signal, instance));
+  quotaOnline = false;
+  assertRuntimeQuota(await preview.completed(signal, instance), true);
+  quotaOnline = true;
+  assertRuntimeQuota(await preview.completed(signal, instance));
   online = false;
   await preview.unavailable(signal);
   online = true;
-  await preview.completed(signal, instance);
+  assertRuntimeQuota(await preview.completed(signal, instance));
   await task.revokeGrant({ grantRef: grants.operator.grantRef });
   await preview.unavailable(signal);
   await preview.close();

@@ -53,7 +53,7 @@ docker run --rm --pull never --network none --read-only --init \
   --stop-timeout 22 ai-office-portable-preview-test:local --synthetic --smoke --preview
 ```
 
-程序只為這次 smoke 生成記憶體中的合成 cookie。它不會出現在 URL、HTML、磁碟或日誌，也沒有公開的 cookie 核發入口。先檢查無 cookie、錯 cookie 與跨 Origin 拒絕，再以固定 viewer 讀取實際初始狀態。任務 worker 寫入 ready 且官方 MCP client 完成三輪後，驗證同一預覽 instance 的實際 9/9 和任務 readiness。最後刻意停止該次臨時 PG，檢查 HTTP 503 unknown；重啟同一資料庫後確認同一 listener 回到真資料。預期出現 `synthetic_office_preview_recovered`、`runtime_stopped` 並以 0 退出。SIGTERM／SIGINT 沿用同一清理路徑，先關預覽，再關 MCP、task runtime、pools 和 PG。
+程序只為這次 smoke 生成記憶體中的合成 cookie。它不會出現在 URL、HTML、磁碟或日誌，也沒有公開的 cookie 核發入口。先檢查無 cookie、錯 cookie 與跨 Origin 拒絕，再以固定 viewer 讀取實際初始狀態。任務 worker 寫入 ready 且官方 MCP client 完成三輪後，驗證同一預覽 instance 的實際 9/9 和任務 readiness。只有預覽模式會對同一臨時 PG 建立 quota schema。入庫走合成 quota 介面，驗證 Dot 的 5 小時讀數與已耗盡自報、Claude 的每週過期讀數、Grok 的未知，以及公司／另一帳號讀數不外露。Smoke 暫時移走 quota 表，要求同一 listener 仍能讀會議和任務，而三席的額度都顯示未知。表復原後重新讀取額度。最後刻意停止該次臨時 PG，檢查 HTTP 503 unknown；重啟同一資料庫後確認同一 listener 回到真資料。預期出現 `synthetic_office_quota_preview_recovered`、`synthetic_office_preview_recovered`、`runtime_stopped` 並以 0 退出。SIGTERM／SIGINT 沿用同一清理路徑，先關預覽，再關 MCP、task runtime、pools 和 PG。
 
 此 smoke 沒有 host port，不提供外部瀏覽器 URL。可用預渲染檔和家機既有 SDK 執行較小的記憶體後端回歸。
 

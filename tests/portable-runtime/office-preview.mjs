@@ -42,6 +42,7 @@ export function createRuntimeOfficePreview({ snapshot, scope, sceneSvg }) {
       assert.equal(data.meeting.phase, "awaiting_human");
       assert.deepEqual(data.meeting.counts, { proposal: 3, review: 3, revision: 3 });
       assert.deepEqual(data.task, { state: "reported", criteria: 1, notification: "ready" });
+      return data.quota;
     },
     async unavailable(signal) {
       assert.deepEqual(await read(signal, 503), { available: false });

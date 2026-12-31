@@ -67,7 +67,7 @@ async function smoke(origin, pool, signal) {
 async function run(enabled, smokeEnabled, previewEnabled) {
   const pools = [];
   const stop = new AbortController();
-  let directory, runtime, meeting, preview, previewInstance, previewTimer, startAttempted = false, originWritten = false, mcpWritten = false;
+  let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -143,14 +143,23 @@ async function run(enabled, smokeEnabled, previewEnabled) {
     }
     if (previewEnabled) {
       const { createRuntimeOfficePreview } = await import("./office-preview.mjs");
+      const { createRuntimeQuotaFixture, assertRuntimeQuota: checkQuota } = await import("./quota-preview.mjs");
+      assertRuntimeQuota = checkQuota;
       const previewPool = pool(DB, 2);
+      previewQuotaPool = pool(DB, 3);
       const scope = { environment: "test", officeId: "office-syn-a", roomId: "room-syn-a" };
       const openStore = scope => createPgRoomStoragePort({ ...scope, pool: previewPool });
       const { createRoomTaskService } = await import("../../cloudflare-room/src/office-room-task-service.mjs");
       const taskService = createRoomTaskService({ ...scope, enabled: true, openStore, now: Date.now, limits: RUNTIME.taskLimits });
       const operatorGrantRef = "grant-syn-preview";
       await taskService.putGrant({ grantRef: operatorGrantRef, kind: "operator", seat: null, expiresAt: Date.now() + 60000 });
-      const snapshot = await meeting.previewSnapshot({ openStore, taskId: "t", operatorGrantRef });
+      const quotaSql = await readFile(new URL("../../cloudflare-room/schema/office-quota-postgres.sql", import.meta.url), "utf8");
+      for (const statement of quotaSql.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) {
+        checkStopping();
+        await query(previewQuotaPool, statement);
+      }
+      const quota = await createRuntimeQuotaFixture({ pool: previewQuotaPool, scope, signal: stop.signal });
+      const snapshot = await meeting.previewSnapshot({ openStore, taskId: "t", operatorGrantRef, quota });
       preview = createRuntimeOfficePreview({ snapshot, scope, sceneSvg: preRenderedScene });
       await preview.start();
       checkStopping();
@@ -172,13 +181,22 @@ async function run(enabled, smokeEnabled, previewEnabled) {
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
       if (preview) {
-        await preview.completed(stop.signal, previewInstance);
+        assertRuntimeQuota(await preview.completed(stop.signal, previewInstance));
+        await query(previewQuotaPool, "ALTER TABLE office_quota_synthetic.readings RENAME TO unavailable_readings");
+        try {
+          assertRuntimeQuota(await preview.completed(stop.signal, previewInstance), true);
+        } finally {
+          await query(previewQuotaPool, "ALTER TABLE office_quota_synthetic.unavailable_readings RENAME TO readings");
+        }
+        assertRuntimeQuota(await preview.completed(stop.signal, previewInstance));
+        checkStopping();
         await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "immediate", "stop"]);
         startAttempted = false;
         try { await preview.unavailable(stop.signal); }
         finally { if (!stop.signal.aborted) await startPostgres(); }
         checkStopping();
-        await preview.completed(stop.signal, previewInstance);
+        assertRuntimeQuota(await preview.completed(stop.signal, previewInstance));
+        console.log("synthetic_office_quota_preview_recovered");
         console.log("synthetic_office_preview_recovered");
       }
     } else await stopped;

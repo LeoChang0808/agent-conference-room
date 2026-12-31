@@ -29,3 +29,7 @@
 !cloudflare-room/src/portable-office-preview/preview.js
 !office_motion.js
 !tests/portable-runtime/office-preview.mjs
+!cloudflare-room/schema/office-quota-postgres.sql
+!cloudflare-room/src/office-quota-model.mjs
+!cloudflare-room/src/office-quota-pg.mjs
+!tests/portable-runtime/quota-preview.mjs
