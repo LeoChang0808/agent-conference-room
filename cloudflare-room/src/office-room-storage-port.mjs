@@ -35,6 +35,11 @@ const RECORD = new RegExp(`^(?:${[
   // Poll recovery and the simulated execution gate, for Dot only.
   "(?:recovery|execution)-cursor:dot",
   `ready:${ID}:${POSITION}:${ID}`,
+  // Synthetic seat credentials and their per-seat rate window; office-room-seat-credential.mjs checks their values.
+  "seat-credential:[0-9a-f]{64}",
+  "seat-credential-active:(?:dot|grok|claude)",
+  "seat-credential-index",
+  "seat-rate:(?:dot|grok|claude)",
 ].join("|")})$`);
 const OFFICE_ID = /^office-syn-[A-Za-z0-9._-]+$/;
 const ROOM_ID = /^room-syn-[A-Za-z0-9._-]+$/;
