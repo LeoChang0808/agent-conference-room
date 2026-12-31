@@ -3,7 +3,7 @@
 ## 基準與環境
 
 - 開發／Test 階段，未發布 1.0.0。Production 保持關閉，沒有部署 Worker、啟用真 Google 或真 Email、公開入口或加購資源。
-- Docker 移植開發分支：`feature/docker-structure`，本日最後功能 commit `ba7755a77e0e21c8105a368a58c4558adb66d88f`。原 Cloudflare `main`／`develop` 維持 `7e38ee3a8e205aff8f548f21be7b1fca617d3239`；兩條路線獨立，沒有 force push 或合併。
+- Docker 移植開發分支：`feature/docker-structure`，下午交接功能 commit `ba7755a77e0e21c8105a368a58c4558adb66d88f`；晚間最新功能 commit `540e991e5f074b5c1dc36f0a899ebbbdc819127a`。原 Cloudflare `main`／`develop` 維持 `7e38ee3a8e205aff8f548f21be7b1fca617d3239`；兩條路線獨立，沒有 force push 或合併。
 - 家用 MacBook Air 為主要開發機；GitHub 保存已驗收的程式碼，不同步本機憑證、資料庫或未提交 worktree。公司機毋須維持本日開發。
 - 本次是一次性、本機合成 PostgreSQL runtime（Docker Desktop 29.10.2）。原 Cloudflare Test 18765 與既有 development PG 不屬於此次暫停範圍。互動預覽 8787 已依要求關閉；本次測試容器已正常退出，未留下公開入口。
 
@@ -28,7 +28,7 @@
 - Node 412 pass、1 skip（PG 另用容器實測）；Workerd Account 25/25、Office 33/33；Docker copy graph 1/1。
 - PostgreSQL 17.12：pg 8.23.1 driver 和 minimal driver 分別 133/133（共用 admission／交易、OIDC／Email／session、跨方法與假信箱 expiry）。
 - 實際隔離 Docker final image：`sha256:84c95fb4c06f491c09a32a3bbe3debaa0620df1c9f0d1bc03fee877cb0164a9b`。default、mcp-credentials、notify、preview、account-shell、account-login、account-login＋email-login 七模式皆退出 0；Email pending 403、owner denial、logout 已實測。
-- 先前 Google 合成瀏覽器驗收：獨立 Chromium 149.0.7827.55，登入取得 Secure/Lax cookie、owner workspace 與同源 Office、登出及 reload 拒絕。**最終 B Email 的實際 browser UX 仍未驗收**，因 8787 使用者預覽已依要求停止。HTTP/Docker smoke 不等於 browser UX 或真正供應商驗收。
+- 先前 Google 合成瀏覽器驗收：獨立 Chromium 149.0.7827.55，登入取得 Secure/Lax cookie、owner workspace 與同源 Office、登出及 reload 拒絕。**下午交接時 B Email 的實際 browser UX 尚未驗收（晚間已補驗，見下節）**，因 8787 使用者預覽已依要求停止。HTTP/Docker smoke 不等於 browser UX 或真正供應商驗收。
 - 只有固定 .invalid 合成地址，假信箱僅同一仍有效的簽名瀏覽器與 prior session、一次、60 秒，不寄真信。新 Email account 是 pending，不自動成為 owner。共用 admission 只使用單程序時鐘，不宣稱多主機 clock skew 保證。真正 PostgreSQL 持久部署、外部 Google/OIDC、Email 送達、跨機真帳號、真實三席連線及 Agent 喚醒尚未完成。
 
 ## 回到家繼續
@@ -52,3 +52,12 @@ git pull --ff-only origin feature/docker-structure
 ## 分工與交付
 
 Dot 統籌驗收；Claude Duet 承擔近期帳號與實作，Grok Bot 主席作選擇性檢視，Codex 額度耗盡後不重試／加購，待實際可用額度再調度。每項功能分開 commit/push，先測後合併，同一階段保留實際測試證據。既有 review worktree 與 Codex 額度中斷的未驗收候選留在本機，不視為可上版；不刪除、不提交未驗收候選或 private fixture。
+
+## 12/31 晚間續開發（23:55，Asia/Taipei）
+
+- `31c6c5228af5359e240c51b45f8a757e05c063da`：Email opt-in 合成登入的中英 intro／登出文案；實際 Docker + Chromium 驗證 off/on、假信箱 OTP、pending 隔離及登出；20/20 相關 Node 測試。真 Email 不寄送，真 Google 和帳號連結未啟用。
+- `540e991e5f074b5c1dc36f0a899ebbbdc819127a`：恢復 d87eb0e 核准的原版場景與會議板、三角色、頭頂氣泡、動畫、當地時鐘／天氣、Lite 及 EN/中；Dot 原圖僅明確本機唯讀檔案掛載，原 Claude/Grok 向量圖保留。圖檔、憑證不得入 repo 或映像。合成工作區 owner reader 控制原圖及 snapshot，未授權不顯示真資料。
+- 最終組合 tree `9d4d8608a4ca26a76ceaf2b17b1772b9a7719132`，Docker image `sha256:82e96e00abaef3b9451ab0efe4951273e8e72aee2519d637796b861c9f185f96`；422 Node pass（1 PG 另驗）、七模式 network-none smoke 退出 0。場景硬化樹的 PG17 pg／minimal 各 45/45，Workerd 本機 Account 6/6、Office 3 組 PASS；不等於正式部署。
+- 18 組寬度／語系場景驗證（9 個 viewport × 2 語系），另外在最終組合映像以 1440/375 驗證 hover、Lite／語系重載、401／503／timeout 刷新回 unknown，登出 503 不誤報成功、正常登出拒絕資料。實際合成掛載測試 12 個 raw route／偽造 scope／CSRF 請求，symlink 及非白名單圖資另有單元測試；最終瀏覽器合成 canary 未出現在檢查的 HTML／JS／JSON／headers／storage／cookie，無外部請求。前次實際家機 Dot 原圖 owner／anonymous／pending／logout 驗收亦通過。
+- Duet 交付、Grok 以證據進行獨立 review（未直接存取未推送候選，不是 Grok 親自執行測試），Dot 補驗其 P0/P1 清單。兩片已獨立 push，feature 遠端確認；原 main、develop 均保持 7e38ee3。測試容器及隔離 network 已退出；無預覽對外提供、無真 provider 或正式部署。
+- 下一步：S3 共享任務溝通區先在既有合成、owner 授權讀區設計一個小切片；保留 loading／empty／unknown／denied／stale、主管自報與 Dot 驗收分離、行動及瀏覽器相容、文字資料不執行。真帳號 provider、永久資料／公開入口與實際 agent 通知喚醒均須另行驗收及核准；S4 剩餘額度來源未接通仍標示未知。Production 1.0.0 未發布。
