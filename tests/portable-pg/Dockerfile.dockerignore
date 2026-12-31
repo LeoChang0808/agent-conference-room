@@ -42,3 +42,8 @@
 !cloudflare-room/test/support/runtime-client.mjs
 !cloudflare-room/test/support/runtime-settings.mjs
 !cloudflare-room/test/support/runtime-smoke.mjs
+!cloudflare-room/src/core.mjs
+!cloudflare-room/src/office-room-meeting-service.mjs
+!cloudflare-room/test/contracts/room-meeting-cases.mjs
+!cloudflare-room/test/office-room-meeting.test.mjs
+!cloudflare-room/test/office-room-meeting-pg.integration.mjs

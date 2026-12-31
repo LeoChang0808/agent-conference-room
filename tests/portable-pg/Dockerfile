@@ -47,7 +47,12 @@ COPY cloudflare-room/test/support/runtime-harness.mjs cloudflare-room/test/suppo
 COPY cloudflare-room/test/support/runtime-client.mjs cloudflare-room/test/support/runtime-client.mjs
 COPY cloudflare-room/test/support/runtime-settings.mjs cloudflare-room/test/support/runtime-settings.mjs
 COPY cloudflare-room/test/support/runtime-smoke.mjs cloudflare-room/test/support/runtime-smoke.mjs
+COPY cloudflare-room/src/core.mjs cloudflare-room/src/core.mjs
+COPY cloudflare-room/src/office-room-meeting-service.mjs cloudflare-room/src/office-room-meeting-service.mjs
+COPY cloudflare-room/test/contracts/room-meeting-cases.mjs cloudflare-room/test/contracts/room-meeting-cases.mjs
+COPY cloudflare-room/test/office-room-meeting.test.mjs cloudflare-room/test/office-room-meeting.test.mjs
+COPY cloudflare-room/test/office-room-meeting-pg.integration.mjs cloudflare-room/test/office-room-meeting-pg.integration.mjs
 ENV ROOM_PG_BIN=/usr/lib/postgresql/17/bin HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "--test"]
-CMD ["--test-concurrency=1", "cloudflare-room/test/office-room-storage-pg.integration.mjs", "cloudflare-room/test/office-room-task-pg.integration.mjs", "cloudflare-room/test/office-room-outbox-pg.integration.mjs", "cloudflare-room/test/office-room-recovery-pg.integration.mjs", "cloudflare-room/test/office-room-worker-pg.integration.mjs", "cloudflare-room/test/portable-api-pg.integration.mjs", "cloudflare-room/test/portable-runtime-pg.integration.mjs"]
+CMD ["--test-concurrency=1", "cloudflare-room/test/office-room-storage-pg.integration.mjs", "cloudflare-room/test/office-room-task-pg.integration.mjs", "cloudflare-room/test/office-room-outbox-pg.integration.mjs", "cloudflare-room/test/office-room-recovery-pg.integration.mjs", "cloudflare-room/test/office-room-worker-pg.integration.mjs", "cloudflare-room/test/portable-api-pg.integration.mjs", "cloudflare-room/test/portable-runtime-pg.integration.mjs", "cloudflare-room/test/office-room-meeting-pg.integration.mjs"]
