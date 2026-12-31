@@ -19,3 +19,7 @@
 !cloudflare-room/src/office-task-model.mjs
 !cloudflare-room/test/office-room-task-pg.integration.mjs
 !cloudflare-room/test/office-room-task-pg.test.mjs
+!cloudflare-room/src/office-room-outbox.mjs
+!cloudflare-room/test/contracts/room-outbox-cases.mjs
+!cloudflare-room/test/office-room-outbox-pg.integration.mjs
+!cloudflare-room/test/office-room-outbox.test.mjs
