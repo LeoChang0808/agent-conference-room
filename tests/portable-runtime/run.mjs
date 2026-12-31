@@ -6,12 +6,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import pg from "pg";
+import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createPortableRuntime } from "../../cloudflare-room/src/portable-runtime.mjs";
 import { flow } from "../../cloudflare-room/test/support/runtime-client.mjs";
 import { identities } from "../../cloudflare-room/test/support/runtime-harness.mjs";
 import { RUNTIME } from "../../cloudflare-room/test/support/runtime-settings.mjs";
 
 const ORIGIN_FILE = "/tmp/ai-office-runtime.origin";
+const MCP_FILE = "/tmp/ai-office-runtime.mcp";
 const PG_BIN = "/usr/lib/postgresql/17/bin";
 const DB = "office_synthetic_test";
 const command = promisify(execFile);
@@ -28,13 +30,19 @@ async function query(pool, sql) {
 }
 
 async function healthcheck() {
+  const signal = AbortSignal.timeout(3000);
   const origin = await readFile(ORIGIN_FILE, "utf8");
   if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(origin)) return false;
   for (const path of ["/healthz", "/readyz"]) {
-    const res = await fetch(origin + path, { signal: AbortSignal.timeout(1500), redirect: "error" });
+    const res = await fetch(origin + path, { signal, redirect: "error" });
     if (res.status !== 200 || (await res.json()).status !== "ok") return false;
   }
-  return true;
+  const mcpUrl = await readFile(MCP_FILE, "utf8");
+  if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/mcp$/.test(mcpUrl)) return false;
+  // MCP intentionally disallows GET. Its response distinguishes this listener
+  // from a dead socket without issuing a credential or entering the room.
+  const mcp = await fetch(mcpUrl, { signal, redirect: "error" });
+  return mcp.status === 405 && mcp.headers.get("allow") === "POST, DELETE";
 }
 
 async function smoke(origin, pool, signal) {
@@ -59,7 +67,7 @@ async function smoke(origin, pool, signal) {
 async function run(enabled, smokeEnabled) {
   const pools = [];
   const stop = new AbortController();
-  let directory, runtime, startAttempted = false, originWritten = false;
+  let directory, runtime, meeting, startAttempted = false, originWritten = false, mcpWritten = false;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -88,7 +96,7 @@ async function run(enabled, smokeEnabled) {
 
   try {
     let options = {};
-    let apiPool;
+    let apiPool, mcpUrl;
     if (enabled) {
       directory = await mkdtemp("/tmp/ai-office-runtime-");
       const data = join(directory, "data");
@@ -116,12 +124,29 @@ async function run(enabled, smokeEnabled) {
     runtime = createPortableRuntime({ ...options, enabled });
     const { origin } = await runtime.start();
     checkStopping();
+    if (enabled) {
+      const { createRuntimeMeeting } = await import("./meeting.mjs");
+      const meetingPool = pool(DB, 4);
+      meeting = await createRuntimeMeeting({
+        openStore: scope => createPgRoomStoragePort({ ...scope, pool: meetingPool }),
+      });
+      checkStopping();
+      mcpUrl = await meeting.start();
+      checkStopping();
+      await writeFile(MCP_FILE, mcpUrl, { flag: "wx", mode: 0o600 });
+      mcpWritten = true;
+    }
     await writeFile(ORIGIN_FILE, origin, { flag: "wx", mode: 0o600 });
     originWritten = true;
     clearTimeout(bootTimer);
     console.log(enabled ? "runtime_synthetic_ready" : "runtime_health_only");
-    if (smokeEnabled) await Promise.race([smoke(origin, apiPool, stop.signal), stopped]);
-    else await stopped;
+    if (smokeEnabled) {
+      await smoke(origin, apiPool, stop.signal);
+      checkStopping();
+      await meeting.smoke(mcpUrl, stop.signal);
+      checkStopping();
+      console.log("synthetic_mcp_meeting_9_of_9");
+    } else await stopped;
   } catch {
     if (!stop.signal.aborted) {
       console.error("runtime_failed");
@@ -138,6 +163,8 @@ async function run(enabled, smokeEnabled) {
       }
     }
     if (originWritten) await cleanup(() => rm(ORIGIN_FILE));
+    if (mcpWritten) await cleanup(() => rm(MCP_FILE));
+    if (meeting) await cleanup(() => meeting.close());
     if (runtime) await cleanup(() => runtime.stop());
     await cleanup(async () => {
       const ended = await Promise.allSettled(pools.map(value => value.end()));

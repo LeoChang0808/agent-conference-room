@@ -1,7 +1,7 @@
 **
 !tests/portable-runtime/Dockerfile
-!tests/portable-pg/package.json
-!tests/portable-pg/package-lock.json
+!tests/portable-runtime/package.json
+!tests/portable-runtime/package-lock.json
 !cloudflare-room/schema/office-room-storage-postgres.sql
 !cloudflare-room/src/office-auth-fixture.mjs
 !cloudflare-room/src/office-room-outbox.mjs
@@ -19,3 +19,8 @@
 !cloudflare-room/test/support/runtime-harness.mjs
 !cloudflare-room/test/support/runtime-settings.mjs
 !tests/portable-runtime/run.mjs
+!cloudflare-room/src/core.mjs
+!cloudflare-room/src/office-room-meeting-service.mjs
+!cloudflare-room/src/portable-meeting-mcp-http.mjs
+!cloudflare-room/src/portable-meeting-mcp.mjs
+!tests/portable-runtime/meeting.mjs

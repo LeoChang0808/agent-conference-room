@@ -1,6 +1,6 @@
 FROM docker.io/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS dependencies
 WORKDIR /runner
-COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
+COPY tests/portable-runtime/package.json tests/portable-runtime/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
 FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
@@ -24,6 +24,11 @@ COPY cloudflare-room/test/support/runtime-client.mjs cloudflare-room/test/suppor
 COPY cloudflare-room/test/support/runtime-harness.mjs cloudflare-room/test/support/runtime-harness.mjs
 COPY cloudflare-room/test/support/runtime-settings.mjs cloudflare-room/test/support/runtime-settings.mjs
 COPY tests/portable-runtime/run.mjs tests/portable-runtime/run.mjs
+COPY cloudflare-room/src/core.mjs cloudflare-room/src/core.mjs
+COPY cloudflare-room/src/office-room-meeting-service.mjs cloudflare-room/src/office-room-meeting-service.mjs
+COPY cloudflare-room/src/portable-meeting-mcp-http.mjs cloudflare-room/src/portable-meeting-mcp-http.mjs
+COPY cloudflare-room/src/portable-meeting-mcp.mjs cloudflare-room/src/portable-meeting-mcp.mjs
+COPY tests/portable-runtime/meeting.mjs tests/portable-runtime/meeting.mjs
 ENV HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "/runner/tests/portable-runtime/run.mjs"]
