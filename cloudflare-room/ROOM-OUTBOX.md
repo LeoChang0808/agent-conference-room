@@ -28,7 +28,7 @@ S1 的 `outbox:` 紀錄不改，狀態維持 `pending`；派送狀態另存。
 ## 保證與邊界
 
 - 投遞至少一次。receipt 與 start marker 在 room 交易內各最多一份。
-- 放棄（`attempts`、`expired`）只停止推送；事件仍在 inbox，由定期 poll 取得。**poll 路徑沒有接到 sink**，被放棄的 report 不會自動產生 start marker。
+- 放棄（`attempts`、`expired`）只停止推送；事件仍在 inbox；仍有效的 report 由 [poll recovery](ROOM-RECOVERY.md) 補記。
 - 讀到損毀紀錄時，該交易停止且不寫入。非零游標每次僅驗證錨點一格，核對已提交事件與終態 dispatch，`delivered` 另需 receipt。任意資料庫損毀或還原可能影響更早的位置，單一錨點無法證明整段前綴完整。還原世代（restore epoch）留待後續。
 - report 重送若已有 receipt 且該次 report 仍待驗收，須有同一交易留下的 start marker。已決定或被取代的 report 可沒有 marker，但存在時仍核對其身分、範圍、序號、派送 ID 與 receipt 時間。這些紀錄只代表合成接收端已寫入，未驗證真實 provider callback。
 - 同一批前面的 lease 未結束時，游標不前進，後面超出 `batchSize` 的格子要等。

@@ -31,6 +31,9 @@ const RECORD = new RegExp(`^(?:${[
   `dispatch:${POSITION}:${RECIPIENT}`,
   `receipt:${POSITION}:${RECIPIENT}`,
   `start:${ID}:${POSITION}:${ID}`,
+  // Poll recovery and the simulated execution gate, for Dot only.
+  "(?:recovery|execution)-cursor:dot",
+  `ready:${ID}:${POSITION}:${ID}`,
 ].join("|")})$`);
 const OFFICE_ID = /^office-syn-[A-Za-z0-9._-]+$/;
 const ROOM_ID = /^room-syn-[A-Za-z0-9._-]+$/;

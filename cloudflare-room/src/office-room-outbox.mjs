@@ -10,7 +10,7 @@
 // transaction.
 
 const RECIPIENTS = { operator: null, dot: "dot", grok: "grok", claude: "claude" };
-const LIMIT_BOUNDS = { batchSize: 50, maxAttempts: 20, leaseMs: 3600000, deliveryTtlMs: 604800000 };
+export const LIMIT_BOUNDS = { batchSize: 50, maxAttempts: 20, leaseMs: 3600000, deliveryTtlMs: 604800000 };
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DEAD_REASONS = ["attempts", "expired"];
 
@@ -22,24 +22,28 @@ export class OfficeOutboxError extends Error {
     this.status = status;
   }
 }
-const fail = (code, status) => { throw new OfficeOutboxError(code, status); };
+export const fail = (code, status) => { throw new OfficeOutboxError(code, status); };
 /** A stored record that is not what was committed. Nothing is written and nothing is skipped. */
-const sound = condition => condition || fail("E_OUTBOX_CORRUPT", 500);
+export const sound = condition => condition || fail("E_OUTBOX_CORRUPT", 500);
 
-const integer = (value, min) => Number.isSafeInteger(value) && value >= min;
+export const integer = (value, min) => Number.isSafeInteger(value) && value >= min;
 const text = value => typeof value === "string" && value.length > 0;
 const id = value => typeof value === "string" && value.length <= 128 && SAFE_ID.test(value);
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const exact = (value, keys) => object(value) && Reflect.ownKeys(value).length === keys.length &&
   keys.every(key => Object.hasOwn(value, key));
 
-/** `openStore(scope)` returns the room storage port for exactly that scope. */
-function bind({ openStore, environment, officeId, roomId, recipient, grantRef, now, limits, enabled = false }) {
+/**
+ * The checks and records shared by push, poll recovery and the execution gate.
+ * `openStore(scope)` returns the room storage port for exactly that scope.
+ */
+export function bindRoomOutbox({ openStore, environment, officeId, roomId, recipient, grantRef, now, limits, enabled = false },
+  bounds = LIMIT_BOUNDS) {
   const store = openStore({ environment, officeId, roomId, enabled });
   if (!Object.hasOwn(RECIPIENTS, recipient) || !(typeof grantRef === "string" && /^grant-syn-[A-Za-z0-9._-]+$/.test(grantRef)) ||
     typeof now !== "function") throw new TypeError("A server-chosen recipient, grant and clock are required");
-  if (!exact(limits, Object.keys(LIMIT_BOUNDS)) ||
-    !Object.entries(LIMIT_BOUNDS).every(([name, max]) => integer(limits[name], 1) && limits[name] <= max)) {
+  if (!exact(limits, Object.keys(bounds)) ||
+    !Object.entries(bounds).every(([name, max]) => integer(limits[name], 1) && limits[name] <= max)) {
     throw new TypeError("Undecided limit: provide every limit explicitly, within its bound");
   }
   limits = Object.freeze({ ...limits });
@@ -113,12 +117,60 @@ function bind({ openStore, environment, officeId, roomId, recipient, grantRef, n
     return state;
   }
 
+  /** Whether this committed report is still the one its task waits on. */
+  async function reportState(tx, event) {
+    const task = await tx.get("task:" + event.taskId);
+    // A committed report always has its task; a missing record is damage.
+    sound(task !== undefined);
+    return task.state === "reported" && task.reportEventId === event.eventId && task.attempt === event.attempt;
+  }
+  const reportKey = (kind, event) => `${kind}:${event.taskId}:${event.attempt}:${event.eventId}`;
+  /** A stored start or execution marker must be exactly the one this receipt produced. */
+  function sameReport(marker, schema, at, event, seq) {
+    return owned(marker, schema, ["taskId", "attempt", "reportEventId", "seq", "deliveryId", at]) &&
+      marker.taskId === event.taskId && marker.attempt === event.attempt && marker.reportEventId === event.eventId &&
+      marker.seq === seq && marker.deliveryId === deliveryIdOf(seq);
+  }
+  async function readStart(tx, found, receipt) {
+    const { seq, event } = found;
+    const marker = await tx.get(reportKey("start", event));
+    if (marker !== undefined) {
+      sound(receipt && sameReport(marker, "ai-office.acceptance-start.v1", "startedAt", event, seq) &&
+        marker.startedAt === receipt.receivedAt);
+    }
+    return marker;
+  }
+  /**
+   * The one place a delivery is recorded, for push and for poll recovery. The
+   * delivery age bounds only the push hint; poll recovery passes hintExpires
+   * false, and a current report is still accepted from the inbox.
+   */
+  async function accept(tx, found, { hintExpires }) {
+    const { seq, event } = found, deliveryId = deliveryIdOf(seq);
+    const receipt = await readReceipt(tx, seq);
+    if (!receipt && hintExpires && expired(event)) fail("E_DELIVERY_EXPIRED", 409);
+    let pending = false;
+    if (recipient === "dot" && event.type === "task.reported") {
+      pending = await reportState(tx, event);
+      // Written only together with the receipt, so a pending report cannot have one alone.
+      if (await readStart(tx, found, receipt) === undefined && receipt) sound(!pending);
+    }
+    if (receipt) return { duplicate: true, started: false };
+    const at = new Date(now()).toISOString();
+    await tx.put(`receipt:${seq}:${recipient}`, scoped("ai-office.receipt.v1", { seq, deliveryId, receivedAt: at }));
+    if (pending) {
+      await tx.put(reportKey("start", event), scoped("ai-office.acceptance-start.v1",
+        { taskId: event.taskId, attempt: event.attempt, reportEventId: event.eventId, seq, deliveryId, startedAt: at }));
+    }
+    return { duplicate: false, started: pending };
+  }
+
   return { recipient, limits, now, run, scoped, owned, deliveryIdOf, authorize, inboxLast, committed, readEntry,
-    readReceipt, expired, finish };
+    readReceipt, expired, finish, reportState, reportKey, sameReport, readStart, accept };
 }
 
 export function createRoomOutboxDispatcher(options = {}) {
-  const room = bind(options);
+  const room = bindRoomOutbox(options);
   const { recipient, limits, now, run } = room;
   const cursorRecord = "dispatch-cursor:" + recipient;
 
@@ -234,8 +286,8 @@ export function createRoomOutboxDispatcher(options = {}) {
  * acceptance-task-start marker per report, written together.
  */
 export function createSyntheticRecipientSink(options = {}) {
-  const room = bind(options);
-  const { recipient, now, run } = room;
+  const room = bindRoomOutbox(options);
+  const { recipient, run } = room;
 
   function receive(message) {
     return run(async tx => {
@@ -246,34 +298,8 @@ export function createSyntheticRecipientSink(options = {}) {
       // The message is only a reference; the content is read from the room.
       const found = await room.committed(tx, position);
       if (found.seq !== seq) fail("E_DELIVERY_MISMATCH", 409);
-      const receipt = await room.readReceipt(tx, seq);
-      if (!receipt && room.expired(found.event)) fail("E_DELIVERY_EXPIRED", 409);
-
-      const { event } = found;
-      let markerKey, pending = false;
-      if (recipient === "dot" && event.type === "task.reported") {
-        const task = await tx.get("task:" + event.taskId);
-        pending = task?.state === "reported" && task.reportEventId === event.eventId && task.attempt === event.attempt;
-        markerKey = `start:${event.taskId}:${event.attempt}:${event.eventId}`;
-        const marker = await tx.get(markerKey);
-        if (marker !== undefined) {
-          sound(receipt && room.owned(marker, "ai-office.acceptance-start.v1",
-            ["taskId", "attempt", "reportEventId", "seq", "deliveryId", "startedAt"]) &&
-            marker.taskId === event.taskId && marker.attempt === event.attempt && marker.reportEventId === event.eventId &&
-            marker.seq === seq && marker.deliveryId === deliveryId && marker.startedAt === receipt.receivedAt);
-        } else if (receipt) {
-          sound(!pending);
-        }
-      }
-
-      if (receipt) return { duplicate: true, started: false };
-      const at = new Date(now()).toISOString();
-      await tx.put(`receipt:${seq}:${recipient}`, room.scoped("ai-office.receipt.v1", { seq, deliveryId, receivedAt: at }));
-      if (pending) {
-        await tx.put(markerKey, room.scoped("ai-office.acceptance-start.v1", { taskId: event.taskId, attempt: event.attempt,
-          reportEventId: event.eventId, seq, deliveryId, startedAt: at }));
-      }
-      return { duplicate: false, started: pending };
+      const { duplicate, started } = await room.accept(tx, found, { hintExpires: true });
+      return { duplicate, started };
     });
   }
 
