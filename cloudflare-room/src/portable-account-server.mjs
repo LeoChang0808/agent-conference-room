@@ -295,7 +295,12 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
           // The reader deliberately collapses missing sessions, denied roles,
           // invalid state and unavailable storage to the same unknown result.
           if (result?.available !== true) return reply(res, 401, { available: false }, headersOut);
-          return reply(res, 200, { available: true, meeting: result.meeting, task: null, quota: [],
+          // The optional synthetic task board passes through only its named parts.
+          const board = result.board?.available === true && Array.isArray(result.board.tasks) && Array.isArray(result.board.events)
+            ? { available: true, synthetic: true, tasks: result.board.tasks, events: result.board.events,
+              truncated: { tasks: result.board.truncated?.tasks === true, events: result.board.truncated?.events === true } }
+            : result.board?.available === false ? { available: false } : undefined;
+          return reply(res, 200, { available: true, meeting: result.meeting, task: null, quota: [], ...(board ? { board } : {}),
             instance: "local-account", checkedAt: new Date().toISOString() }, headersOut);
         } catch {
           return reply(res, 503, { available: false }, headersOut);

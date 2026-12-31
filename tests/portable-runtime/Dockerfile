@@ -63,6 +63,7 @@ COPY cloudflare-room/schema/office-account-oidc-postgres.sql cloudflare-room/sch
 COPY cloudflare-room/src/account-email-otp.mjs cloudflare-room/src/account-email-otp.mjs
 COPY cloudflare-room/src/account-login-admission.mjs cloudflare-room/src/account-login-admission.mjs
 COPY cloudflare-room/src/office-account-meeting-read-pg.mjs cloudflare-room/src/office-account-meeting-read-pg.mjs
+COPY cloudflare-room/src/office-account-task-board.mjs cloudflare-room/src/office-account-task-board.mjs
 COPY cloudflare-room/src/office-account-oidc-pg.mjs cloudflare-room/src/office-account-oidc-pg.mjs
 COPY cloudflare-room/src/office-account-oidc.mjs cloudflare-room/src/office-account-oidc.mjs
 COPY cloudflare-room/src/office-account-signin-pg.mjs cloudflare-room/src/office-account-signin-pg.mjs

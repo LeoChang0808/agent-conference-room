@@ -16,6 +16,8 @@ import { createAccountSessionRefresh } from "../../cloudflare-room/src/office-ac
 import { createPgAccountSignInStore } from "../../cloudflare-room/src/office-account-signin-pg.mjs";
 import { createSyntheticMeetingContextSource, createSyntheticMeetingService } from "../../cloudflare-room/src/office-room-meeting-service.mjs";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
+import { createRoomTaskService } from "../../cloudflare-room/src/office-room-task-service.mjs";
+import { RUNTIME } from "../../cloudflare-room/test/support/runtime-settings.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { createPgAccountEmailStore } from "../../cloudflare-room/src/office-account-email-pg.mjs";
 import { createAccountEmailLogin } from "../../cloudflare-room/src/office-account-email.mjs";
@@ -63,6 +65,46 @@ export async function readOptionalDotPortrait(path = DOT_PORTRAIT_MOUNT) {
     if (length !== info.size) throw new Error("The optional Dot portrait mount is invalid");
     return buffer.subarray(0, length);
   } finally { await file.close(); }
+}
+
+// Fixture setup only: two fictional tasks through the existing task model, so
+// the owner board has a self-report beside a Dot check and a blocked task. The
+// grants are synthetic registry rows in this disposable room; nobody holds them.
+export const SYNTHETIC_TASKS = Object.freeze(["task-syn-board-a", "task-syn-board-b"]);
+async function seedSyntheticTasks({ pool, environment, officeId, roomId, now, enabled }) {
+  const tasks = createRoomTaskService({ environment, officeId, roomId, now, enabled, limits: RUNTIME.taskLimits,
+    openStore: bound => createPgRoomStoragePort({ ...bound, pool }) });
+  const expiresAt = now() + 12 * 60 * 60 * 1000;
+  const [operator, dot, claude, grok] = await Promise.all([[null, "operator"], ["dot"], ["claude"], ["grok"]].map(
+    ([seat, kind = "agent"]) => tasks.putGrant({ grantRef: "grant-syn-board-" + (seat ?? "operator"), kind, seat, expiresAt })));
+  const versions = new Map();
+  async function write(principal, taskId, eventId, type, payload) {
+    const expectedVersion = versions.get(taskId) ?? 0;
+    const { task } = await tasks.write(principal, { schema: "ai-office.write.v1", synthetic: true, taskId, attempt: 1,
+      eventId, expectedVersion, type, payload });
+    versions.set(taskId, task.version);
+  }
+  const [a, b] = SYNTHETIC_TASKS;
+  await write(operator, a, "evt-syn-a-created", "task.created", { title: "Synthetic menu outline", assignee: "claude",
+    acceptance: [{ id: "ac-1", check: "Lists three fictional fields", evidence: "Inline field list" },
+      { id: "ac-2", check: "Marks every value as synthetic", evidence: "Inline label check" }], dependsOn: [] });
+  await write(claude, a, "evt-syn-a-ack", "task.acknowledged", { note: "Synthetic acknowledgement." });
+  await write(claude, a, "evt-syn-a-start", "task.started", {});
+  await write(claude, a, "evt-syn-a-progress", "progress.posted", { done: "Drafted the fictional fields.",
+    current: "Checking the synthetic labels.", nextCheckpoint: "Self-report." });
+  await write(claude, a, "evt-syn-a-report", "task.reported", { subAgentLabel: "Synthetic checker A",
+    checklist: [{ criterionId: "ac-1", selfReported: "pass", inlineEvidence: "Fields: item, price, allergen (fictional)." },
+      { criterionId: "ac-2", selfReported: "pass", inlineEvidence: "Every value carries a synthetic label." }],
+    limitations: ["Synthetic data only; see https://example.invalid/never-fetched as plain text."] });
+  await write(dot, a, "evt-syn-a-verify", "task.verified", { schema: "ai-office.verification.v1", synthetic: true,
+    reportEventId: "evt-syn-a-report", checks: [{ criterionId: "ac-1", result: "pass", method: "Compared the inline fields" },
+      { criterionId: "ac-2", result: "pass", method: "Read every label", note: "Synthetic labels present." }] });
+  await write(operator, b, "evt-syn-b-created", "task.created", { title: "Synthetic schedule review", assignee: "grok",
+    acceptance: [{ id: "ac-1", check: "Names one fictional conflict", evidence: "Inline note" }], dependsOn: [] });
+  await write(grok, b, "evt-syn-b-ack", "task.acknowledged", {});
+  await write(grok, b, "evt-syn-b-start", "task.started", {});
+  await write(grok, b, "evt-syn-b-blocked", "task.blocked", { reason: "Waiting for a fictional calendar.",
+    needs: "Operator adds the synthetic calendar." });
 }
 
 export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0, emailLogin: emailOn = false, dotPng }) {
@@ -115,6 +157,7 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listen
   await meeting.agent(agent, "request_access", { roomId: meetingId });
   await meeting.operate(operator, "approve", { roomId: meetingId, grantId, confirm: true });
   await meeting.agent(agent, "submit", { roomId: meetingId, phase: "proposal", text: "Synthetic fixture outline." });
+  await seedSyntheticTasks({ ...common, ...scope, pool });
 
   const syntheticProvider = createSyntheticGoogleProvider({ subject, now: common.now });
   // One ephemeral signing secret and one origin: the Email login, when enabled,
@@ -137,7 +180,9 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listen
   }
   // With no pending-account policy, only an already seeded identity may sign in.
   const googleLogin = createPortableGoogleLogin({ ...common, login, signInStore: createPgAccountSignInStore({ pool }) });
-  const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId });
+  // This explicit, isolated synthetic Test runtime is the one place the owner's
+  // read-only task board is switched on.
+  const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId, taskBoard: true });
   const server = createPortableAccountServer({
     enabled: true, uiPreview: true, officeShell: true, sceneSvg, dotPng, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
     listenPort, ...email,

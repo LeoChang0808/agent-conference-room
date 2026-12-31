@@ -114,6 +114,16 @@ export function openSyntheticMeetingRecord(stored, { officeId, roomId }) {
 }
 
 /**
+ * Validate a task envelope obtained by the owner's independent read-only query.
+ * Only task records can be opened this way. (Event records are stored as given,
+ * keyed by the same room columns; office-account-task-board.mjs checks them.)
+ */
+export function openSyntheticTaskRecord(stored, { officeId, roomId }, record) {
+  if (!matches(RECORD, record, MAX_KEY_BYTES) || !record.startsWith("task:")) return undefined;
+  return openRecord(stored, { schema: ENVELOPE, environment: "test", officeId, roomId }, record, checkFor(record));
+}
+
+/**
  * `storage.transaction(work)` is the backend adapter. See ROOM-STORAGE-PORT.md
  * for what it must guarantee.
  */

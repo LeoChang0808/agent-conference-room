@@ -86,6 +86,9 @@ export async function smokeAccountLogin({ runtime, origin, signal }) {
   assert.equal(snapshot.status, 200);
   assert.equal(snapshot.json.available, true);
   assert.equal(snapshot.json.meeting.phase, "proposal");
+  // The owner's read-only synthetic task board, only in this isolated Test mode.
+  assert.deepEqual([snapshot.json.board?.available, snapshot.json.board?.tasks.length], [true, 2]);
+  assert.doesNotMatch(JSON.stringify(snapshot.json), /grantRef|grant-syn/);
   assert.equal((await send("/snapshot", { headers: { ...FETCH, origin: "https://foreign.invalid" } })).status, 403);
 
   // Logout needs the CSRF value, then ends this session only.

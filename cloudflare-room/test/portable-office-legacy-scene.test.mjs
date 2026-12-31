@@ -85,7 +85,7 @@ test("EN/中 messages shared with the legacy UI equal locales/messages.json", as
   const legacy = JSON.parse(messages), catalog = catalogOf(script);
   assert.deepEqual(Object.keys(catalog).sort(), ["en", "zh-TW"]);
   assert.deepEqual(Object.keys(catalog.en).sort(), Object.keys(catalog["zh-TW"]).sort());
-  const shared = Object.keys(catalog["zh-TW"]).filter(key => key.includes(".") && !key.startsWith("preview."));
+  const shared = Object.keys(catalog["zh-TW"]).filter(key => key.includes(".") && !/^(?:preview|board|event)\./.test(key));
   assert.ok(shared.length >= 40, String(shared.length));
   for (const locale of ["zh-TW", "en"]) {
     for (const key of shared) assert.equal(catalog[locale][key], legacy[locale][key], `${locale} ${key}`);

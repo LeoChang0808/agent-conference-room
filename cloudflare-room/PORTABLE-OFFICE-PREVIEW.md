@@ -78,6 +78,15 @@ Repo、Docker build context、映像與 patch 都不含任何頭像圖檔。基�
 
 讀取在 15 秒後過期，或重新讀取失敗時，所有文字、座席與氣泡狀態都改為未知；頭像會走完上一次讀取開始的路線，停在那裡，不再開始新的移動，直到下一次成功讀取。這段期間只保留 idle 動作，不顯示工作或討論手勢，也不代表在線。
 
+## Owner 唯讀合成任務區（S3，只在隔離 Test 模式）
+
+Leo 於 2026-12-31 00:31（Asia/Taipei）核准：在隔離的 Docker Test 中，owner 可唯讀自己對應房間的合成任務與事件。預設關閉；只有 `tests/portable-runtime/account-login-runtime.mjs` 以 `taskBoard: true` 開啟，fixture 用既有任務模型種兩個合成任務（Claude Duet 自報後 Dot 核對、Grok Bot 受阻）。
+
+- **授權與範圍：** 與會議讀取同一條 SQL、同一個 READ ONLY 交易。只有會議列通過所有 owner 條件（有效 session、帳號未撤銷、owner、membership 未撤銷、對應房間、合成房、主庫）時，才另外選出該房間 `task:*` 最多 21 筆與 `event:*` 最新 51 筆（多讀 1 筆只用來標示截斷）。不讀 grant、inbox、ACK、audit、idempotency、cursor 等任何其他紀錄，也不借用 operator grant。
+- **欄位白名單：** `office-account-task-board.mjs` 逐欄複製任務與各事件類型的 payload；任何未列欄位、別房 envelope、記錄名不符或順序錯誤都讓任務區變成未知（會議仍可讀）。事件的 `actor.grantRef` 只用來確認格式，不輸出。
+- **HTTP：** `/snapshot` 的 401／403、`no-store`、Host／Origin 檢查都不變。無權限與讀取失敗仍是同一個不透明 401，頁面一律顯示「無法確認」，不另呼叫 `/api/workspace`，也沒有可區分的 403。
+- **畫面：** 任務列、詳情（「主管自報」與「Dot 核對」／「operator 核對」分欄）與事件時間線，全部以 `textContent` 顯示純文字，網址不連結也不抓取。狀態有載入、空白、未知、無任務區資料、資料損壞與過期；過期只用既有的 15 秒 snapshot 期限，不推定任務逾期或 agent 在線。中英文成對，860px 以下單欄。尚無篩選器。
+
 ## 合成額度卡片
 
 呼叫端可選擇注入 `quota`，預設無額度來源。每個預覽只接受一種工作區（公司合成或個人合成），最多九張固定卡片，同一座席和計費種類只配置一個池。每張卡透過既有 PG view 驗證伺服器所持的不透明 context 與完整範圍。瀏覽器無法指定 provider、帳號、scope 或時間窗。只回傳觀測餘額、來源種類、量測與重置時間、時效、座席和計費種類。未綁定的 Dot、Claude Duet 或 Grok Bot 仍各顯示一張未知卡，沒有預設工作區、計費種類或數值。每張已設定的卡可提供最多八個私有時間窗 ID 的 `windowLabels` 對照，只接受 `five_hour`、`daily`、`weekly` 和 `monthly`。未指定的時間窗依序編號。回應中沒有原始 ID 或來源備註。值是觀測證據，過期值仍標為已過期。

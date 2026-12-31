@@ -146,6 +146,22 @@ html[lang="en"] .seat{grid-template-columns:8px minmax(0,1fr)}html[lang="en"] .s
 .preview-details dl{display:grid;grid-template-columns:minmax(5rem,1fr) 1fr;gap:.35rem;margin:0}
 .preview-details dd{margin:0;overflow-wrap:anywhere}
 .preview-details p{margin:.3rem 0}
+/* Read-only synthetic task board (S3). Text only; one column on narrow screens. */
+.task-board .board-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.task-board .board-head h2{margin:0 0 4px}.task-board h3{font-size:15px;margin:14px 0 8px}
+.board-status{margin:10px 0;padding:9px 12px;border-radius:8px;background:#172b40;border:1px solid #344d66;color:#cfe0ee}
+.board-status[data-state="ready"]{border-color:#4b7e9a}.board-status[data-state="unknown"],.board-status[data-state="stale"]{border-color:#8a6d3b;background:#2d2a24}
+.board-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:16px}
+.board-list,.board-timeline{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.board-list button{width:100%;text-align:left;margin:0;display:grid;gap:3px}
+.board-list button[aria-pressed="true"]{background:#244e61;border-color:#7bb9cc;color:#edfaff}
+.board-list small,.board-timeline small{color:#a9bfd1;font-weight:400}
+.board-criteria{display:grid;gap:8px}.board-criterion{padding:10px;border:1px solid #344d66;border-radius:9px;background:#13273a}
+.board-criterion dl{display:grid;grid-template-columns:minmax(6rem,auto) 1fr;gap:4px 10px;margin:6px 0 0}.board-criterion dd{margin:0;overflow-wrap:anywhere}
+.board-timeline li{padding:9px 11px;border-left:3px solid #4b6d86;background:#13273a;border-radius:0 8px 8px 0}
+.board-timeline pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font:inherit;font-size:13px;color:#d9e5ee}
+#board-detail dl{display:grid;grid-template-columns:minmax(6rem,auto) 1fr;gap:4px 10px;margin:0}#board-detail dd{margin:0;overflow-wrap:anywhere}
+@media(max-width:860px){.board-grid{grid-template-columns:1fr}}
 /* No current read: finish any walk, then show only the idle gesture. */
 .room-scene[data-snapshot="unknown"] .agent-avatar[data-behavior] .avatar-body-bob{animation:avatarIdle 3.4s ease-in-out infinite;animation-delay:var(--avatar-delay)}
 .room-scene[data-snapshot="unknown"] .agent-avatar[data-motion="walking"] .avatar-body-bob{animation:glideBob 1s ease-in-out infinite}
@@ -165,6 +181,12 @@ html[lang="en"] .seat{grid-template-columns:8px minmax(0,1fr)}html[lang="en"] .s
 <div class="board" aria-live="polite"><div class="board-title"><span>MEETING STATUS</span><span data-i18n="room.seats">3 席</span></div><div class="board-stage" id="phase">狀態未確認</div><div class="board-topic" id="board-topic" data-i18n="preview.topic">合成會議：不顯示議題或討論內容</div><div class="board-progress"><div id="board-progress"></div></div><div class="board-count" id="board-count">— / 9 份回覆（未知）</div>
 <div class="seat" id="seat-GPT" data-state="unknown"><i style="background:#34a88a"></i><b class="seat-name"><span class="seat-avatar" data-avatar="GPT"></span><span>Dot (GPT)</span></b><small data-i18n="seat.dotRole">綜合提案</small><div class="seat-state" id="state-GPT">未知</div></div><div class="seat" id="seat-Claude" data-state="unknown"><i style="background:#cf8867"></i><b class="seat-name"><span class="seat-avatar" data-avatar="Claude"></span><span>Claude Duet</span></b><small data-i18n="seat.claudeRole">架構審查</small><div class="seat-state" id="state-Claude">未知</div></div><div class="seat" id="seat-Grok" data-state="unknown"><i style="background:#729dcd"></i><b class="seat-name"><span class="seat-avatar" data-avatar="Grok"></span><span>Grok Bot</span></b><small data-i18n="seat.grokRole">批判觀點</small><div class="seat-state" id="state-Grok">未知</div></div></div>
 </div><div class="meeting-footer"><span id="boundary" data-i18n="preview.boundary">真實 Agent 連線與額度未知。動畫只示意合成會議階段。</span><span id="instance" role="status" aria-live="polite">無法確認狀態</span></div></section>
+<section class="task-board" id="task-board" aria-labelledby="board-heading">
+<div class="board-head"><div><h2 id="board-heading" data-i18n="board.title">任務區</h2><p class="muted" data-i18n="board.subtitle">合成展示 · 尚未啟用 · 只讀</p></div><span id="board-time" class="muted"></span></div>
+<p id="board-status" class="board-status" data-state="loading" role="status" aria-live="polite">正在讀取任務資料</p>
+<div class="board-grid" id="board-grid" hidden><div><h3 data-i18n="board.list">任務列</h3><ul id="board-list" class="board-list"></ul></div>
+<div><h3 data-i18n="board.detail">任務詳情</h3><div id="board-detail"></div><h3 data-i18n="board.timeline">事件時間線</h3><ol id="board-timeline" class="board-timeline"></ol></div></div>
+</section>
 <section class="preview-details" aria-labelledby="task-heading">
 <div class="preview-cards">
 <section class="card"><h2 id="task-heading" data-i18n="preview.task">任務與通知</h2><dl id="task"></dl></section>

@@ -52,6 +52,7 @@
 !cloudflare-room/src/account-email-otp.mjs
 !cloudflare-room/src/account-login-admission.mjs
 !cloudflare-room/src/office-account-meeting-read-pg.mjs
+!cloudflare-room/src/office-account-task-board.mjs
 !cloudflare-room/src/office-account-oidc-pg.mjs
 !cloudflare-room/src/office-account-oidc.mjs
 !cloudflare-room/src/office-account-signin-pg.mjs

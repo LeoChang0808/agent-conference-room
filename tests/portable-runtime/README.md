@@ -173,6 +173,8 @@ cp /path/to/dot.png "$portrait_dir/dot.png" && chmod 755 "$portrait_dir" && chmo
 rm -f "$portrait_dir/dot.png" && rmdir "$portrait_dir"
 ```
 
+任務區（只讀、合成）：登入後 Office 下方顯示兩個合成任務；選「Synthetic menu outline」可看到主管自報與 Dot 核對分開兩欄，時間線最新在上。登出或未登入時只顯示「無法確認任務資料…不代表沒有任務」。15 秒後顯示資料已過期，按重新整理再讀一次。
+
 停止與清理（資料都在 tmpfs，停止即消失）：
 
 ```sh

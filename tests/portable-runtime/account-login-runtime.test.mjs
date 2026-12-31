@@ -119,8 +119,120 @@ for (const dotPng of [undefined, PORTRAIT]) test("disposable runtime signs in an
     const { instance, checkedAt, ...display } = snapshot.body;
     assert.equal(instance, "local-account");
     assert.ok(Number.isFinite(Date.parse(checkedAt)));
-    assert.deepEqual(display, expected);
-    assert.deepEqual(await runtime.readMeeting(digest), expected);
+    const { board, ...meetingOnly } = display;
+    assert.deepEqual(meetingOnly, expected);
+    // The owner's read-only synthetic task board: both fixture tasks, every event,
+    // newest first, by allowlist only.
+    assert.deepEqual([board.available, board.synthetic, board.truncated], [true, true, { tasks: false, events: false }]);
+    assert.deepEqual(board.tasks.map(task => [task.taskId, task.state, task.assignee]),
+      [["task-syn-board-a", "verified", "claude"], ["task-syn-board-b", "blocked", "grok"]]);
+    assert.deepEqual(board.events.map(event => event.seq), [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    assert.deepEqual(Object.keys(board.tasks[0]).sort(), ["acceptance", "assignee", "attempt", "dependsOn", "lastEventAt",
+      "reportEventId", "state", "taskId", "title", "version"]);
+    for (const event of board.events) assert.deepEqual(Object.keys(event).sort(),
+      ["actor", "attempt", "committedAt", "eventId", "payload", "seq", "taskId", "type", "version"]);
+    const reported = board.events.find(event => event.type === "task.reported");
+    const verified = board.events.find(event => event.type === "task.verified");
+    assert.deepEqual([reported.actor, verified.actor], [{ kind: "agent", seat: "claude" }, { kind: "agent", seat: "dot" }]);
+    assert.equal(verified.payload.reportEventId, reported.eventId);
+    assert.doesNotMatch(JSON.stringify(snapshot.body), /grantRef|grant-syn|inbox|audit|idem:|cursor|contentHash|__Host|tokenHash/);
+    const stored = await runtime.readMeeting(digest);
+    assert.deepEqual(stored, { ...expected, board: stored.board });
+    assert.deepEqual(stored.board, board);
+
+    // Read-only: reading the board writes nothing. Another room's records never
+    // appear; the limits hold; one damaged task record makes only the board unknown.
+    const recordCount = async () => (await query(pool, "SELECT count(*)::text AS n FROM office_synthetic.room_records")).rows[0].n;
+    const { officeId, roomId } = runtime.expectedWorkspace;
+    const envelope = (room, record, value) => JSON.stringify({ schema: "ai-office.room-record.v2", environment: "test",
+      officeId, roomId: room, record, value });
+    const fakeTask = (taskId, room = roomId) => [`task:${taskId}`, envelope(room, `task:${taskId}`, { schema: "ai-office.task.v1",
+      synthetic: true, taskId, attempt: 1, title: "Extra synthetic task", assignee: "grok",
+      acceptance: [{ id: "ac-1", check: "Synthetic check", evidence: "Synthetic evidence" }], dependsOn: [],
+      reportEventId: null, version: 1, lastEventAt: "2030-01-01T00:00:00.000Z", state: "assigned" })];
+    const fakeEvent = (seq, taskId) => [`event:${seq}`, JSON.stringify({ schema: "ai-office.event.v1", synthetic: true, seq, taskId,
+      attempt: 1, eventId: `evt-syn-extra-${seq}`, version: 1, type: "progress.posted",
+      actor: { kind: "agent", seat: "grok", grantRef: "grant-syn-hidden" }, committedAt: "2030-01-01T00:00:00.000Z",
+      payload: { done: "Synthetic", current: "Synthetic", nextCheckpoint: "Synthetic" } })];
+    const insert = async (room, [record, value]) => query(pool, `INSERT INTO office_synthetic.room_records
+      (environment, office_id, room_id, record, value) VALUES ('test', $1, $2, $3, $4::json)`, [officeId, room, record, value]);
+    // Independent QA: conditional-request replay and opaque authorization/read failures.
+    const conditional = { ...FETCH, "if-none-match": '"opaque-test-validator"', "if-modified-since": "Wed, 01 Jan 2031 00:00:00 GMT" };
+    const normalized = response => {
+      const { date, ...headers } = response.headers;
+      assert.equal(response.status, 401);
+      assert.equal(headers["cache-control"], "no-store");
+      assert.equal(headers.etag, undefined);
+      assert.equal(headers["last-modified"], undefined);
+      return { body: response.text, headers, cookies: response.cookies };
+    };
+    const anonymous = normalized(await send("/snapshot", { headers: { ...conditional, cookie: "" } }));
+    const compare = async () => assert.deepEqual(normalized(await send("/snapshot", { headers: conditional })), anonymous);
+    await query(pool, "UPDATE account_synthetic.account_memberships SET revoked_at = 1");
+    await compare();
+    await query(pool, "UPDATE account_synthetic.account_memberships SET revoked_at = NULL");
+    await query(pool, "UPDATE account_synthetic.account_sessions SET revoked_at = 1");
+    await compare();
+    await query(pool, "UPDATE account_synthetic.account_sessions SET revoked_at = NULL");
+    await query(pool, "ALTER TABLE office_synthetic.room_records RENAME TO qa_unavailable_records");
+    try { await compare(); } finally { await query(pool, "ALTER TABLE office_synthetic.qa_unavailable_records RENAME TO room_records"); }
+    assert.equal((await send("/snapshot", { headers: conditional })).status, 200);
+    const malformed = await send("/snapshot?roomId=room-syn-other", { headers: conditional });
+    assert.equal(malformed.status, 404); // routing rejection, not an authorization oracle
+    assert.doesNotMatch(malformed.text, /board|task-syn|grantRef/);
+    const before = await recordCount();
+    await send("/snapshot", { headers: FETCH });
+    assert.equal(await recordCount(), before);
+    await query(pool, "INSERT INTO office_synthetic.room_anchors VALUES ('test', $1, 'room-syn-other')", [officeId]);
+    await insert("room-syn-other", fakeTask("task-syn-other", "room-syn-other"));
+    await insert("room-syn-other", fakeEvent(99, "task-syn-other"));
+    // Same taskId and colliding event seq in another room or office are not selected.
+    const sameId = fakeEvent(10, "task-syn-board-a");
+    sameId[1] = sameId[1].replace('"Synthetic"', '"FOREIGN_ROOM_EVENT_CANARY"');
+    await insert("room-syn-other", sameId);
+    await query(pool, "INSERT INTO office_synthetic.room_anchors VALUES ('test', 'office-syn-other', $1)", [roomId]);
+    await query(pool, "INSERT INTO office_synthetic.room_records VALUES ('test','office-syn-other',$1,$2,$3::json)", [roomId, sameId[0], sameId[1].replace("FOREIGN_ROOM_EVENT_CANARY","FOREIGN_OFFICE_EVENT_CANARY")]);
+    await assert.rejects(query(pool, "INSERT INTO office_synthetic.room_anchors VALUES ('production','office-syn-other',$1)", [roomId]));
+    // Nested unknown fields in a same-room event fail closed; actor grantRef is dropped.
+    const nested = JSON.parse(fakeEvent(91,"task-syn-board-a")[1]);
+    nested.payload.grantRef = "NESTED_GRANT_CANARY";
+    nested.payload.operatorNote = "NESTED_OPERATOR_NOTE_CANARY";
+    await insert(roomId, ["event:91", JSON.stringify(nested)]);
+    const bad = await send("/snapshot", { headers: FETCH });
+    assert.deepEqual(bad.body.board, { available: false });
+    assert.doesNotMatch(bad.text, /NESTED_GRANT_CANARY|NESTED_OPERATOR_NOTE_CANARY/);
+    await query(pool, "DELETE FROM office_synthetic.room_records WHERE environment='test' AND office_id=$1 AND room_id=$2 AND record='event:91'", [officeId, roomId]);
+    const isolated = (await send("/snapshot", { headers: FETCH })).body.board;
+    assert.deepEqual([isolated.tasks.length, isolated.events.length], [2, 10]);
+    assert.doesNotMatch(JSON.stringify(isolated), /task-syn-other|FOREIGN_ROOM_EVENT_CANARY|FOREIGN_OFFICE_EVENT_CANARY/);
+    // Even a corrupted fixture row cannot expose an unresolved task reference.
+    const unverified = fakeTask("task-syn-unverified-dependency");
+    const record = JSON.parse(unverified[1]);
+    record.value.dependsOn = [
+      { taskId: "task-syn-board-a", needs: "Known same-room note" },
+      { taskId: "task-syn-other", needs: "FOREIGN_DEPENDENCY_NOTE_CANARY" },
+    ];
+    record.value.supersedes = "task-syn-other";
+    await insert(roomId, [unverified[0], JSON.stringify(record)]);
+    const referenceBoard = (await send("/snapshot", { headers: FETCH })).body.board;
+    const projected = referenceBoard.tasks.find(item => item.taskId === record.value.taskId);
+    assert.deepEqual(projected.dependsOn, [
+      { kind: "task", taskId: "task-syn-board-a", needs: "Known same-room note" },
+      { kind: "unknown" },
+    ]);
+    assert.deepEqual(projected.supersedes, { kind: "unknown" });
+    assert.doesNotMatch(JSON.stringify(referenceBoard), /task-syn-other|FOREIGN_DEPENDENCY_NOTE_CANARY/);
+    await query(pool, "DELETE FROM office_synthetic.room_records WHERE environment='test' AND office_id=$1 AND room_id=$2 AND record=$3", [officeId, roomId, unverified[0]]);
+    for (let i = 0; i < 20; i++) await insert(roomId, fakeTask(`task-syn-extra-${String(i).padStart(2, "0")}`));
+    for (let seq = 11; seq <= 60; seq++) await insert(roomId, fakeEvent(seq, "task-syn-extra-00"));
+    const limited = (await send("/snapshot", { headers: FETCH })).body.board;
+    assert.deepEqual([limited.tasks.length, limited.events.length, limited.truncated], [20, 50, { tasks: true, events: true }]);
+    assert.deepEqual([limited.events[0].seq, limited.events.at(-1).seq], [60, 11]);
+    assert.doesNotMatch(JSON.stringify(limited), /grantRef|grant-syn/);
+    await insert(roomId, ["task:task-syn-damaged", envelope(roomId, "task:task-syn-damaged", { schema: "ai-office.task.v1", synthetic: true })]);
+    const damaged = await send("/snapshot", { headers: FETCH });
+    assert.deepEqual([damaged.status, damaged.body.available, damaged.body.board], [200, true, { available: false }]);
+    assert.equal(damaged.body.meeting.phase, "proposal");
     await portrait(200);
     for (const headers of [{ ...IMAGE, "sec-fetch-site": "cross-site" }, { ...IMAGE, origin: "https://foreign.invalid" },
       { ...IMAGE, "sec-fetch-dest": "iframe" }]) {

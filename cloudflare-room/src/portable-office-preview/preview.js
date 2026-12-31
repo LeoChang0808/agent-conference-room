@@ -31,6 +31,25 @@ const catalog = {
     "preview.topic": "合成會議：不顯示議題或討論內容", "preview.refreshHint": "重新讀取這個合成預覽的快照",
     "preview.task": "任務與通知", "preview.quota": "合成額度讀數", "preview.accountLink": "帳號與登出",
     "preview.boundary": "真實 Agent 連線與額度未知。動畫只示意合成會議階段。",
+    "board.title": "任務區", "board.subtitle": "合成展示 · 尚未啟用 · 只讀", "board.list": "任務列", "board.detail": "任務詳情",
+    "board.timeline": "事件時間線", "board.loading": "正在讀取任務資料",
+    "board.unknown": "無法確認任務資料。未登入、沒有權限或讀取失敗都會顯示這個訊息，不代表沒有任務。",
+    "board.stale": "資料已超過 15 秒，現在無法確認。上次成功讀取：{time}",
+    "board.none": "這個預覽沒有任務區資料，不代表沒有任務。", "board.damaged": "任務資料無法確認，不代表沒有任務。",
+    "board.empty": "這個合成房間目前沒有任務。", "board.ready": "合成任務 {count} 項，事件 {events} 筆。",
+    "board.truncatedTasks": "只顯示前 20 項任務。", "board.truncatedEvents": "只顯示最近 50 筆事件。",
+    "board.readAt": "資料時間 {time}", "board.assignee": "主責席", "board.state": "狀態", "board.attempt": "Attempt",
+    "board.depends": "依賴", "board.lastEvent": "最後事件", "board.noDepends": "無", "board.self": "主管自報",
+    "board.dotCheck": "Dot 核對", "board.operatorCheck": "operator 核對", "board.notReported": "尚未回報",
+    "board.notChecked": "尚未核對", "board.outside": "不在已讀取的最近事件內", "board.evidence": "證據",
+    "board.noEvents": "已讀取的事件中沒有這個任務的紀錄。", "board.reportedPending": "已回報，待核對",
+    "board.previousAttempt": "前一次 attempt {attempt}", "board.unknownRef": "無法確認的任務參照", closed: "已結案",
+    "board.pass": "通過", "board.fail": "未通過", "board.result.unknown": "無法判定",
+    "event.task.created": "建立任務", "event.task.acknowledged": "確認接單", "event.task.started": "開始",
+    "event.task.blocked": "受阻", "event.task.unblocked": "解除受阻", "event.task.reported": "完成回報（自報）",
+    "event.task.verified": "核對通過", "event.task.needs_work": "退回修正", "event.task.closed": "結案", "event.task.cancelled": "取消",
+    "event.question.asked": "提問", "event.question.answered": "回答", "event.progress.posted": "進度",
+    "event.handoff.proposed": "交接", "event.next_step.set": "下一步", "event.event.corrected": "更正",
     unavailable: "無法確認狀態", checking: "正在讀取", instance: "本次讀取", unknown: "未知", criteria: "驗收項目數",
     state: "任務狀態", notification: "通知狀態", noTask: "目前無指定任務",
     window: "時間窗", five_hour: "5 小時", daily: "每日", weekly: "每週", monthly: "每月", stateLabel: "本次讀取狀態", remaining: "觀測餘額", source: "來源",
@@ -60,6 +79,25 @@ const catalog = {
     "preview.topic": "Synthetic meeting: topic and discussion are not shown", "preview.refreshHint": "Read this synthetic preview's snapshot again",
     "preview.task": "Task and notification", "preview.quota": "Synthetic quota readings", "preview.accountLink": "Account and sign-out",
     "preview.boundary": "Real agent connections and quotas are unknown. Animation illustrates the synthetic meeting phase.",
+    "board.title": "Task board", "board.subtitle": "Synthetic demo · Not enabled · Read-only", "board.list": "Tasks", "board.detail": "Task details",
+    "board.timeline": "Event timeline", "board.loading": "Reading task data",
+    "board.unknown": "Task data can't be confirmed. Signed out, no access and a failed read all show this message; it doesn't mean there are no tasks.",
+    "board.stale": "The data is over 15 seconds old and can't be confirmed now. Last successful read: {time}",
+    "board.none": "This preview has no task board data; it doesn't mean there are no tasks.", "board.damaged": "Task data can't be confirmed; it doesn't mean there are no tasks.",
+    "board.empty": "This synthetic room has no tasks.", "board.ready": "{count} synthetic tasks, {events} events.",
+    "board.truncatedTasks": "Only the first 20 tasks are shown.", "board.truncatedEvents": "Only the latest 50 events are shown.",
+    "board.readAt": "Read at {time}", "board.assignee": "Assignee", "board.state": "State", "board.attempt": "Attempt",
+    "board.depends": "Depends on", "board.lastEvent": "Last event", "board.noDepends": "None", "board.self": "Lead self-report",
+    "board.dotCheck": "Dot check", "board.operatorCheck": "Operator check", "board.notReported": "Not reported yet",
+    "board.notChecked": "Not checked yet", "board.outside": "Not in the latest events read", "board.evidence": "Evidence",
+    "board.noEvents": "The events read have no record for this task.", "board.reportedPending": "Reported, awaiting check",
+    "board.previousAttempt": "Previous attempt {attempt}", "board.unknownRef": "Unconfirmed task reference", closed: "Closed",
+    "board.pass": "Pass", "board.fail": "Fail", "board.result.unknown": "Undetermined",
+    "event.task.created": "Task created", "event.task.acknowledged": "Acknowledged", "event.task.started": "Started",
+    "event.task.blocked": "Blocked", "event.task.unblocked": "Unblocked", "event.task.reported": "Reported (self-report)",
+    "event.task.verified": "Check passed", "event.task.needs_work": "Sent back", "event.task.closed": "Closed", "event.task.cancelled": "Cancelled",
+    "event.question.asked": "Question", "event.question.answered": "Answer", "event.progress.posted": "Progress",
+    "event.handoff.proposed": "Handoff", "event.next_step.set": "Next step", "event.event.corrected": "Correction",
     unavailable: "Status unavailable", checking: "Reading snapshot", instance: "Read from", unknown: "Unknown", criteria: "Acceptance criteria",
     state: "Task state", notification: "Notification", noTask: "No designated task",
     window: "Window", five_hour: "5-hour", daily: "Daily", weekly: "Weekly", monthly: "Monthly", stateLabel: "Status at read time", remaining: "Observed remaining", source: "Source",
@@ -85,6 +123,12 @@ let current = null, checking = false, settled = false, expiry, motion = null, ge
 // avatars finish the walk that read started and then stay there; no new
 // movement starts until a fresh read. Every label meanwhile says unknown.
 let motionPhase = null;
+// Task board: the last successful read time only labels staleness; nothing from
+// an expired read is shown. The selection is local and never sent anywhere.
+// `expired` is set only by the 15-second timer of a successful read; a refresh,
+// a failed read (401, 503, timeout) or a new success clears it.
+let lastReadAt = null, expired = false, selectedTask = null;
+const seatNames = { dot: "Dot", claude: "Claude Duet", grok: "Grok Bot" };
 const tr = (key, args = {}) => {
   const value = Object.hasOwn(catalog[locale], key) ? catalog[locale][key] : catalog[locale].unknown;
   return value.replace(/\{([a-zA-Z]\w*)\}/g, (match, name) => Object.hasOwn(args, name) ? String(args[name]) : match);
@@ -175,6 +219,109 @@ function quotaCards(cards = []) {
   }));
 }
 
+
+const el = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+};
+const when = value => { try { return new Date(value).toLocaleString(locale === "en" ? "en-GB" : "zh-TW", { hour12: false }); } catch { return String(value); } };
+const actorName = actor => actor?.kind === "operator" ? "operator" : seatNames[actor?.seat] ?? tr("unknown");
+const taskState = state => tr(state === "reported" ? "board.reportedPending" : state);
+const resultLabel = value => tr(value === "unknown" ? "board.result.unknown" : "board." + value);
+function pairs(node, list) {
+  const dl = el("dl");
+  for (const [label, value] of list) dl.append(el("dt", label), el("dd", value));
+  node.append(dl);
+}
+// Payload values are shown as plain text lines; nothing is parsed, linked or fetched.
+function payloadText(value, depth = 0) {
+  if (Array.isArray(value)) return value.map(item => payloadText(item, depth + 1)).join("\n");
+  if (value !== null && typeof value === "object") {
+    // A reference the server could not resolve in this room is shown only as unknown.
+    if (value.kind === "unknown") return "  ".repeat(depth) + tr("board.unknownRef");
+    if (value.kind === "task") value = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "kind"));
+    return Object.entries(value).map(([key, item]) => "  ".repeat(depth) + key + ": " +
+      (item !== null && typeof item === "object" ? "\n" + payloadText(item, depth + 1) : String(item))).join("\n");
+  }
+  return "  ".repeat(depth) + String(value);
+}
+function renderBoard() {
+  const status = byId("board-status"), grid = byId("board-grid"), list = byId("board-list");
+  const detail = byId("board-detail"), timeline = byId("board-timeline"), time = byId("board-time");
+  if (!status) return;
+  const board = current?.board;
+  let state, message;
+  if (!current) {
+    state = checking ? "loading" : expired ? "stale" : "unknown";
+    message = state === "loading" ? tr("board.loading")
+      : state === "stale" ? tr("board.stale", { time: when(lastReadAt) }) + " " + tr("board.unknown") : tr("board.unknown");
+  } else if (board === undefined) { state = "unknown"; message = tr("board.none"); }
+  else if (board.available !== true) { state = "unknown"; message = tr("board.damaged"); }
+  else if (!board.tasks.length) { state = "empty"; message = tr("board.empty"); }
+  else {
+    state = "ready";
+    message = [tr("board.ready", { count: board.tasks.length, events: board.events.length }),
+      ...(board.truncated?.tasks ? [tr("board.truncatedTasks")] : []), ...(board.truncated?.events ? [tr("board.truncatedEvents")] : [])].join(" ");
+  }
+  status.textContent = message;
+  status.setAttribute("data-state", state);
+  time.textContent = current ? tr("board.readAt", { time: when(current.checkedAt) }) : "";
+  const ready = state === "ready";
+  grid.hidden = !ready;
+  if (!ready) { list.replaceChildren(); detail.replaceChildren(); timeline.replaceChildren(); return; }
+  const tasks = board.tasks, events = board.events;
+  if (!tasks.some(task => task.taskId === selectedTask)) selectedTask = tasks[0].taskId;
+  list.replaceChildren(...tasks.map(task => {
+    const item = el("li"), button = el("button", undefined, "secondary");
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(task.taskId === selectedTask));
+    button.append(el("span", task.title), el("small", `${seatNames[task.assignee]} · ${taskState(task.state)} · ${tr("board.attempt")} ${task.attempt}`));
+    button.addEventListener("click", () => { selectedTask = task.taskId; renderBoard(); });
+    item.append(button);
+    return item;
+  }));
+  const task = tasks.find(entry => entry.taskId === selectedTask);
+  const own = events.filter(event => event.taskId === task.taskId);
+  detail.replaceChildren(el("h4", task.title));
+  pairs(detail, [[tr("board.assignee"), seatNames[task.assignee]], [tr("board.state"), taskState(task.state)],
+    [tr("board.attempt"), task.attempt],
+    [tr("board.depends"), task.dependsOn.length ? task.dependsOn.map(dep => dep.kind === "task" ? `${dep.taskId}: ${dep.needs}` : tr("board.unknownRef")).join("; ") : tr("board.noDepends")],
+    [tr("board.lastEvent"), when(task.lastEventAt)]]);
+  // The lead's self-report and the Dot or operator check stay separate; one never stands in for the other.
+  // Current only: the exact report of the current attempt, and a check of that
+  // report in the same attempt by Dot or the operator. Older checks appear in the
+  // timeline, labelled as a previous attempt, and never beside the current one.
+  const report = task.reportEventId ? own.find(event => event.type === "task.reported" &&
+    event.eventId === task.reportEventId && event.attempt === task.attempt && event.actor.seat === task.assignee) : undefined;
+  const review = report && own.find(event => ["task.verified", "task.needs_work"].includes(event.type) &&
+    event.attempt === task.attempt && event.payload.reportEventId === report.eventId &&
+    (event.actor.kind === "operator" || event.actor.seat === "dot"));
+  const criteria = el("div", undefined, "board-criteria");
+  for (const criterion of task.acceptance) {
+    const card = el("div", undefined, "board-criterion");
+    card.append(el("strong", `${criterion.id} · ${criterion.check}`));
+    const self = report?.payload.checklist.find(item => item.criterionId === criterion.id);
+    const checked = review?.payload.checks?.find(item => item.criterionId === criterion.id);
+    const checker = review ? tr(review.actor.kind === "operator" ? "board.operatorCheck" : "board.dotCheck") : tr("board.dotCheck");
+    pairs(card, [[tr("board.evidence"), criterion.evidence],
+      [tr("board.self"), self ? `${resultLabel(self.selfReported)} · ${self.inlineEvidence}`
+        : tr(task.reportEventId && !report ? "board.outside" : "board.notReported")],
+      [checker, checked ? [resultLabel(checked.result), checked.method, checked.note].filter(Boolean).join(" · ") : tr("board.notChecked")]]);
+    criteria.append(card);
+  }
+  detail.append(criteria);
+  timeline.replaceChildren(...(own.length ? own.map(event => {
+    const item = el("li");
+    item.append(el("strong", tr("event." + event.type)), el("small", ` · ${actorName(event.actor)} · ${when(event.committedAt)}` +
+      (event.attempt < task.attempt ? ` · ${tr("board.previousAttempt", { attempt: event.attempt })}` : "")));
+    const { schema, synthetic, ...shown } = event.payload;
+    const text = payloadText(shown);
+    if (text) item.append(el("pre", text));
+    return item;
+  }) : [el("li", tr("board.noEvents"))]));
+}
 function applyLocale() {
   document.documentElement.lang = locale;
   document.title = tr("nav.title");
@@ -229,6 +376,8 @@ function render() {
   entries(byId("task"), task ? [[tr("state"), tr(task.state)], [tr("criteria"), task.criteria], [tr("notification"), tr(task.notification)]]
     : [[tr("state"), tr(current ? "noTask" : "unknown")]]);
   quotaCards(current?.quota);
+  try { renderBoard(); }
+  catch { byId("board-grid")?.setAttribute("hidden", ""); }
   // Like the legacy page, portraits appear once the first read has settled.
   const roomScene = document.querySelector(".room-scene");
   if (settled) roomScene?.removeAttribute("data-awaiting-first-snapshot");
@@ -244,6 +393,7 @@ async function refresh() {
   const requestGeneration = ++generation;
   checking = true;
   current = null;
+  expired = false;
   clearTimeout(expiry);
   render();
   try {
@@ -252,7 +402,8 @@ async function refresh() {
       const data = await response.json();
       if (requestGeneration === generation && data.available === true) {
         current = data;
-        expiry = setTimeout(() => { current = null; render(); }, 15000);
+        lastReadAt = data.checkedAt;
+        expiry = setTimeout(() => { current = null; expired = true; render(); }, 15000);
       }
     }
   } catch {
