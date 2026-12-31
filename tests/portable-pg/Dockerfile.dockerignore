@@ -23,3 +23,7 @@
 !cloudflare-room/test/contracts/room-outbox-cases.mjs
 !cloudflare-room/test/office-room-outbox-pg.integration.mjs
 !cloudflare-room/test/office-room-outbox.test.mjs
+!cloudflare-room/src/office-room-recovery.mjs
+!cloudflare-room/test/contracts/room-recovery-cases.mjs
+!cloudflare-room/test/office-room-recovery-pg.integration.mjs
+!cloudflare-room/test/office-room-recovery.test.mjs

@@ -28,7 +28,11 @@ COPY cloudflare-room/src/office-room-outbox.mjs cloudflare-room/src/office-room-
 COPY cloudflare-room/test/contracts/room-outbox-cases.mjs cloudflare-room/test/contracts/room-outbox-cases.mjs
 COPY cloudflare-room/test/office-room-outbox-pg.integration.mjs cloudflare-room/test/office-room-outbox-pg.integration.mjs
 COPY cloudflare-room/test/office-room-outbox.test.mjs cloudflare-room/test/office-room-outbox.test.mjs
+COPY cloudflare-room/src/office-room-recovery.mjs cloudflare-room/src/office-room-recovery.mjs
+COPY cloudflare-room/test/contracts/room-recovery-cases.mjs cloudflare-room/test/contracts/room-recovery-cases.mjs
+COPY cloudflare-room/test/office-room-recovery-pg.integration.mjs cloudflare-room/test/office-room-recovery-pg.integration.mjs
+COPY cloudflare-room/test/office-room-recovery.test.mjs cloudflare-room/test/office-room-recovery.test.mjs
 ENV ROOM_PG_BIN=/usr/lib/postgresql/17/bin HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "--test"]
-CMD ["--test-concurrency=1", "cloudflare-room/test/office-room-storage-pg.integration.mjs", "cloudflare-room/test/office-room-task-pg.integration.mjs", "cloudflare-room/test/office-room-outbox-pg.integration.mjs"]
+CMD ["--test-concurrency=1", "cloudflare-room/test/office-room-storage-pg.integration.mjs", "cloudflare-room/test/office-room-task-pg.integration.mjs", "cloudflare-room/test/office-room-outbox-pg.integration.mjs", "cloudflare-room/test/office-room-recovery-pg.integration.mjs"]
