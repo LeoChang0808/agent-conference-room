@@ -11,3 +11,11 @@
 !cloudflare-room/test/contracts/room-storage-port-programs.mjs
 !cloudflare-room/test/support/pg-test-client.mjs
 !cloudflare-room/test/support/pg-test-cluster.mjs
+!cloudflare-room/src/office-auth-fixture.mjs
+!cloudflare-room/src/office-room-auth-task-fixture.mjs
+!cloudflare-room/src/office-room-storage-fixture.mjs
+!cloudflare-room/src/office-room-task-pg-fixture.mjs
+!cloudflare-room/src/office-room-task-service.mjs
+!cloudflare-room/src/office-task-model.mjs
+!cloudflare-room/test/office-room-task-pg.integration.mjs
+!cloudflare-room/test/office-room-task-pg.test.mjs

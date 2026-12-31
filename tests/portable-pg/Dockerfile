@@ -16,7 +16,15 @@ COPY cloudflare-room/test/contracts/room-storage-port-cases.mjs cloudflare-room/
 COPY cloudflare-room/test/contracts/room-storage-port-programs.mjs cloudflare-room/test/contracts/room-storage-port-programs.mjs
 COPY cloudflare-room/test/support/pg-test-client.mjs cloudflare-room/test/support/pg-test-client.mjs
 COPY cloudflare-room/test/support/pg-test-cluster.mjs cloudflare-room/test/support/pg-test-cluster.mjs
+COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
+COPY cloudflare-room/src/office-room-auth-task-fixture.mjs cloudflare-room/src/office-room-auth-task-fixture.mjs
+COPY cloudflare-room/src/office-room-storage-fixture.mjs cloudflare-room/src/office-room-storage-fixture.mjs
+COPY cloudflare-room/src/office-room-task-pg-fixture.mjs cloudflare-room/src/office-room-task-pg-fixture.mjs
+COPY cloudflare-room/src/office-room-task-service.mjs cloudflare-room/src/office-room-task-service.mjs
+COPY cloudflare-room/src/office-task-model.mjs cloudflare-room/src/office-task-model.mjs
+COPY cloudflare-room/test/office-room-task-pg.integration.mjs cloudflare-room/test/office-room-task-pg.integration.mjs
+COPY cloudflare-room/test/office-room-task-pg.test.mjs cloudflare-room/test/office-room-task-pg.test.mjs
 ENV ROOM_PG_BIN=/usr/lib/postgresql/17/bin HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "--test"]
-CMD ["cloudflare-room/test/office-room-storage-pg.integration.mjs"]
+CMD ["--test-concurrency=1", "cloudflare-room/test/office-room-storage-pg.integration.mjs", "cloudflare-room/test/office-room-task-pg.integration.mjs"]
