@@ -72,6 +72,20 @@ flowchart LR
 
 主要風險是 Cloudflare 的授權／DO 語義移植後出現偏差、家用網路可用性不足、切換時雙邊寫入，以及把合成驗收當成真 SaaS 可達。本案暫不拆分每個業務模組為服務，也不部署環境、安裝 Mac mini 軟體、購買資源或搬遷既有資料。
 
+## 架構反例審查與第一個切片（2026-12-31）
+
+Grok Bot 主管依 Dot 提供的設計做低耗用文字審查，未讀此 ADR／最新程式碼、未進行實測；以下為 Dot 納入的設計門檻，並非已通過的測試。保留現有 Test 9/9，不啟用遠端新服務。
+
+| 優先 | 不變式與驗收反例 |
+| --- | --- |
+| P0 | 外部只准精確核准的 MCP、OAuth discovery／授權路由；禁止以萬用 `/oauth/*` 或 `/.well-known/*` 直接轉送，管理 UI、內部 API、metrics、DB 與 Docker socket 均不公開。測偽造 Host/Origin、DNS rebinding、錯誤路徑與無權限。未核准的公網驗證不執行。 |
+| P0 | MCP OAuth discovery、issuer、resource/audience、callback、PKCE 與 seat/room grant 保持分離。測錯 audience、錯 callback、跨 seat/room、撤銷後新請求拒絕；已進行連線/stream 的撤銷語義另設明確截止、取消與重新驗證行為，不以一次成功握手當持久授權。 |
+| P0 | 同 room 交易內檢查 grant、版本、冪等與寫入 inbox/outbox，狀態與事件不可部分可見。測多實例並行 CAS、同鍵不同內容、故障回滾、重啟、outbox 送達後未標記即故障；接收端去重。 |
+| P0 | 還原舊備份不得復活撤銷 grant/token 或重送先前已投遞訊息。保護不隨單次還原回退的安全 checkpoint、撤銷 tombstone、restore epoch 和事件 high-water；若無可信 checkpoint，還原後維持授權與投遞關閉，強制重授權並對帳，而非猜測。測 T0 備份、T1 撤銷＋投遞、再還原 T0 的反例。 |
+| P1 | Web cookie 及 native bearer session 不互相替代，只有明確 adapter；App 用系統瀏覽器＋PKCE、secure storage、裝置撤銷。推播只是喚醒提示，測遺失、偽造、重複通知，離線同步 cursor 過期與 CAS／冪等重送。任何可造成越權的錯誤升級 P0。 |
+
+第一個可獨立驗收切片：先凍結 room-scoped storage port 的 `transaction(work)` / record `get` / `put` 契約，將 v2 的 synthetic partition、鍵及 envelope 驗證抽至不依賴 Cloudflare/Node 特殊 runtime 的共用核心；以原有 Cloudflare DO fixture 與平台中立測試合約確認行為不變，保留舊 v1。下一片才做 PostgreSQL adapter 與 migrations、真獨立 PG 交易/重啟測試，確認 rollback/serialization/復原；之後才接 API／OAuth 或公開入口。純記憶體或 fake pool 測試不能代替真 PostgreSQL；合成 local workerd 不能代替真部署。
+
 ## 分工與交付規則
 
 - Dot 主持每一階段的 Kickoff、派工、獨立驗收與整合；Claude Duet 主管安排功能實作，Codex 依需求做本機整合、測試與工具化，Grok Bot 主管做低耗用的架構／風險複審。主管自行調度下屬，不越級、不自行加購或擴權。
