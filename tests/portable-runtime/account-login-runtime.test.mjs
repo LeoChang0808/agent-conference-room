@@ -46,7 +46,13 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     const count = async () => (await query(pool, "SELECT count(*)::text AS n FROM account_synthetic.account_sessions")).rows[0].n;
 
     assert.equal(await count(), "0");
-    assert.equal((await send("/", { headers: NAV })).status, 200);
+    const shell = await send("/", { headers: NAV });
+    assert.equal(shell.status, 200);
+    assert.match(shell.text, /href="\/account"/);
+    const account = await send("/account", { headers: NAV });
+    assert.match(account.text, /href="\/auth\/google\/test-login"/);
+    assert.match(account.text, /id="office-entry" href="\/"/);
+    assert.deepEqual((await send("/snapshot", { headers: FETCH })).body, { available: false });
     const control = await send("/auth/google/test-login", { headers: NAV });
     assert.equal(control.status, 200);
     assert.equal(jar.has(SESSION), false);
@@ -78,16 +84,46 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     assert.equal(await count(), "1");
     assert.deepEqual((await query(pool, "SELECT role FROM account_synthetic.account_memberships")).rows, [{ role: "owner" }]);
 
-    assert.equal((await send("/snapshot", { headers: FETCH })).status, 401);
-    assert.deepEqual(await runtime.readMeeting(digest), { available: true, meeting: {
+    const expected = { available: true, meeting: {
       open: true, phase: "proposal", counts: { proposal: 1, review: 0, revision: 0 },
       seats: { dot: "approved", claude: "not_requested", grok: "not_requested" },
-    }, task: null, quota: [] });
+    }, task: null, quota: [] };
+    const snapshot = await send("/snapshot", { headers: FETCH });
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.headers["cache-control"], "no-store");
+    const { instance, checkedAt, ...display } = snapshot.body;
+    assert.equal(instance, "local-account");
+    assert.ok(Number.isFinite(Date.parse(checkedAt)));
+    assert.deepEqual(display, expected);
+    assert.deepEqual(await runtime.readMeeting(digest), expected);
+    assert.equal((await send("/snapshot", { headers: { ...FETCH, origin: "https://foreign.invalid" } })).status, 403);
+
+    // A valid viewer cookie may read the Account room but grants no Office state.
+    await query(pool, "UPDATE account_synthetic.account_memberships SET role = 'viewer'");
+    assert.equal((await send("/api/workspace", { headers: FETCH })).status, 200);
+    const forbidden = await send("/snapshot", { headers: FETCH });
+    assert.deepEqual([forbidden.status, forbidden.body], [401, { available: false }]);
+
+    // Pending/foreign membership and revoked membership are equally opaque.
+    await query(pool, "DELETE FROM account_synthetic.account_memberships");
+    assert.equal((await send("/api/workspace", { headers: FETCH })).status, 403);
+    assert.equal((await send("/snapshot", { headers: FETCH })).status, 401);
+    await query(pool, `INSERT INTO account_synthetic.account_memberships VALUES
+      ('test', $1, 'fixture-owner', 'owner', 1)`, [runtime.expectedWorkspace.officeId]);
+    assert.equal((await send("/snapshot", { headers: FETCH })).status, 401);
+    await query(pool, "UPDATE account_synthetic.account_memberships SET revoked_at = NULL");
+    assert.equal((await send("/snapshot", { headers: FETCH })).status, 200);
 
     const logout = await send("/auth/logout", { method: "POST", headers: { ...FETCH, origin, "x-account-csrf": csrf } });
     assert.equal(logout.status, 204);
     assert.ok(!jar.has(SESSION) && !jar.has(CSRF));
     assert.equal((await send("/api/workspace", { headers: FETCH })).status, 401);
+    const reloadedOffice = await send("/", { headers: NAV });
+    assert.equal(reloadedOffice.status, 200);
+    const afterLogout = await send("/snapshot", { headers: FETCH });
+    assert.deepEqual([afterLogout.status, afterLogout.body], [401, { available: false }]);
+    const stale = await send("/snapshot", { headers: { ...FETCH, cookie: SESSION + "=" + token } });
+    assert.equal(stale.status, 401);
     assert.deepEqual(await runtime.readMeeting(digest), { available: false });
   } finally {
     try {

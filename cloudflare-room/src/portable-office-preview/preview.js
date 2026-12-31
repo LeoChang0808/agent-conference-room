@@ -6,6 +6,7 @@ const seats = [["dot", "Dot"], ["claude", "Claude Duet"], ["grok", "Grok Bot"]];
 const text = {
   zh: {
     badge: "Docker Test · 合成資料", title: "AI 辦公室", refresh: "重新讀取", meeting: "會議進度", task: "任務與通知",
+    accountLink: "帳號與登出",
     unavailable: "無法確認狀態", checking: "正在讀取", instance: "本次讀取", unknown: "未知", criteria: "驗收項目數",
     state: "任務狀態", notification: "通知狀態", noTask: "目前無指定任務",
     quota: "合成額度讀數", window: "時間窗", five_hour: "5 小時", daily: "每日", weekly: "每週", monthly: "每月", stateLabel: "本次讀取狀態", remaining: "觀測餘額", source: "來源",
@@ -22,6 +23,7 @@ const text = {
   },
   en: {
     badge: "Docker Test · Synthetic data", title: "AI Office", refresh: "Refresh", meeting: "Meeting progress", task: "Task and notification",
+    accountLink: "Account and sign-out",
     unavailable: "Status unavailable", checking: "Reading snapshot", instance: "Read from", unknown: "Unknown", criteria: "Acceptance criteria",
     state: "Task state", notification: "Notification", noTask: "No designated task",
     quota: "Synthetic quota readings", window: "Window", five_hour: "5-hour", daily: "Daily", weekly: "Weekly", monthly: "Monthly", stateLabel: "Status at read time", remaining: "Observed remaining", source: "Source",
@@ -112,6 +114,8 @@ function render() {
   const room = current?.meeting, task = current?.task;
   const phase = room ? room.open || room.phase === "closed" ? room.phase : "idle" : null;
   byId("phase").textContent = tr(phase ?? "unknown");
+  const accountLink = byId("account-link");
+  if (accountLink) accountLink.textContent = tr("accountLink");
   byId("instance").textContent = current
     ? `${tr("instance")} ${current.instance} · ${new Date(current.checkedAt).toLocaleString(document.documentElement.lang)}`
     : tr(checking ? "checking" : "unavailable");

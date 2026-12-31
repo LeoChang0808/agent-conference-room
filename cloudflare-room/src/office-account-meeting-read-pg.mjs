@@ -21,9 +21,10 @@ export function createPgAccountOfficeSnapshot({ pool, environment, officeId, roo
   }
   const source = createPgAccountMeetingReadSource({ pool });
   const clock = monotonicClock(now);
-  const scope = { environment, officeId, roomId };
+  const scope = Object.freeze({ environment, officeId, roomId });
 
   return Object.freeze({
+    scope,
     async read(tokenHash) {
       if (enabled !== true || typeof tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(tokenHash)) return UNKNOWN;
       try {

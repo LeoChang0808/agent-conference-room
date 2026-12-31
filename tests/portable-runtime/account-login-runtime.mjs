@@ -76,7 +76,7 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal }) {
   const googleLogin = createPortableGoogleLogin({ ...common, login, signInStore: createPgAccountSignInStore({ pool }) });
   const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId });
   const server = createPortableAccountServer({
-    enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope, googleLogin, syntheticProvider, loginOrigin,
+    enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
     reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
     refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
     logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),

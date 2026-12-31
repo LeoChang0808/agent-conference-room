@@ -129,7 +129,7 @@ function sameOriginNavigation(headers) {
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
-  googleLogin, syntheticProvider, loginOrigin } = {}) {
+  googleLogin, syntheticProvider, loginOrigin, ownerSnapshot } = {}) {
   const on = enabled === true;
   // The synthetic login is mounted only with all three, and the login state core's own origin.
   const loginOn = on && googleLogin !== undefined;
@@ -139,6 +139,11 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     throw new TypeError("The synthetic login needs a login service, its provider and its .invalid origin");
   }
   const officeOn = on && uiPreview === true && officeShell === true;
+  const snapshotOn = officeOn && ownerSnapshot !== undefined;
+  if (snapshotOn && (typeof ownerSnapshot?.read !== "function" || ownerSnapshot.scope?.environment !== "test" ||
+      ownerSnapshot.scope.officeId !== scope?.officeId || ownerSnapshot.scope.roomId !== scope?.roomId)) {
+    throw new TypeError("An owner snapshot reader for the fixed test scope is required");
+  }
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
       typeof logouter?.logout !== "function")) {
@@ -176,8 +181,27 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
         return refuse(res, 400, "invalid_request", headersOut);
       }
-      // No account-bound Office data authority is installed by this shell.
-      if (officeSnapshot) return reply(res, 401, { available: false }, headersOut);
+      if (officeSnapshot) {
+        const token = snapshotOn && sessionToken(headers.cookie);
+        if (!token) return reply(res, 401, { available: false }, headersOut);
+        if (active >= maxActive) return reply(res, 503, { available: false }, headersOut);
+        try {
+          const result = await withinDeadline(requestTimeoutMs, async signal => {
+            active++;
+            try {
+              const snapshot = await ownerSnapshot.read(digest(token));
+              return signal.aborted ? null : snapshot;
+            } finally { active--; }
+          });
+          // The reader deliberately collapses missing sessions, denied roles,
+          // invalid state and unavailable storage to the same unknown result.
+          if (result?.available !== true) return reply(res, 401, { available: false }, headersOut);
+          return reply(res, 200, { available: true, meeting: result.meeting, task: null, quota: [],
+            instance: "local-account", checkedAt: new Date().toISOString() }, headersOut);
+        } catch {
+          return reply(res, 503, { available: false }, headersOut);
+        }
+      }
       const [type, body] = officeAssets.get(req.url);
       res.writeHead(200, {
         ...headersOut, "Content-Type": type, "Content-Length": Buffer.byteLength(body),
@@ -198,7 +222,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
         return refuse(res, 400, "invalid_request");
       }
-      const response = accountUi(req.url, true, { localPreview: true });
+      const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, officeLink: snapshotOn });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);
@@ -409,7 +433,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       starting = (async () => {
         if (officeOn) {
           const { loadPortableOfficeAssets, OFFICE_PREVIEW_CSP } = await import("./portable-office-preview.mjs");
-          officeAssets = await loadPortableOfficeAssets({ sceneSvg, accountLink: true });
+          officeAssets = await loadPortableOfficeAssets({ sceneSvg, accountLink: true, accountSnapshot: snapshotOn });
           officeCsp = OFFICE_PREVIEW_CSP;
         }
         const listening = once(server, "listening");

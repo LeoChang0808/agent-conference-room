@@ -382,3 +382,32 @@ test("Office shell stays off without both explicit UI flags", async () => {
     });
   }
 });
+
+test("snapshot opt-in passes only the session digest to the matching owner reader", async () => {
+  const scope = { ...SCOPE, environment: "test" };
+  const calls = [];
+  const ownerSnapshot = { scope, async read(tokenHash) {
+    calls.push(tokenHash);
+    return { available: true, meeting: { open: true, phase: "proposal", counts: { proposal: 1 }, seats: {} },
+      task: { hidden: true }, quota: [{ hidden: true }], secret: "never forwarded" };
+  } };
+  await using({ uiPreview: true, officeShell: true, ownerSnapshot }, async ({ driver, origin }) => {
+    const before = await driver.dump();
+    for (const [path, status, options] of [
+      ["/snapshot", 401, { headers: FETCH }],
+      ["/snapshot", 403, { as: "one", headers: { ...FETCH, origin: "https://foreign.invalid" } }],
+      ["/snapshot", 403, { as: "one", headers: { ...FETCH, "sec-fetch-site": "same-site" } }],
+      ["/snapshot?roomId=room-b", 404, { as: "one", headers: FETCH }],
+    ]) assert.equal((await call(origin, path, options)).status, status);
+    assert.deepEqual(calls, []);
+    const result = await call(origin, "/snapshot", { headers: FETCH, as: "one" });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers["cache-control"], "no-store");
+    assert.deepEqual(calls, [tokenHash("one")]);
+    assert.equal(result.body.meeting.counts.proposal, 1);
+    assert.deepEqual([result.body.task, result.body.quota, result.body.secret], [null, [], undefined]);
+    assert.deepEqual(await driver.dump(), before);
+  });
+  assert.throws(() => createPortableAccountServer({ enabled: true, officeShell: true, uiPreview: true,
+    scope: SCOPE, ownerSnapshot: { ...ownerSnapshot, scope: { ...scope, roomId: "room-b" } } }), /fixed test scope/);
+});
