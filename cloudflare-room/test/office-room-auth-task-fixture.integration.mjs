@@ -48,6 +48,7 @@ async function fixture(t) {
           "src/office-room-auth-task-fixture.mjs",
           "src/office-auth-fixture.mjs",
           "src/office-room-task-fixture.mjs",
+          "src/office-room-task-service.mjs",
           "src/office-task-model.mjs",
           "src/office-room-storage-fixture.mjs",
           "src/office-room-storage-port.mjs",
