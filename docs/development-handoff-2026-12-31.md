@@ -68,3 +68,11 @@ Dot 統籌驗收；Claude Duet 承擔近期帳號與實作，Grok Bot 主席作�
 - 建議只在隔離 Docker Test，使用同一 owner 授權判斷、同一唯讀交易取得自己映射房間合成任務（最多 20 筆）與事件（最多 50 筆）。白名單欄位；不出內部 grantRef、憑證、原始 audit／inbox/ACK，不能借 operator grant 或以席位推定權限。資料一律純文字，主管自報與 Dot/operator 核對分離；中英、手機單欄，清楚 loading／empty／unknown／過期。
 - 建議保留通用 401、畫面以無法確認（包含拒絕或讀取失敗）呈現，避免利用差異錯誤推知房間狀態；不額外呼叫會延長 session 的 workspace API。沿用既有 15 秒 snapshot 新鮮度，僅表示畫面資料過期，不判定任務逾時或 Agent 在線。
 - 此提案等待 Leo 核准。正式身份、外部資料、寫入、通知、agent scope、Production、Cloudflare Worker 均不改動。核准後再由 Duet 以獨立 patch 實作、Dot 驗證拒絕所有未授權／跨房／撤銷及真 Docker browser，必要時請 Grok 作獨立 QA；通過才 commit/push。
+
+## 01/01 01:13 S3 唯讀任務看板切片驗收與交接
+
+- Leo 於 00:31 明確核准前節僅限隔離 Docker Test 的自己房間合成資料唯讀範圍；通用 401、15 秒畫面新鮮度（非任務逾期）維持。Duet 結束實作，Dot 獨立驗收並推送功能 commit `3ba4744775b2967540ddb9c8808509590a9b21a9`（tree `6ac41c1c45bf77d88a6370f2ad7747ef54902393`）。
+- Duet 三份 patch 2f0b098、21bc138、9174afe 與 Dot 額外 PG 回歸合併成一個完整可驗收功能切片。已授權 owner 讀自己合成房的最多 20 任務、50 事件，白名單且移除 grantRef、未驗證依賴／supersedes 原始 ID 和 needs；只以已選本房任務解析參照，未知有明確中英標示。使用同一唯讀交易且不借用 operator grant。獨立標示主管自報與本次 Dot/operator 核對，前一 attempt 僅時間線，closed 中英顯示。讀取失敗 unknown，只有實際 15 秒畫面過期才 stale，所有詳情清空。synthetic account-login 測試例外開啟、其他模式預設不開。無寫入 API 或 live agent claim。
+- 432 Node pass、1 PG 分開驗收；實際 PostgreSQL 17 pg/minimal 各 34/34，內含額外合成跨 office/room 同 taskId/seq、拒絕 production schema、巢狀欄位 canary、未解析參照、撤銷 membership/session、DB 讀取失敗、條件查詢與 no-store 拒絕、確定性排序/截斷，以及讀取不寫庫。Grok 只作證據審查，未直接執行候選程式；其 P0/P1 建議由 Dot 跑獨立測試驗收。
+- 最終實際 Docker Test 映像 `sha256:23ff35f292070c12da559578d0102357f91d5d0b43865be84d75df42d528b19e`；七個 network-none smoke 全通過。真 Chromium 1440/375 × zh/en 的合成 owner 2 任務、10 事件、選取與細節、無橫向溢出；強制 401/503/timeout 顯示 loading→unknown；真 15 秒 elapsed expiry stale/清空、登出後瀏覽器 Back 不顯示舊資料。用截取合成 JSON 模擬歷史 attempt、closed 及未知參照呈現，並非實際線上任務。無頁面錯誤或外部請求。測試臨時容器/網路均已停止，沒有留用的 8787 預覽。
+- 下一階段可依規格細分 S3 的真工作流程前置設計，逐一處理任務建立/分工、受控讀寫及 inbox/ACK、通知 transport 與可恢復性，真正外部 agent wake-up 待獨立授權與實測；Account 真 Google/Email、正式有狀態部署、真 quota 來源/S4、外部入口與手機端依然未完成。不可將目前的合成資料或動畫當成真實即時狀態。舊 Cloudflare main/develop 保持 7e38ee3；Production 仍關閉，未有 1.0.0 release。
