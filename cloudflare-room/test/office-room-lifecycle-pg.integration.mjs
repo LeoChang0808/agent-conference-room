@@ -35,7 +35,8 @@ test("room lifecycle on a real PostgreSQL", async t => {
   });
   await query(track(cluster.admin()), "CREATE DATABASE office_synthetic_test");
   await endPools();
-  const pools = [track(cluster.pool()), track(cluster.pool())];
+  const openPools = () => [track(cluster.pool()), track(cluster.pool())];
+  let pools = openPools();
   const schema = await readFile(new URL("../schema/office-room-storage-postgres.sql", import.meta.url), "utf8");
   for (const sql of schema.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) await query(pools[0], sql);
   const raw = (sql, values) => query(pools[0], sql, values);
@@ -46,6 +47,12 @@ test("room lifecycle on a real PostgreSQL", async t => {
       const { rows } = await raw("SELECT record, value::text AS value FROM office_synthetic.room_records WHERE room_id = $1",
         ["room-syn-" + room]);
       return Object.fromEntries(rows.map(row => [row.record, JSON.parse(row.value)]));
+    },
+    // Immediate stop skips the checkpoint, so the server runs crash recovery; old pools are closed.
+    async restart() {
+      await endPools();
+      cluster.restart();
+      pools = openPools();
     },
   };
 

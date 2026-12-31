@@ -35,12 +35,12 @@ ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
 
 ### S3 端到端合成生命週期
 
-`test/contracts/room-lifecycle-cases.mjs` 把 gate、[outbox](ROOM-OUTBOX.md) push、Dot [execution gate](ROOM-RECOVERY.md) 與兩席 inbox 串成同一個任務：create → ack → start → 自報 → push 失敗 → operator `needs_work` → attempt 2 → push 恢復（只啟動目前的 report）→ Dot 核對 → operator close → 兩席 inbox 分頁、ACK 與重放。每次拒絕都核對主事件流不變、只多一筆對應代碼的 audit；另一組情境撤銷主管席並讓 grant 到期。只用既有測試專用 grant 與合成接收端，不改 src，沒有 route、通知或憑證。
+`test/contracts/room-lifecycle-cases.mjs` 把 gate、[outbox](ROOM-OUTBOX.md) push、Dot [execution gate](ROOM-RECOVERY.md) 與兩席 inbox 串成同一個任務：create → ack → start → 自報 → push 失敗 → operator `needs_work` → attempt 2 → push 恢復（只啟動目前的 report）→ Dot 核對 → operator close → 兩席 inbox 分頁、ACK 與重放。每次拒絕都核對主事件流不變、只多一筆對應代碼的 audit；其他情境：撤銷主管席並讓 grant 到期；Grok 與 Claude 各自走自己的任務與 inbox、彼此拒絕，Dot 核對兩者；主管席持有 cursor 時撤銷，資料庫 crash 重啟並重建 server 後，被撤銷者讀取、ACK、重放全被拒，另一席只從未 ACK 的項目續接，start 與核對都不重複。只用既有測試專用 grant 與合成接收端，不改 src，沒有 route、通知或憑證。
 
 ```sh
-node --test test/office-room-lifecycle.test.mjs             # 2，記憶體
+node --test test/office-room-lifecycle.test.mjs             # 4，記憶體（restart 只重建 store）
 ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
-  node --test test/office-room-lifecycle-pg.integration.mjs # 3（含父測試），真 PostgreSQL、兩個獨立 pool
+  node --test test/office-room-lifecycle-pg.integration.mjs # 5（含父測試），真 PostgreSQL、兩個獨立 pool、immediate stop 重啟
 ```
 
 PostgreSQL 的前置條件、暫時 cluster 與清理方式見 [ROOM-STORAGE-PG.md](ROOM-STORAGE-PG.md)。

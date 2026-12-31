@@ -11,14 +11,18 @@
 // operator rework as attempt 2, recovered push that starts only the current
 // report, Dot verification, operator close, and inbox ACK and replay for both
 // seats. Each rejection must leave the main stream as it was and add exactly
-// one audit entry with the expected code.
+// one audit entry with the expected code. Further scenarios run Grok and
+// Claude side by side on their own tasks, and revoke a lead that still holds a
+// cursor before a database crash and rebuilt servers.
 //
-// A driver serves one backing store: openStore(via) for instance 0 or 1, and
-// records(room) -> { record: value } of that room.
+// A driver serves one backing store: openStore(via) for instance 0 or 1,
+// records(room) -> { record: value } of that room, and restart(), as real a
+// crash and restart as the backend allows. A store opened before restart() is
+// not used after it.
 import assert from "node:assert/strict";
 import { createRoomTaskGate, createRoomTaskService, createSyntheticRoomContextSource } from "../../src/office-room-task-service.mjs";
 import { createRoomOutboxDispatcher, createSyntheticRecipientSink } from "../../src/office-room-outbox.mjs";
-import { createDotExecutionGate } from "../../src/office-room-recovery.mjs";
+import { createDotExecutionGate, createDotReportRecovery } from "../../src/office-room-recovery.mjs";
 
 const NOW = Date.parse("2030-01-01T00:00:00Z"), HOUR = 3600000;
 // Fixture values, not approved limits.
@@ -39,27 +43,39 @@ async function world(driver, clock = { value: NOW }) {
   const base = via => ({ openStore: driver.openStore(via), ...scope("a"), now: () => clock.value, enabled: true });
   // Grant setup stays on the service; callers only ever hold the gate.
   const setup = createRoomTaskService({ ...base(0), limits: TASK_LIMITS });
-  const contexts = createSyntheticRoomContextSource(), who = {};
+  const principals = {};
   for (const [name, seat] of Object.entries(SEATS)) {
-    who[name] = contexts.issue(await setup.putGrant({ grantRef: "grant-syn-" + name,
-      kind: seat ? "agent" : "operator", seat, expiresAt: NOW + HOUR }));
+    principals[name] = await setup.putGrant({ grantRef: "grant-syn-" + name,
+      kind: seat ? "agent" : "operator", seat, expiresAt: NOW + HOUR });
   }
-  // Two gates over two stores, as two server instances would hold them.
-  const gates = [0, 1].map(via => createRoomTaskGate({ ...base(via), contexts, limits: TASK_LIMITS }));
+  /** New server instances: a fresh context source and two gates over two stores. Grants stay in the room. */
+  function servers() {
+    const contexts = createSyntheticRoomContextSource();
+    const who = Object.fromEntries(Object.entries(principals).map(([name, principal]) => [name, contexts.issue(principal)]));
+    return { contexts, who, gates: [0, 1].map(via => createRoomTaskGate({ ...base(via), contexts, limits: TASK_LIMITS })) };
+  }
   const push = (recipient, via = 0) => ({ ...base(via), recipient, grantRef: "grant-syn-" + recipient, limits: PUSH });
   const deliver = (recipient, via = 0) => createRoomOutboxDispatcher(push(recipient, via))
     .runOnce(message => createSyntheticRecipientSink(push(recipient, via)).receive(message));
   const unreachable = (recipient, via = 0) => createRoomOutboxDispatcher(push(recipient, via))
     .runOnce(() => { throw new Error("Synthetic recipient down"); });
   const prepare = (via = 0) => createDotExecutionGate({ ...base(via), grantRef: "grant-syn-dot", limits: { batchSize: 50 } }).prepare();
+  const reconcile = (via = 0) => createDotReportRecovery({ ...base(via), grantRef: "grant-syn-dot", limits: { batchSize: 50 } }).reconcile();
 
   let turn = 0;
   const request = ({ taskId = "t", attempt = 1, eventId, expectedVersion, type, payload = {} }) =>
     ({ schema: "ai-office.write.v1", synthetic: true, taskId, attempt, eventId, expectedVersion, type, payload });
+  const w = { setup, ...servers(), request, deliver, unreachable, prepare, reconcile, clock };
   /** Alternates the gate, so every step also crosses instances. */
-  const write = (name, fields) => gates[turn++ % 2].write(who[name], request(fields));
-  const gate = () => gates[turn++ % 2];
-  return { setup, contexts, who, gates, gate, write, request, deliver, unreachable, prepare, clock };
+  w.write = (name, fields) => w.gates[turn++ % 2].write(w.who[name], request(fields));
+  w.gate = () => w.gates[turn++ % 2];
+  /** Replaces every server-side object, as a restarted server would; returns the old ones. */
+  w.rebuild = () => {
+    const old = { contexts: w.contexts, who: w.who, gates: w.gates };
+    Object.assign(w, servers());
+    return old;
+  };
+  return w;
 }
 
 const keys = (records, prefix) => Object.keys(records).filter(key => key.startsWith(prefix)).sort();
@@ -294,5 +310,165 @@ export const CASES = [
     after = await driver.records("a");
     delete after["audit-count:unauthenticated"]; delete before["audit-count:unauthenticated"];
     assert.deepEqual(after, before);
+  }],
+  ["Grok and Claude each run their own task through their own inbox, cannot reach the other's, and Dot verifies both", async driver => {
+    const w = await world(driver), ledger = [];
+    const leads = { claude: "tc", grok: "tg" }, other = { claude: "grok", grok: "claude" };
+    for (const [lead, taskId] of Object.entries(leads)) {
+      await w.write("dot", { taskId, eventId: "e0", expectedVersion: 0, type: "task.created",
+        payload: { title: "Synthetic check for " + lead, assignee: lead, acceptance: ACCEPTANCE, dependsOn: [] } });
+    }
+    // The two leads work in turns, each on its own task only.
+    for (const [eventId, expectedVersion, type] of [["e1", 1, "task.acknowledged"], ["e2", 2, "task.started"]]) {
+      for (const [lead, taskId] of Object.entries(leads)) await w.write(lead, { taskId, eventId, expectedVersion, type });
+    }
+    const crossing = [];
+    for (const [lead, taskId] of Object.entries(leads)) {
+      const theirs = leads[other[lead]];
+      crossing.push(
+        ["E_FORBIDDEN", () => w.write(lead, { taskId: theirs, eventId: "x1", expectedVersion: 3, type: "task.reported", payload: REPORT })],
+        ["E_FORBIDDEN", () => w.write(lead, { taskId: theirs, eventId: "x2", expectedVersion: 3, type: "progress.posted",
+          payload: { done: "d", current: "c", nextCheckpoint: "n" } })],
+        ["E_FORBIDDEN", () => w.write(lead, { taskId: theirs, eventId: "x3", expectedVersion: 3, type: "task.verified",
+          payload: verification("e3") })],
+        ["E_FORBIDDEN", () => w.gate().readTask(w.who[lead], { taskId: theirs })],
+        ["E_FORBIDDEN", () => w.gate().readEvent(w.who[lead], { taskId: theirs, attempt: 1, eventId: "e0" })],
+        // A lead cannot draw the other lead into its own task either.
+        ["E_FORBIDDEN", () => w.write(lead, { taskId, eventId: "x4", expectedVersion: 3, type: "question.asked",
+          payload: { to: other[lead], text: "Can you look?", blocking: false } })],
+      );
+    }
+    await refused(driver, ledger, crossing);
+
+    const reports = {};
+    for (const [lead, taskId] of Object.entries(leads)) {
+      reports[lead] = await w.write(lead, { taskId, eventId: "e3", expectedVersion: 3, type: "task.reported",
+        payload: { ...REPORT, subAgentLabel: "Synthetic checker for " + lead } });
+      assert.deepEqual(reports[lead].event.actor, { kind: "agent", seat: lead, grantRef: "grant-syn-" + lead });
+    }
+
+    // Each lead's inbox holds only its own task, and its cursors are its own.
+    const pages = {};
+    for (const [lead, taskId] of Object.entries(leads)) {
+      pages[lead] = await w.gate().readInbox(w.who[lead], { cursor: null, limit: 50 });
+      assert.deepEqual(pages[lead].items.map(item => [item.eventRef.taskId, item.requires]), [[taskId, "acknowledgement"]]);
+    }
+    await refused(driver, ledger, Object.keys(leads).map(lead =>
+      ["E_CURSOR_REJECTED", () => w.gate().ackInbox(w.who[lead], { ackCursor: pages[other[lead]].items[0].ackCursor })]));
+
+    // Dot receives both reports, starts each once, and both become ready.
+    assert.equal((await w.deliver("dot")).length, 6);
+    assert.deepEqual(await w.deliver("dot", 1), []);
+    assert.deepEqual((await w.prepare(1)).seqs.sort((a, b) => a - b), [reports.claude.event.seq, reports.grok.event.seq]);
+    for (const [lead, taskId] of Object.entries(leads)) {
+      const verified = await w.write("dot", { taskId, eventId: "e4", expectedVersion: 4, type: "task.verified",
+        payload: verification("e3") });
+      assert.equal(verified.task.state, "verified");
+      // Resent through the other instance, the verification is the same single event.
+      assert.deepEqual(await w.write("dot", { taskId, eventId: "e4", expectedVersion: 4, type: "task.verified",
+        payload: verification("e3") }), verified);
+    }
+    let records = await driver.records("a");
+    assert.deepEqual(keys(records, "start:"), ["start:tc:1:e3", "start:tg:1:e3"]);
+    assert.deepEqual(keys(records, "ready:"), ["ready:tc:1:e3", "ready:tg:1:e3"]);
+    assert.equal(Object.values(records).filter(value => value?.type === "task.verified").length, 2);
+
+    // The verification reaches only the right lead, which ACKs its own inbox through the end.
+    for (const [lead, taskId] of Object.entries(leads)) {
+      const page = await w.gate().readInbox(w.who[lead], { cursor: null, limit: 50 });
+      assert.deepEqual(page.items.map(item => [item.eventRef.taskId, item.eventRef.eventId]), [[taskId, "e0"], [taskId, "e4"]]);
+      assert.equal((await w.gate().ackInbox(w.who[lead], { ackCursor: page.items[1].ackCursor })).pending, 0);
+      assert.equal((await w.gate().readTask(w.who[lead], { taskId })).state, "verified");
+    }
+    records = await driver.records("a");
+    assertStream(records, 10);
+    assert.deepEqual([records["inbox:claude"].last, records["inbox:grok"].last, records["inbox:dot"].last], [2, 2, 6]);
+    assert.deepEqual(auditCodes(records), ledger);
+    assert.equal(ledger.length, 14);
+  }],
+
+  ["after a lead is revoked holding a cursor and the database crashes, rebuilt servers deny it and the other lead resumes only unACKed work", async driver => {
+    const w = await world(driver);
+    for (const [lead, taskId] of [["claude", "tc"], ["grok", "tg"]]) {
+      await w.write("dot", { taskId, eventId: "e0", expectedVersion: 0, type: "task.created",
+        payload: { title: "Synthetic check for " + lead, assignee: lead, acceptance: ACCEPTANCE, dependsOn: [] } });
+      await w.write(lead, { taskId, eventId: "e1", expectedVersion: 1, type: "task.acknowledged" });
+      await w.write(lead, { taskId, eventId: "e2", expectedVersion: 2, type: "task.started" });
+    }
+    // Claude reports and is accepted and verified; Grok still works and owes an answer.
+    await w.write("claude", { taskId: "tc", eventId: "e3", expectedVersion: 3, type: "task.reported", payload: REPORT });
+    await w.deliver("dot");
+    const verified = await w.write("dot", { taskId: "tc", eventId: "e4", expectedVersion: 4, type: "task.verified",
+      payload: verification("e3") });
+    await w.write("dot", { taskId: "tg", eventId: "q", expectedVersion: 3, type: "question.asked",
+      payload: { to: "grok", text: "Which synthetic field is missing?", blocking: true } });
+
+    // Grok ACKs its first item and has only read the question. Claude read everything and ACKed nothing.
+    const grokPage = await w.gate().readInbox(w.who.grok, { cursor: null, limit: 50 });
+    assert.deepEqual(grokPage.items.map(item => [item.eventRef.eventId, item.requires]), [["e0", "acknowledgement"], ["q", "answer"]]);
+    const firstAck = await w.gate().ackInbox(w.who.grok, { ackCursor: grokPage.items[0].ackCursor });
+    assert.deepEqual([firstAck.advanced, firstAck.pending], [true, 1]);
+    const claudePage = await w.gate().readInbox(w.who.claude, { cursor: null, limit: 1 });
+    assert.equal(claudePage.hasMore, true);
+
+    await w.setup.revokeGrant({ grantRef: "grant-syn-claude" });
+    const before = await driver.records("a");
+    await driver.restart();
+    assert.deepEqual(await driver.records("a"), before);
+    const old = w.rebuild();
+
+    // A context from before the restart opens nothing on the new servers.
+    for (const name of ["claude", "grok", "dot"]) {
+      await assert.rejects(w.gate().readInbox(old.who[name], { cursor: null, limit: 50 }), FORBIDDEN);
+    }
+    // The revoked lead, with a freshly issued context, cannot read, ACK, page or replay.
+    for (const gate of w.gates) {
+      for (const call of [
+        () => gate.readInbox(w.who.claude, { cursor: null, limit: 50 }),
+        () => gate.readInbox(w.who.claude, { cursor: claudePage.nextCursor, limit: 50 }),
+        () => gate.ackInbox(w.who.claude, { ackCursor: claudePage.items[0].ackCursor }),
+        () => gate.readTask(w.who.claude, { taskId: "tc" }),
+        () => gate.write(w.who.claude, w.request({ taskId: "tc", eventId: "e3", expectedVersion: 3, type: "task.reported", payload: REPORT })),
+      ]) await assert.rejects(call(), FORBIDDEN);
+    }
+    await assert.rejects(w.deliver("claude", 1), FORBIDDEN);
+    let records = await driver.records("a");
+    assert.equal(records["audit-count:unauthenticated"], (before["audit-count:unauthenticated"] ?? 0) + 10);
+    assert.deepEqual(withoutAudit(records), withoutAudit(before));
+    assert.equal(records["inbox:claude"].highWater, 0);
+
+    // Grok resumes from what it had not ACKed: the question only, on either instance.
+    for (const gate of w.gates) {
+      assert.deepEqual((await gate.readInbox(w.who.grok, { cursor: null, limit: 50 })).items.map(item => item.eventRef.eventId), ["q"]);
+    }
+    assert.deepEqual(await w.gate().ackInbox(w.who.grok, { ackCursor: grokPage.items[0].ackCursor }), { ...firstAck, advanced: false });
+    await w.write("grok", { taskId: "tg", eventId: "a", expectedVersion: 4, type: "question.answered",
+      payload: { question: { attempt: 1, eventId: "q" }, text: "Allergens" } });
+    assert.equal((await w.gate().ackInbox(w.who.grok, { ackCursor: grokPage.items[1].ackCursor })).pending, 0);
+    await w.write("grok", { taskId: "tg", eventId: "e3", expectedVersion: 5, type: "task.reported", payload: REPORT });
+
+    // Dot carries on: a replayed verification is the same event, and each report starts once,
+    // whether poll recovery or the later push sees it first.
+    assert.deepEqual(await w.write("dot", { taskId: "tc", eventId: "e4", expectedVersion: 4, type: "task.verified",
+      payload: verification("e3") }), verified);
+    w.clock.value += 1000;
+    const { seqs: recovered } = await w.reconcile(1);
+    assert.equal(recovered.length, 1);
+    const started = (await driver.records("a"))["start:tg:1:e3"];
+    w.clock.value += 1000;
+    const pushed = (await w.deliver("dot", 1)).map(outcome => outcome.seq);
+    assert.deepEqual([pushed.length, pushed.at(-1)], [2, recovered[0]]);
+    assert.deepEqual(await w.deliver("dot"), []);
+    assert.deepEqual(await w.reconcile(0), { seqs: [], more: false });
+    assert.deepEqual((await driver.records("a"))["start:tg:1:e3"], started);
+    assert.deepEqual((await w.prepare()).seqs, recovered);
+    await w.write("dot", { taskId: "tg", eventId: "e6", expectedVersion: 6, type: "task.verified", payload: verification("e3") });
+    records = await driver.records("a");
+    assert.deepEqual(keys(records, "start:"), ["start:tc:1:e3", "start:tg:1:e3"]);
+    assert.deepEqual(keys(records, "ready:"), ["ready:tg:1:e3"]);
+    assert.equal(Object.values(records).filter(value => value?.type === "task.verified").length, 2);
+    assertStream(records, 12);
+    // What the revoked lead is owed stays recorded, unread, until a new grant is approved.
+    assert.deepEqual([records["inbox:claude"].last, records["inbox:claude"].highWater], [2, 0]);
   }],
 ];
