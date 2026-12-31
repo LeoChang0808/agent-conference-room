@@ -24,6 +24,20 @@ docker compose --env-file /dev/null -f tests/portable-runtime/compose.yaml run -
 
 預期日誌依序出現 `runtime_synthetic_ready`、`synthetic_smoke_ready`、`synthetic_mcp_meeting_9_of_9`、`runtime_stopped`，退出碼為 0。Marker 只證明合成 worker 已達可執行狀態。重複與遺漏 hint 的覆蓋由既有 runtime 合約套件提供。
 
+## 選用 MCP 憑證 smoke
+
+使用已建好的同一個固定 runtime 映像。
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-runtime-test:local --synthetic --smoke --mcp-credentials
+```
+
+此模式在這次的臨時 PostgreSQL 初始化獨立憑證 schema。三個固定合成席次各自使用隨機 bearer，只有 digest 和授權綁定寫入資料庫。既有 SDK 透過 loopback 走完三輪 9/9，再撤銷一個 digest，驗證同一 MCP session 的下一個工具請求回 401、另一席仍可列工具，且完整房間紀錄相同。預期出現 `synthetic_smoke_ready`、`synthetic_mcp_meeting_9_of_9`、`synthetic_mcp_credential_revoked`、`runtime_stopped`，退出碼 0。此選項只可搭配 `--synthetic --smoke`，使用合成身份且沒有對外入口。
+
 ## 選用通知 smoke
 
 使用已建好的同一個固定 runtime 映像。此模式不需預覽場景或 Compose 部署。

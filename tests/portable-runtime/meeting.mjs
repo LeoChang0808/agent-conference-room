@@ -1,13 +1,13 @@
 // The runtime fixture owns the meeting, identity registry and operator context.
-// It issues selectors only for the three fixed synthetic seats, in process.
+// Three fixed synthetic seats use ephemeral in-process credentials.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { PHASES, SCOPES, SEATS } from "../../cloudflare-room/src/core.mjs";
 import { createSyntheticMeetingContextSource, createSyntheticMeetingService } from "../../cloudflare-room/src/office-room-meeting-service.mjs";
 import { createPortableMeetingMcpHttp } from "../../cloudflare-room/src/portable-meeting-mcp-http.mjs";
 
-export async function createRuntimeMeeting({ openStore }) {
+export async function createRuntimeMeeting({ openStore, credentialPool }) {
   const environment = "test", officeId = "office-syn-a", roomPartition = "room-syn-a";
   const scope = { environment, officeId, roomId: roomPartition };
   const contexts = createSyntheticMeetingContextSource();
@@ -18,18 +18,48 @@ export async function createRuntimeMeeting({ openStore }) {
   await meeting.operate(operator, "open", { roomId, confirm: true });
 
   const selectors = new Map();
-  const identities = SEATS.map((seat, i) => {
-    const selector = "Bearer synthetic-" + randomUUID();
+  const identities = [];
+  const queryCredential = async (sql, values) => {
+    const client = await credentialPool.connect();
+    try { return await client.query(sql, values); }
+    finally { client.release(); }
+  };
+  const credentialLookup = credentialPool
+    ? (await import("../../cloudflare-room/src/portable-mcp-credential-pg.mjs")).createPortableMcpCredentialLookup
+    : undefined;
+  for (const [i, seat] of SEATS.entries()) {
     const grantId = randomUUID();
-    selectors.set(selector, contexts.issue({ ...scope, kind: "agent", seat, userId: String(i + 1),
-      grantId, approvedAt: Date.now(), scopes: SCOPES }));
-    return { selector, grantId, seat };
-  });
+    const principal = { ...scope, kind: "agent", seat, userId: String(i + 1),
+      grantId, approvedAt: Date.now(), scopes: SCOPES };
+    if (credentialLookup) {
+      const issuer = "https://issuer.invalid/test", resource = "https://mcp.invalid/meeting";
+      const connectionId = "connection-syn-" + seat;
+      const token = "syn_" + randomBytes(32).toString("hex");
+      const digest = createHash("sha256").update(token).digest("hex");
+      await queryCredential(`INSERT INTO office_mcp_synthetic.credentials
+        (digest, binding, issued_at_ms, expires_at_ms) VALUES ($1, $2::jsonb, $3, $4)`,
+      [digest, JSON.stringify({ ...principal, scopes: [...SCOPES].sort(), issuer, resource, connectionId }),
+        principal.approvedAt, principal.approvedAt + 60000]);
+      const resolve = credentialLookup({ enabled: true, pool: credentialPool, contexts, principal,
+        issuer, resource, connectionId });
+      identities.push({ selector: "Bearer " + token, grantId, seat, digest, resolve });
+    } else {
+      const selector = "Bearer synthetic-" + randomUUID();
+      selectors.set(selector, contexts.issue(principal));
+      identities.push({ selector, grantId, seat });
+    }
+  }
   const server = createPortableMeetingMcpHttp({ enabled: true, meeting, contexts, environment, officeId, roomPartition,
-    resolveContext: selector => selectors.get(selector) });
+    resolveContext: credentialLookup ? async (authorization, options) => {
+      for (const { resolve } of identities) {
+        const context = await resolve(authorization, options);
+        if (context || options.signal.aborted) return context;
+      }
+    } : selector => selectors.get(selector) });
 
   async function smoke(url, signal) {
     const clients = [];
+    let revokedSeat;
     const args = { roomId };
     const call = (client, name, input) => {
       signal.throwIfAborted();
@@ -70,10 +100,35 @@ export async function createRuntimeMeeting({ openStore }) {
       const status = await meeting.operate(operator, "status", args);
       assert.equal(status.phase, "awaiting_human");
       assert.deepEqual(status.counts, { proposal: 3, review: 3, revision: 3 });
+      if (credentialLookup) {
+        const [revoked] = identities;
+        const storage = openStore({ ...scope, enabled: true });
+        const readState = () => storage.transaction(tx => tx.get("meeting-state"));
+        const before = await readState();
+        assert.ok(before);
+        const result = await queryCredential(
+          "UPDATE office_mcp_synthetic.credentials SET revoked = true WHERE digest = $1 AND revoked IS FALSE",
+          [revoked.digest]);
+        assert.equal(result.rowCount, 1);
+        revokedSeat = revoked.seat;
+        const [stale, other] = clients;
+        assert.ok(stale.transport.sessionId);
+        const response = await fetch(url, { method: "POST", redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+          headers: { Authorization: revoked.selector, "Mcp-Session-Id": stale.transport.sessionId,
+            "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name: "request_access", arguments: args } }),
+        });
+        await response.text();
+        assert.equal(response.status, 401);
+        assert.ok((await other.client.listTools()).tools.some(tool => tool.name === "get_packet"));
+        assert.deepEqual(await readState(), before);
+      }
     } finally {
-      await Promise.all(clients.map(async ({ client, transport }) => {
+      await Promise.all(clients.map(async ({ client, transport, seat }) => {
         try {
-          if (!signal.aborted && transport.sessionId) await transport.terminateSession();
+          if (!signal.aborted && seat !== revokedSeat && transport.sessionId) await transport.terminateSession();
         } finally { await client.close(); }
       }));
     }

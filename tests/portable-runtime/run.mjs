@@ -65,7 +65,7 @@ async function smoke(origin, pool, signal) {
   throw new Error("Synthetic marker deadline");
 }
 
-async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled) {
+async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
@@ -155,7 +155,17 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled) {
     if (enabled) {
       const { createRuntimeMeeting } = await import("./meeting.mjs");
       const meetingPool = pool(DB, 4);
+      let credentialPool;
+      if (mcpCredentialEnabled) {
+        credentialPool = pool(DB, 2);
+        const schema = await readFile(new URL("../../cloudflare-room/schema/portable-mcp-credential-postgres.sql", import.meta.url), "utf8");
+        for (const statement of schema.split(";").map(value => value.trim()).filter(Boolean)) {
+          checkStopping();
+          await query(credentialPool, statement);
+        }
+      }
       meeting = await createRuntimeMeeting({
+        credentialPool,
         openStore: scope => createPgRoomStoragePort({ ...scope, pool: meetingPool }),
       });
       checkStopping();
@@ -210,6 +220,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled) {
       await meeting.smoke(mcpUrl, stop.signal);
       checkStopping();
       console.log("synthetic_mcp_meeting_9_of_9");
+      if (mcpCredentialEnabled) console.log("synthetic_mcp_credential_revoked");
       if (notification) {
         assert.ok(reportHint, "Worker did not deliver the report over HTTP");
         const before = await notificationEvidence();
@@ -298,8 +309,8 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled) {
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify"].includes(args)) {
-  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"));
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials"].includes(args)) {
+  await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"));
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;
