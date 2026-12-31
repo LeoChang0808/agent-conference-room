@@ -76,3 +76,15 @@ Dot 統籌驗收；Claude Duet 承擔近期帳號與實作，Grok Bot 主席作�
 - 432 Node pass、1 PG 分開驗收；實際 PostgreSQL 17 pg/minimal 各 34/34，內含額外合成跨 office/room 同 taskId/seq、拒絕 production schema、巢狀欄位 canary、未解析參照、撤銷 membership/session、DB 讀取失敗、條件查詢與 no-store 拒絕、確定性排序/截斷，以及讀取不寫庫。Grok 只作證據審查，未直接執行候選程式；其 P0/P1 建議由 Dot 跑獨立測試驗收。
 - 最終實際 Docker Test 映像 `sha256:23ff35f292070c12da559578d0102357f91d5d0b43865be84d75df42d528b19e`；七個 network-none smoke 全通過。真 Chromium 1440/375 × zh/en 的合成 owner 2 任務、10 事件、選取與細節、無橫向溢出；強制 401/503/timeout 顯示 loading→unknown；真 15 秒 elapsed expiry stale/清空、登出後瀏覽器 Back 不顯示舊資料。用截取合成 JSON 模擬歷史 attempt、closed 及未知參照呈現，並非實際線上任務。無頁面錯誤或外部請求。測試臨時容器/網路均已停止，沒有留用的 8787 預覽。
 - 下一階段可依規格細分 S3 的真工作流程前置設計，逐一處理任務建立/分工、受控讀寫及 inbox/ACK、通知 transport 與可恢復性，真正外部 agent wake-up 待獨立授權與實測；Account 真 Google/Email、正式有狀態部署、真 quota 來源/S4、外部入口與手機端依然未完成。不可將目前的合成資料或動畫當成真實即時狀態。舊 Cloudflare main/develop 保持 7e38ee3；Production 仍關閉，未有 1.0.0 release。
+
+## 01/01 02:11 S3 合成任務生命週期、雙主管與復原驗收
+
+- `3ad5b4beb9986aefe858a13f144f539b5571d3f7`（Duet patch 3387544，tree 27c1c3e）：同一合成任務走分派、主管自報、operator 退回重做、第二 attempt、模擬通知送達失敗及恢復、Dot 核對、關閉、inbox ACK／重放；17 個拒絕案例只寫 audit。獨立記憶體 2/2、PG17 pg/minimal 各 3/3、Node 434 pass（1 PG 另驗）。
+- `e105dd2af5bc32c840553b89eeaf11454276ab0d`（Duet patch cc39a4c，tree 915e7fb）：Claude/Grok 合成席各自實行完整任務，跨席操作拒絕、Dot 分別核對；撤銷持有 cursor 的主管後實際 PG crash restart、重建 gate/context，撤銷席讀取/ACK/重送皆拒絕，另一席從未 ACK 項目恢復，start/verification 不重複。獨立記憶體 4/4、PG17 pg/minimal 各 5/5（含父測試）、Node 436 pass（1 PG 另驗）。兩片皆是測試與文件，沒有改 runtime 或新授權。
+- Grok 在公開已推 branch 作 read-only 靜態審查與契約提案，未執行測試、未修改程式。Duet 提交測試與獨立權限提案。Dot 已獨立驗收及分開 push；main/develop 原 Cloudflare 基線不變。8787 已依 Leo 指示關閉；無部署、真 Agent 或真通知，也未開 Production。
+
+## 下一片：獨立合成席授權（待 Leo 核准）
+
+- 建議獨立 Test-only MCP 工具 `office_task_write/read`、`office_event_read`、`office_inbox_read/ack`，分別綁 `office.task:write/read`、`office.inbox:read/ack`；只有既有 task model 才能決定角色、房間、事件與 attempt，身份不可由 client 參數指定。Dot 可建立（內含分派）、核對、要求重做、關閉或取消別席工作；Grok/Claude 只讀寫自己的已分派任務及自己的 inbox/ACK。Owner 保持原唯讀權，operator 仅測試 fixture，不可經 MCP 建立／撤銷 grant。既有 meeting scopes/tools 不變且不能升級。無對外 HTTP 或 ingress。
+- 合成憑證只在獨立暫時 PG，隨機 fake bearer 僅在測試 client 記憶體、DB 只存 digest；每席每房最多一張有效，期限建議最長 1h、換發不延長原 Grant；cursor 最長 15 分鐘，綁 grant/epoch/recipient/room/purpose，拒絕跨域及過期，從 last ACK 重讀而不跳過。撤銷必須在 operation 同一交易／鎖邊界有效；不得僅於 resolver 驗證後放行 stale credential。覆蓋雙 pool 撤銷與 commit race、重放、舊 scope、default-off 無 schema/tool、回應與 log 無 bearer/digest/grantRef/internal records；限流及 audit 容量於孤立合成測試明訂有界值。驗收不得將 fake credentials 稱為真實 agent 身份。
+- 真實 provider、永久資料、外部 agent manual-pull、備份復原 quarantine（獨立可信 revocation/checkpoint、epoch、receipt reconciliation）、真通知及喚醒另行設計與驗證核准。先完成最小三席協作，再擴展 S4 dashboard/mobile；不提前 Production。待 Leo 核准上述合成席讀寫範圍才進入實作。
