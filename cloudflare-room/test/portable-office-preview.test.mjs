@@ -5,7 +5,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { createRoomStoragePort } from "../src/office-room-storage-port.mjs";
 import { createMemoryTransactionFixture } from "../src/office-task-model.mjs";
-import { createPortableOfficePreview } from "../src/portable-office-preview.mjs";
+import { createPortableOfficePreview, createPortableOfficeSnapshot } from "../src/portable-office-preview.mjs";
 import { exerciseOfficePreview, previewTestAssets } from "./support/office-preview-scenario.mjs";
 
 test("preview is off by default", async () => {
@@ -123,7 +123,8 @@ for (const failure of ["none", "initialization", "update"]) {
     function node() {
       return { textContent: "", addEventListener(type, callback) { this[type] = callback; },
         set innerHTML(_value) { assert.fail("Unexpected HTML insertion"); },
-        setAttribute() {}, replaceChildren(...children) { this.children = children; } };
+        setAttribute() {}, append(...children) { (this.children ??= []).push(...children); },
+        replaceChildren(...children) { this.children = children; } };
     }
     const get = id => {
       if (!nodes.has(id)) nodes.set(id, node());
@@ -148,18 +149,34 @@ for (const failure of ["none", "initialization", "update"]) {
         assert.equal(options.credentials, "same-origin");
         return { ok: available, json: async () => ({ available: true,
           checkedAt: "2030-01-01T00:00:00.000Z", instance: hostile,
-          meeting: { open: true, phase: "review", counts: { proposal: 3, review: 1, revision: 0 }, seats: {} }, task: null }) };
+          meeting: { open: true, phase: "review", counts: { proposal: 3, review: 1, revision: 0 }, seats: {} }, task: null,
+          quota: [{ seat: "dot", billing: "subscription", workspace: "personal", windows: [{ label: "five_hour", readings: [
+            { source: "lead_self_report", state: "stale", remaining: 40, unit: "percent", observedAt: "2030-01-01T00:00:00Z",
+              resetsAt: "2030-01-01T02:00:00Z", staleAfter: "2030-01-01T01:00:00Z", resetKind: "rolling" },
+          ] }, { label: null, readings: [] }] }] }) };
       },
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(reads, 1);
     if (failure === "none") assert.equal(phases.at(-1), "review");
     assert.match(get("instance").textContent, /<img src=x/);
+    assert.equal(get("quota").children[0].children[1].textContent, "5 小時");
     get("en").click();
     assert.equal(get("badge").textContent, "Docker Test · Synthetic data");
     assert.equal(get("phase").textContent, "Review");
+    const cards = get("quota").children;
+    assert.deepEqual(Array.from(cards, card => card.children[0].textContent),
+      ["Dot · Subscription · Personal test", "Claude Duet", "Grok Bot"]);
+    assert.equal(cards[2].children[1].textContent, "Unknown");
+    assert.equal(cards[0].children[1].textContent, "5-hour");
+    assert.equal(cards[0].children[3].textContent, "Window 2");
+    const quotaLabels = get("quota").children[0].children[2].children.map(node => node.textContent);
+    assert.ok(quotaLabels.includes("Stale"));
+    assert.ok(quotaLabels.includes("Synthetic self-report"));
     expiry();
     assert.equal(get("phase").textContent, "Unknown");
+    assert.deepEqual(Array.from(get("quota").children, card => card.children.map(node => node.textContent)),
+      [["Dot", "Unknown"], ["Claude Duet", "Unknown"], ["Grok Bot", "Unknown"]]);
     await get("refresh").click();
     assert.equal(get("phase").textContent, "Review");
     available = false;
@@ -170,3 +187,46 @@ for (const failure of ["none", "initialization", "update"]) {
     if (failure === "none") assert.equal(phases.at(-1), null);
   });
 }
+
+test("bound quota failure clears quota only and rejects mixed workspace configuration", async () => {
+  const scope = { environment: "test", officeId: "office-syn-a", roomId: "room-syn-a" };
+  const binding = { ...scope, workspace: "personal", accountId: "account-syn-a", seat: "dot", billing: "subscription",
+    poolId: "pool-syn-a", connectionId: "connection-syn-a", provider: "provider-syn-a" };
+  let quotaDown = false, reads = 0;
+  const pool = { async connect() { return {
+    async query(_sql, params) {
+      reads++;
+      assert.ok(params.includes("personal") && params.includes("account-syn-a"));
+      if (quotaDown) throw new Error("Synthetic quota database unavailable");
+      return { rows: [{ window_id: "private-window", source_kind: "official", reading: JSON.stringify({
+        readingId: "private-reading", unit: "percent", limit: 100, remaining: 20, observedAt: "2030-01-01T04:00:00Z",
+        staleAfter: null, resetKind: "none", resetsAt: null,
+      }) }] };
+    },
+    release() {},
+  }; } };
+  const quota = { workspace: "personal", pool, now: () => "2030-01-01T04:30:00Z", resolveContext: () => binding,
+    cards: [{ scope: binding, context: {}, windowLabels: { "private-window": "weekly" } }] };
+  const options = { enabled: true, scope, quota, meetingId: "fixed-meeting", taskId: "t", operatorGrantRef: "grant-syn-preview",
+    now: () => 1000, openStore: () => ({ transaction: work => work({ get: key => key.startsWith("grant")
+      ? { kind: "operator", seat: null, revoked: false, expiresAt: 2000 } : undefined }) }),
+    meeting: { operate: () => ({ id: "fixed-meeting", open: true, phase: "proposal", counts: { proposal: 0, review: 0, revision: 0 }, grants: {} }) },
+  };
+  assert.throws(() => createPortableOfficeSnapshot({ ...options, quota: { ...quota, workspace: "company" } }), /unavailable/);
+  const snapshot = createPortableOfficeSnapshot(options);
+  assert.deepEqual(await snapshot.read({ ...scope, kind: "agent" }), { available: false });
+  assert.equal(reads, 0);
+  const viewer = { ...scope, kind: "operator" };
+  const initial = await snapshot.read(viewer);
+  assert.equal(initial.quota[0].windows[0].label, "weekly");
+  assert.equal(initial.quota[0].windows[0].readings[0].remaining, 20);
+  assert.throws(() => createPortableOfficeSnapshot({ ...options, quota: { ...quota,
+    cards: [{ ...quota.cards[0], windowLabels: { "private-window": "<img>" } }],
+  } }), /unavailable/);
+  assert.doesNotMatch(JSON.stringify(initial), /private-(?:window|reading)|account-syn/);
+  quotaDown = true;
+  const degraded = await snapshot.read(viewer);
+  assert.deepEqual(degraded, { ...initial, quota: [{ seat: "dot", billing: "subscription", workspace: "personal", windows: [] }] });
+  quotaDown = false;
+  assert.deepEqual(await snapshot.read(viewer), initial);
+});

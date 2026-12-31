@@ -46,3 +46,10 @@ OFFICE_PREVIEW_TEST_SCENE=/tmp/scene.svg ROOM_PG_BIN=/usr/lib/postgresql/17/bin 
 ```
 
 若帶入原圖，可在上述指令加上 `OFFICE_PREVIEW_TEST_DOT_PNG=/tmp/dot.png`。兩個 fixture 路徑只由測試 harness 讀取，服務只接收受信任的 `sceneSvg` 字串與可選的 `dotPng` bytes。嵌入的 inline SVG 必須來自家機既有產生器。PNG 需符合 magic、IHDR 及 2 MiB 限制，僅在固定同源 `/avatars/dot.png` 提供。省略圖片時顯示原 SVG 內的向量 Dot，且不請求 PNG。省略場景檔時，家機模式仍會呼叫既有 Python 產生器。
+
+
+## 合成額度卡片
+
+呼叫端可選擇注入 `quota`，預設無額度來源。每個預覽只接受一種工作區（公司合成或個人合成），最多九張固定卡片，同一座席和計費種類只配置一個池。每張卡透過既有 PG view 驗證伺服器所持的不透明 context 與完整範圍。瀏覽器無法指定 provider、帳號、scope 或時間窗。只回傳觀測餘額、來源種類、量測與重置時間、時效、座席和計費種類。未綁定的 Dot、Claude Duet 或 Grok Bot 仍各顯示一張未知卡，沒有預設工作區、計費種類或數值。每張已設定的卡可提供最多八個私有時間窗 ID 的 `windowLabels` 對照，只接受 `five_hour`、`daily`、`weekly` 和 `monthly`。未指定的時間窗依序編號。回應中沒有原始 ID 或來源備註。值是觀測證據，過期值仍標為已過期。
+
+額度支線只等待有限時間，每張卡同時最多一個讀取。無資料、授權拒絕、逾時或 quota 表不可用時，額度卡顯示未知，會議與任務仍可讀回。PG 測試透過既有入庫介面建立不同帳號與來源的合成讀數，再暫時移走 quota 表驗證局部失效，同一 listener 的會議和任務應正常。獨立 PG runner 另需 `schema/office-quota-postgres.sql`、`src/office-quota-pg.mjs` 與 `src/office-quota-model.mjs`。現有 runtime 和 Docker 配置維持原接線，尚未啟用額度。

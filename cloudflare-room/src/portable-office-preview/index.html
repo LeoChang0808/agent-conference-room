@@ -36,6 +36,10 @@
   .avatar-bubble .scene-status { fill: #9ba7ac; }
   .cards { align-items: stretch; }
   .card { flex: 1 1 17rem; background: #fffaf3; border: 1px solid #d9d0c0; border-radius: .65rem; padding: 1rem; }
+  .quota { margin-top: 1rem; }
+  .quota .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+  .quota h3, .quota h4 { margin: .5rem 0; }
+  .quota dd { overflow-wrap: anywhere; }
   .muted { color: #4d5b64; }
   dl { display: grid; grid-template-columns: minmax(5rem, 1fr) 1fr; gap: .35rem; margin-bottom: 0; }
   dd { margin: 0; }
@@ -67,6 +71,10 @@
     <dl id="task"></dl>
   </section>
 </div>
+<section class="quota" aria-labelledby="quota-heading">
+  <h2 id="quota-heading">合成額度讀數</h2>
+  <div id="quota" class="cards"></div>
+</section>
 <p id="boundary" class="muted">真實 Agent 連線與額度未知。動畫只示意合成會議階段。</p>
 </main>
 </body>

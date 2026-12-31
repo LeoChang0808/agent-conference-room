@@ -14,6 +14,7 @@ const ASSET_LIMIT = 2 * 1024 * 1024;
 const DOT_PNG = "/avatars/dot.png";
 const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const UNKNOWN = Object.freeze({ available: false });
+const QUOTA_WINDOW_LABELS = ["five_hour", "daily", "weekly", "monthly"];
 const SEAT_RANK = ["not_requested", "revoked", "expired", "pending", "approved"];
 const MEETING_TTL_MS = 12 * 60 * 60 * 1000; // Matches the synthetic meeting grant window.
 const visible = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
@@ -64,8 +65,56 @@ async function notification(tx, task, scope) {
   return "ready";
 }
 
+// Load the optional repository only when a caller explicitly wires quota.
+function quotaReaders(quota, fixed) {
+  if (quota === undefined) return [];
+  const { workspace, pool, resolveContext, now, cards } = quota;
+  check(["personal", "company"].includes(workspace) && typeof pool?.connect === "function" &&
+    typeof resolveContext === "function" && typeof now === "function" &&
+    Array.isArray(cards) && cards.length <= 9);
+  const keys = new Set();
+  return Array.from(cards, ({ scope, context, windowLabels = {} }) => {
+    check(scope?.environment === fixed.environment && scope.officeId === fixed.officeId &&
+      scope.workspace === workspace && SEATS.includes(scope.seat) && ["subscription", "api", "dot"].includes(scope.billing));
+    const key = scope.seat + ":" + scope.billing;
+    check(!keys.has(key));
+    keys.add(key);
+    check(windowLabels !== null && typeof windowLabels === "object" && !Array.isArray(windowLabels));
+    const ids = Reflect.ownKeys(windowLabels);
+    check(ids.length <= 8 && ids.every(id => typeof id === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)));
+    const labels = new Map(ids.map(id => [id, windowLabels[id]]));
+    check([...labels.values()].every(label => QUOTA_WINDOW_LABELS.includes(label)));
+    const bound = { ...scope };
+    const base = { seat: bound.seat, billing: bound.billing, workspace };
+    const unknown = { ...base, windows: [] };
+    let view, pending;
+    return async budget => {
+      if (pending || budget <= 0) return unknown;
+      pending = (async () => {
+        const { createSyntheticQuotaPgView } = await import("./office-quota-pg.mjs");
+        view ??= createSyntheticQuotaPgView({ scope: bound, pool, resolveContext, now, enabled: true });
+        const data = await view.read(context);
+        if (data.status !== "read") return unknown;
+        return { ...base, windows: data.windows.map(({ windowId, readings }) => ({
+          label: labels.get(windowId) ?? null,
+          readings: readings.map(reading => ({
+            state: reading.state, exhausted: reading.exhausted, unit: reading.unit, remaining: reading.remaining,
+            source: reading.source.kind, observedAt: reading.observedAt, staleAfter: reading.staleAfter,
+            resetsAt: reading.resetsAt, resetKind: reading.resetKind,
+          })),
+        })) };
+      })().catch(() => unknown).finally(() => { pending = undefined; });
+      let timer;
+      try {
+        return await Promise.race([pending, new Promise(resolve => { timer = setTimeout(() => resolve(unknown), Math.min(500, budget)); })]);
+      } finally { clearTimeout(timer); }
+    };
+  });
+}
+
 export function createPortableOfficeSnapshot({
-  scope, openStore, meeting, meetingContext, meetingId, taskId, operatorGrantRef, now = Date.now, enabled = false,
+  scope, openStore, meeting, meetingContext, meetingId, taskId, operatorGrantRef, quota, now = Date.now, enabled = false,
 } = {}) {
   check(scope?.environment === "test" && /^office-syn-[A-Za-z0-9._-]+$/.test(scope.officeId) &&
     /^room-syn-[A-Za-z0-9._-]+$/.test(scope.roomId) && visible(taskId) &&
@@ -73,10 +122,12 @@ export function createPortableOfficeSnapshot({
     typeof now === "function" && typeof openStore === "function");
   const fixed = Object.freeze({ environment: scope.environment, officeId: scope.officeId, roomId: scope.roomId });
   const store = openStore({ ...fixed, enabled });
+  const readQuota = enabled === true ? quotaReaders(quota, fixed) : [];
   return Object.freeze({
     async read(viewer) {
       if (enabled !== true || viewer?.kind !== "operator" ||
           !Object.entries(fixed).every(([key, value]) => viewer[key] === value)) return UNKNOWN;
+      const quotaDeadline = performance.now() + 1000;
       try {
         const task = await store.transaction(async tx => {
           const grant = await tx.get("grant:" + operatorGrantRef);
@@ -86,8 +137,11 @@ export function createPortableOfficeSnapshot({
           return { state: current.state, criteria: current.acceptance.length,
             notification: await notification(tx, current, fixed) };
         });
-        const status = await meeting.operate(meetingContext, "status", { roomId: meetingId });
-        return { available: true, meeting: meetingSnapshot(status, meetingId, now()), task };
+        const [status, quota] = await Promise.all([
+          meeting.operate(meetingContext, "status", { roomId: meetingId }),
+          Promise.all(readQuota.map(read => read(quotaDeadline - performance.now()))),
+        ]);
+        return { available: true, meeting: meetingSnapshot(status, meetingId, now()), task, quota };
       } catch {
         return UNKNOWN;
       }

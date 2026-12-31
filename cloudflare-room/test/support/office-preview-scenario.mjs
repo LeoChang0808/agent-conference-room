@@ -19,7 +19,7 @@ export async function previewTestAssets() {
   };
 }
 
-export async function exerciseOfficePreview(t, openStore, duringOutage) {
+export async function exerciseOfficePreview(t, openStore, duringOutage, quotaFixture) {
   const scope = { environment: "test", officeId: "office-syn-a", roomId: "room-syn-a" };
   const now = () => 1000;
   const options = { ...scope, enabled: true, openStore, now };
@@ -39,7 +39,7 @@ export async function exerciseOfficePreview(t, openStore, duringOutage) {
     grants[seat ?? "operator"] = await task.putGrant({ seat, grantRef, kind: seat === null ? "operator" : "agent", expiresAt: 60000 });
   }
   const projection = createPortableOfficeSnapshot({ ...options, scope, meeting, meetingContext: context,
-    meetingId: roomId, taskId: "t", operatorGrantRef: grants.operator.grantRef });
+    meetingId: roomId, taskId: "t", operatorGrantRef: grants.operator.grantRef, quota: quotaFixture?.config });
   const cookies = new Map([["fixture=viewer", viewer], ["fixture=other", { ...viewer, roomId: "room-syn-b" }],
     ["fixture=production", { ...viewer, environment: "production" }], ["fixture=other-office", { ...viewer, officeId: "office-syn-b" }],
     ["fixture=agent", { ...viewer, kind: "agent" }]]);
@@ -133,9 +133,9 @@ export async function exerciseOfficePreview(t, openStore, duringOutage) {
     const body = await response.json();
     assert.ok(Number.isFinite(Date.parse(body.checkedAt)));
     assert.match(body.instance, /^local-[a-f0-9]{8}$/);
-    assert.deepEqual(Object.keys(body).sort(), ["available", "checkedAt", "instance", "meeting", "task"]);
+    assert.deepEqual(Object.keys(body).sort(), ["available", "checkedAt", "instance", "meeting", "quota", "task"]);
     const raw = JSON.stringify(body);
-    for (const privateValue of [hostile, "grant-syn-", "fixture=viewer", roomId, "openStore", "previousRounds"]) {
+    for (const privateValue of [hostile, "grant-syn-", "fixture=viewer", roomId, "openStore", "previousRounds", "account-syn-", "connection-syn-", "provider-syn-", "pool-syn-", "reading-private", "window-private"]) {
       assert.equal(raw.includes(privateValue), false);
     }
     return body;
@@ -143,6 +143,8 @@ export async function exerciseOfficePreview(t, openStore, duringOutage) {
   const first = await current();
   assert.deepEqual(first.meeting.counts, { proposal: 0, review: 0, revision: 0 });
   assert.equal(first.task, null);
+  if (quotaFixture) quotaFixture.check(first.quota);
+  else assert.deepEqual(first.quota, []);
 
   const agents = [];
   await Promise.all(SEATS.map(async (seat, i) => {
@@ -174,6 +176,13 @@ export async function exerciseOfficePreview(t, openStore, duringOutage) {
   await createDotExecutionGate(worker).prepare();
   assert.equal((await current()).task.notification, "ready");
 
+  if (quotaFixture) await quotaFixture.duringOutage(async () => {
+    const snapshot = await current();
+    assert.deepEqual(snapshot.meeting.counts, { proposal: 3, review: 3, revision: 3 });
+    assert.equal(snapshot.task.notification, "ready");
+    assert.ok(snapshot.quota.length > 0 && snapshot.quota.every(card => card.windows.length === 0));
+  });
+
   await duringOutage(async () => {
     const failed = await read("viewer");
     assert.equal(failed.status, 503);
@@ -183,6 +192,7 @@ export async function exerciseOfficePreview(t, openStore, duringOutage) {
   assert.equal(recovered.instance, first.instance);
   assert.deepEqual(recovered.meeting.counts, { proposal: 3, review: 3, revision: 3 });
   assert.equal(recovered.task.notification, "ready");
+  quotaFixture?.check(recovered.quota);
 
   await task.revokeGrant({ grantRef: grants.operator.grantRef });
   const revoked = await read("viewer");
