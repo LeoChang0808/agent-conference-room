@@ -27,3 +27,11 @@
 !cloudflare-room/test/contracts/room-recovery-cases.mjs
 !cloudflare-room/test/office-room-recovery-pg.integration.mjs
 !cloudflare-room/test/office-room-recovery.test.mjs
+!cloudflare-room/src/office-room-worker.mjs
+!cloudflare-room/test/contracts/room-worker-cases.mjs
+!cloudflare-room/test/office-room-worker-pg.integration.mjs
+!cloudflare-room/test/office-room-worker.test.mjs
+!cloudflare-room/src/portable-api-server.mjs
+!cloudflare-room/src/portable-api-pg-readiness.mjs
+!cloudflare-room/test/portable-api-pg.integration.mjs
+!cloudflare-room/test/portable-api-server.test.mjs

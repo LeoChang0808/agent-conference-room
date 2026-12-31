@@ -9,9 +9,9 @@ docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm -
 docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never minimal
 ```
 
-每個服務依序執行 room storage、task service、outbox 與 recovery 四份整合測試。每份測試各自建立暫時的 PostgreSQL 叢集和合成資料庫，透過容器內私有 Unix socket 連線。每個服務預期通過 62 個測試並以退出碼 0 結束，其中 room storage 20 個，task service 9 個，outbox 19 個，recovery 14 個，均含父測試。`pg` 使用 node-postgres，`minimal` 使用 repo 內的測試 client。`contract` profile 需明確選取服務才會執行。容器以 UID/GID 999 執行，使用唯讀根檔案系統和 tmpfs。
+每個服務依序執行 room storage、task service、outbox、recovery、worker 與 PG HTTP 六份整合測試。每份測試各自建立暫時的 PostgreSQL 叢集和合成資料庫，透過容器內私有 Unix socket 連線。每個服務預期通過 82 個測試並以退出碼 0 結束，其中 room storage 20 個，task service 9 個，outbox 19 個，recovery 14 個，worker 15 個，PG HTTP 5 個，均含父測試。`pg` 使用 node-postgres，`minimal` 使用 repo 內的測試 client。`contract` profile 需明確選取服務才會執行。容器以 UID/GID 999 執行，使用唯讀根檔案系統和 tmpfs。
 
-可用同一 image 分別執行 storage 假 pool、task wiring，以及 outbox 和 recovery 記憶體測試，預期分別通過 8、3、19 和 14 個。
+可用同一 image 分別執行 storage 假 pool、task wiring，outbox、recovery 與 worker 記憶體測試，以及 loopback HTTP 測試，預期分別通過 8、3、19、14、14 和 7 個。
 
 ```sh
 docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-storage-pg.test.mjs
@@ -27,4 +27,12 @@ docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm -
 
 ```sh
 docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-recovery.test.mjs
+```
+
+```sh
+docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-worker.test.mjs
+```
+
+```sh
+docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/portable-api-server.test.mjs
 ```
