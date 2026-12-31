@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Office</title>
+<style>
+  :root { color-scheme: light; font: 16px system-ui, sans-serif; color: #233744; background: #f6f1e8; }
+  body { margin: 0; }
+  main { width: min(92%, 1080px); margin: 2rem auto; }
+  header, .actions, .cards { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+  header { justify-content: space-between; }
+  h1, h2, p { margin: .45rem 0; }
+  h1 { font-size: clamp(1.6rem, 4vw, 2.4rem); }
+  h2 { font-size: 1.15rem; }
+  .tag { color: #225b53; font-weight: 650; }
+  button { padding: .5rem .8rem; background: #fffaf1; color: inherit; border: 1px solid #a8a195; border-radius: .45rem; cursor: pointer; }
+  button[aria-pressed="true"] { background: #254f4a; color: white; }
+  .scene { position: relative; border: 1px solid #d9d0c0; border-radius: .8rem; background: #faf5ec; overflow: hidden; margin: 1rem 0; }
+  .scene > svg { display: block; width: 100%; height: auto; }
+  .agent-avatar{pointer-events:none}
+  .avatar-trigger{-webkit-tap-highlight-color:transparent}
+  .avatar-hit{fill:transparent;stroke:transparent;stroke-width:5px;vector-effect:non-scaling-stroke;pointer-events:visiblePainted;cursor:pointer}
+  .avatar-trigger:focus{outline:none}
+  .avatar-ring{fill:none;stroke:none;vector-effect:non-scaling-stroke}
+  .avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
+  .avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 13px;border:1px solid #63809a;border-radius:999px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
+  .avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-5px) rotate(45deg);width:9px;height:9px;border-bottom-right-radius:1px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
+  .avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
+  .avatar-bubble[data-tucked="true"] .avatar-bubble-body{opacity:0;transition:none}
+  .scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body{border-color:#b9e7f3;box-shadow:0 0 0 1px #b9e7f3,0 3px 9px #02091665}
+  .scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body::after{border-color:#b9e7f3}
+  .scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
+  .scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
+  @media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
+  .avatar-bubble .scene-status { fill: #9ba7ac; }
+  .cards { align-items: stretch; }
+  .card { flex: 1 1 17rem; background: #fffaf3; border: 1px solid #d9d0c0; border-radius: .65rem; padding: 1rem; }
+  .muted { color: #4d5b64; }
+  dl { display: grid; grid-template-columns: minmax(5rem, 1fr) 1fr; gap: .35rem; margin-bottom: 0; }
+  dd { margin: 0; }
+</style>
+<script src="/office_motion.js" defer></script>
+<script src="/preview.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+  <div><p id="badge" class="tag">Docker Test · 合成資料</p><h1 id="title">AI 辦公室</h1></div>
+  <div class="actions" role="group" aria-label="Language">
+    <button type="button" id="zh" aria-pressed="true">繁中</button>
+    <button type="button" id="en" aria-pressed="false">English</button>
+    <button type="button" id="refresh">重新讀取</button>
+  </div>
+</header>
+<p id="instance" class="muted" role="status" aria-live="polite">無法確認狀態</p>
+<div class="scene">__OFFICE_SCENE__<div class="avatar-bubble" aria-hidden="true"><div class="avatar-bubble-body"><svg width="8" height="8" viewBox="0 0 8 8"><circle class="scene-status" data-state="waiting" cx="4" cy="4" r="4"/></svg><span></span></div></div></div>
+<div class="cards">
+  <section class="card">
+    <h2 id="meeting-heading">會議進度</h2>
+    <p id="phase">未知</p>
+    <dl id="rounds"></dl>
+    <dl id="seats"></dl>
+  </section>
+  <section class="card">
+    <h2 id="task-heading">任務與通知</h2>
+    <dl id="task"></dl>
+  </section>
+</div>
+<p id="boundary" class="muted">真實 Agent 連線與額度未知。動畫只示意合成會議階段。</p>
+</main>
+</body>
+</html>
