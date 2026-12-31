@@ -21,6 +21,7 @@ const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const WORKSPACE = "/api/workspace";
 const LOGOUT = "/auth/logout";
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
+const DOT_PNG = "/avatars/dot.png";
 const OFFICE_ASSETS = new Map([["/", "document"], ["/preview.js", "script"],
   ["/office_motion.js", "script"]]);
 const STATUS = { unauthenticated: 401, forbidden: 403 };
@@ -182,7 +183,7 @@ function sameOriginNavigation(headers) {
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
-  googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0 } = {}) {
+  googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -208,6 +209,10 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       ownerSnapshot.scope.officeId !== scope?.officeId || ownerSnapshot.scope.roomId !== scope?.roomId)) {
     throw new TypeError("An owner snapshot reader for the fixed test scope is required");
   }
+  // A mounted portrait is shown only to the owner the snapshot reader accepts.
+  if (officeOn && dotPng !== undefined && !snapshotOn) {
+    throw new TypeError("A mounted portrait needs the owner snapshot reader");
+  }
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
       typeof logouter?.logout !== "function")) {
@@ -225,7 +230,9 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   // The only two spellings that name this server's room.
   const exact = [WORKSPACE, `${WORKSPACE}?${new URLSearchParams({ officeId, roomId })}`];
 
-  let origin, starting, closing, officeAssets, officeCsp;
+  // Office static routes. The optional Dot portrait (trusted server bytes from a
+  // local runtime mount, absent by default) adds exactly one fixed image route.
+  let origin, starting, closing, officeAssets, officeCsp, officeRoutes = OFFICE_ASSETS;
 
   async function handle(req, res) {
     const headers = req.headersDistinct;
@@ -234,7 +241,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
       return refuse(res, 403, "forbidden");
     }
-    const officeAsset = officeOn && OFFICE_ASSETS.get(req.url);
+    const officeAsset = officeOn && officeRoutes.get(req.url);
     const officeSnapshot = officeOn && req.url === "/snapshot";
     if (officeAsset || officeSnapshot) {
       const headersOut = { "Content-Security-Policy": officeCsp };
@@ -244,6 +251,34 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       }
       if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
         return refuse(res, 400, "invalid_request", headersOut);
+      }
+      // The optional local portrait: the same owner check as /snapshot (live
+      // session, owner role, unrevoked, mapped room), the same opaque 401 for
+      // anonymous, pending, viewer, revoked, foreign or signed-out callers.
+      if (req.url === DOT_PNG) {
+        const token = sessionToken(headers.cookie);
+        if (!token) return reply(res, 401, { available: false }, headersOut);
+        if (active >= maxActive) return reply(res, 503, { available: false }, headersOut);
+        let allowed;
+        try {
+          allowed = await withinDeadline(requestTimeoutMs, async signal => {
+            active++;
+            try {
+              const snapshot = await ownerSnapshot.read(digest(token));
+              return !signal.aborted && snapshot?.available === true;
+            } finally { active--; }
+          });
+        } catch {
+          return reply(res, 503, { available: false }, headersOut);
+        }
+        if (allowed !== true) return reply(res, 401, { available: false }, headersOut);
+        const [type, body] = officeAssets.get(DOT_PNG);
+        res.writeHead(200, {
+          ...headersOut, "Content-Type": type, "Content-Length": body.byteLength,
+          "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Resource-Policy": "same-origin", Vary: "Cookie", Connection: "close",
+        });
+        return res.end(body);
       }
       if (officeSnapshot) {
         const token = snapshotOn && sessionToken(headers.cookie);
@@ -607,8 +642,10 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       if (starting || closing) throw new Error("Server already started or closed");
       starting = (async () => {
         if (officeOn) {
-          const { loadPortableOfficeAssets, OFFICE_PREVIEW_CSP } = await import("./portable-office-preview.mjs");
-          officeAssets = await loadPortableOfficeAssets({ sceneSvg, accountLink: true, accountSnapshot: snapshotOn });
+          const { loadPortableOfficeAssets, OFFICE_PREVIEW_CSP, dotAvatar } = await import("./portable-office-preview.mjs");
+          const dot = dotAvatar(dotPng);
+          officeAssets = await loadPortableOfficeAssets({ sceneSvg, dot, accountLink: true, accountSnapshot: snapshotOn });
+          if (dot) officeRoutes = new Map([...OFFICE_ASSETS, [DOT_PNG, "image"]]);
           officeCsp = OFFICE_PREVIEW_CSP;
         }
         const listening = once(server, "listening");

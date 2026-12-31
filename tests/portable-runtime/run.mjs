@@ -178,10 +178,13 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
       mcpWritten = true;
     }
     if (accountLoginEnabled) {
-      const { createAccountLoginRuntime } = await import("./account-login-runtime.mjs");
+      const { createAccountLoginRuntime, readOptionalDotPortrait } = await import("./account-login-runtime.mjs");
+      // Absent unless an operator bind-mounts a local portrait; never part of the image.
+      const dotPng = await readOptionalDotPortrait();
+      if (dotPng) console.log("synthetic_office_local_portrait_mounted");
       // The smoke stays on an ephemeral loopback port; only the explicit mode takes the fixed one.
       accountLogin = await createAccountLoginRuntime({ pool: pool(DB, 4), sceneSvg: preRenderedScene, signal: stop.signal,
-        listenPort: smokeEnabled ? 0 : ACCOUNT_LOGIN_PORT, emailLogin: emailLoginEnabled });
+        listenPort: smokeEnabled ? 0 : ACCOUNT_LOGIN_PORT, emailLogin: emailLoginEnabled, dotPng });
       accountLoginOrigin = await accountLogin.start();
       checkStopping();
       if (!smokeEnabled) {

@@ -1,81 +1,177 @@
 <!doctype html>
-<html lang="zh-Hant">
+<html lang="zh-TW">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Office</title>
+<title>AI 辦公室</title>
 <style>
-  :root { color-scheme: light; font: 16px system-ui, sans-serif; color: #233744; background: #f6f1e8; }
-  body { margin: 0; }
-  main { width: min(92%, 1080px); margin: 2rem auto; }
-  header, .actions, .cards { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
-  header { justify-content: space-between; }
-  h1, h2, p { margin: .45rem 0; }
-  h1 { font-size: clamp(1.6rem, 4vw, 2.4rem); }
-  h2 { font-size: 1.15rem; }
-  .tag { color: #225b53; font-weight: 650; }
-  button { padding: .5rem .8rem; background: #fffaf1; color: inherit; border: 1px solid #a8a195; border-radius: .45rem; cursor: pointer; }
-  button[aria-pressed="true"] { background: #254f4a; color: white; }
-  .scene { position: relative; border: 1px solid #d9d0c0; border-radius: .8rem; background: #faf5ec; overflow: hidden; margin: 1rem 0; }
-  .scene > svg { display: block; width: 100%; height: auto; }
-  .agent-avatar{pointer-events:none}
-  .avatar-trigger{-webkit-tap-highlight-color:transparent}
-  .avatar-hit{fill:transparent;stroke:transparent;stroke-width:5px;vector-effect:non-scaling-stroke;pointer-events:visiblePainted;cursor:pointer}
-  .avatar-trigger:focus{outline:none}
-  .avatar-ring{fill:none;stroke:none;vector-effect:non-scaling-stroke}
-  .avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
-  .avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 13px;border:1px solid #63809a;border-radius:999px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
-  .avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-5px) rotate(45deg);width:9px;height:9px;border-bottom-right-radius:1px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
-  .avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
-  .avatar-bubble[data-tucked="true"] .avatar-bubble-body{opacity:0;transition:none}
-  .scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body{border-color:#b9e7f3;box-shadow:0 0 0 1px #b9e7f3,0 3px 9px #02091665}
-  .scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body::after{border-color:#b9e7f3}
-  .scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
-  .scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
-  @media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
-  .avatar-bubble .scene-status { fill: #9ba7ac; }
-  .cards { align-items: stretch; }
-  .card { flex: 1 1 17rem; background: #fffaf3; border: 1px solid #d9d0c0; border-radius: .65rem; padding: 1rem; }
-  .quota { margin-top: 1rem; }
-  .quota .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
-  .quota h3, .quota h4 { margin: .5rem 0; }
-  .quota dd { overflow-wrap: anywhere; }
-  .muted { color: #4d5b64; }
-  dl { display: grid; grid-template-columns: minmax(5rem, 1fr) 1fr; gap: .35rem; margin-bottom: 0; }
-  dd { margin: 0; }
+/* Legacy approved Office scene styles, copied verbatim from the repository root
+   index.html at d87eb0e (operator-only panels left out). Keep these lines in
+   sync with that baseline; test/portable-office-legacy-scene.test.mjs checks. */
+*{box-sizing:border-box}body{margin:0;background:#eef2f6;color:#183149;font:15px system-ui,-apple-system,sans-serif}header{background:#112c44;color:white;padding:22px 4vw}h1{margin:0;font-size:25px}header p{margin:8px 0 0;color:#c6d7e5}main{max-width:1400px;margin:auto;padding:24px}section,.card{background:white;border-radius:14px;padding:20px;box-shadow:0 2px 7px #193a5414;margin-bottom:16px}h2,h3{margin:0 0 12px}label{display:block;font-weight:600;margin:10px 0 5px}textarea,input,select{width:100%;padding:9px;border:1px solid #adc0cd;border-radius:6px;font:inherit;color:inherit}textarea{min-height:105px;resize:vertical}button{background:#176488;color:white;border:0;padding:10px 13px;border-radius:6px;font-weight:600;margin:5px 4px 5px 0;cursor:pointer}button.secondary{background:#e6eef4;color:#193c54}button.warn{background:#a84c27}button:disabled{opacity:.5;cursor:wait}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.status{display:flex;gap:8px;flex-wrap:wrap}.pill{border-radius:20px;padding:6px 12px;background:#e7eef5}.active{background:#176488;color:white}.done{background:#d1eadf;color:#195d3e}.muted{font-size:13px;color:#647887}.content{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f8fa;padding:12px;border-radius:6px;max-height:340px;overflow:auto}.error{color:#a52f22;white-space:pre-wrap}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row select{flex:1}details{margin:12px 0}.badge{font-size:12px;border-radius:12px;background:#e4eff8;padding:4px 8px}@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.meeting{padding:0;overflow:hidden;border:1px solid #c8d7df;background:#fdfefe;box-shadow:0 10px 24px #18314912}
+.meeting-top{padding:20px 24px 16px;display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid #e0e9ed}
+.meeting-kicker{font-size:11px;font-weight:800;color:#568175;letter-spacing:.18em;margin-bottom:6px}
+.meeting-top h2{font-size:22px;margin:0 0 4px;color:#142f3d}.meeting-top p{margin:0}
+.live-chip{display:flex;align-items:center;gap:8px;white-space:nowrap;font-size:12px;font-weight:700;color:#296453;padding:7px 11px;background:#e2f2ea;border-radius:20px}
+.live-chip:before{content:"";width:7px;height:7px;background:#31927b;border-radius:50%}
+.meeting-main{display:grid;grid-template-columns:minmax(0,1fr) 305px;min-height:365px;background:#e7eef2}
+.room-scene{position:relative;overflow:hidden;background:radial-gradient(ellipse at 50% 42%,#f2f6f8,#d8e5ec 80%);min-width:0;display:flex;align-items:center;justify-content:center;padding:8px 12px}
+.room-scene > svg{display:block;width:100%;height:auto;max-height:495px}
+.board{padding:20px 18px;background:#fff;border-left:1px solid #dbe5eb;display:flex;flex-direction:column;gap:12px}
+.board-title{display:flex;align-items:center;justify-content:space-between;color:#425b69;font-size:12px;font-weight:800;letter-spacing:.12em}
+.board-stage{font-weight:800;font-size:18px;color:#203f4a;line-height:1.3;overflow-wrap:anywhere}
+.board-topic{color:#5c7583;font-size:13px;line-height:1.45;overflow-wrap:anywhere;max-height:4.4em;overflow:hidden}
+.board-progress{height:7px;background:#e7edf0;border-radius:7px;overflow:hidden}.board-progress div{height:100%;background:linear-gradient(90deg,#238c73,#579cbe);width:0;transition:width .25s}
+.board-count{font-size:12px;color:#627983;text-align:right}
+.seat{display:grid;grid-template-columns:9px 1fr auto;align-items:center;column-gap:8px;padding:11px 9px;background:#f4f7f8;border-radius:8px}
+.seat i{width:9px;height:9px;border-radius:3px}.seat b{font-size:14px;color:#183b48}.seat small{font-size:12px;color:#59727d}.seat .seat-state{grid-column:2/4;margin-top:4px;color:#59727d;font-size:12px}
+.seat[data-state="submitted"]{background:#e5f2eb}.seat[data-state="working"]{background:#fff2d9}.seat[data-state="closed"]{background:#e4ecef}
+.seat[data-state="working"] i{animation:working-glow 1.2s infinite alternate}@keyframes working-glow{from{opacity:1}to{opacity:.3}}
+.scene-status[data-state="submitted"]{fill:#2e9878}.scene-status[data-state="working"]{fill:#e1a03e;animation:working-glow 1.2s infinite alternate}.scene-status[data-state="waiting"]{fill:#a6bcc7}.scene-status[data-state="closed"]{fill:#8096a1}
+.meeting-mode{display:flex;gap:5px;flex-wrap:wrap;align-items:center;justify-content:flex-end}.meeting-mode button[aria-pressed="true"]{background:#176488;color:#fff}.seat[data-state="approved"]{background:#e2edf4}.seat[data-state="pending"]{background:#fff2d9}.scene-status[data-state="approved"]{fill:#527eab}.scene-status[data-state="pending"]{fill:#bd8c42}.scene-status[data-state="unknown"]{fill:#9ba7ac}.live-chip[data-source="cloud"]:before{background:#527eab}.live-chip[data-source="unavailable"]:before{background:#929da3}.meeting-footer{padding:11px 20px;background:#f6fafb;border-top:1px solid #dce8ec;display:flex;gap:14px;align-items:center;flex-wrap:wrap;justify-content:space-between;color:#59717d;font-size:12px}
+@media(max-width:980px){.meeting-main{grid-template-columns:1fr}.board{border-left:0;border-top:1px solid #dbe5eb;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.board-title,.board-stage,.board-topic,.board-progress,.board-count{grid-column:1/-1}.room-scene > svg{max-height:390px}}@media(max-width:570px){main{padding:12px}.meeting-top{padding:15px;align-items:flex-start}.meeting-top h2{font-size:18px}.live-chip{font-size:10px;padding:5px 8px}.board{grid-template-columns:1fr;padding:12px}.room-scene{padding:4px}.meeting-footer{padding:10px 13px}}
+@media(prefers-reduced-motion:reduce){.scene-status,.seat[data-state="working"] i{animation:none!important}.board-progress div{transition:none}}
+/* Detailed room / dark studio visual system */
+:root{color-scheme:dark}
+body{background:#091727;color:#e0e8f0}
+header{background:linear-gradient(100deg,#071626,#172c42);padding:19px max(24px,4vw);border-bottom:1px solid #2b435d}
+header h1{font-size:24px;letter-spacing:.01em;color:#f3f6fb}header p{color:#9cb5c9;font-size:13px}
+main{max-width:1680px;padding:20px max(16px,2.1vw) 34px}
+section,.card{background:#122237;color:#e2eaf2;border:1px solid #293c53;box-shadow:0 8px 25px #00000024}
+h2,h3{color:#e9f1f8}.muted,.connect-label,.connect-notice{color:#a7b8ca}
+input,textarea,select{background:#0b192b;color:#e1eaf4;border-color:#40566e}
+input::placeholder,textarea::placeholder{color:#748ba2}
+button{background:#236f91;color:#eaf7ff}button.secondary{background:#1c3249;border:1px solid #405b74;color:#ccdeef}button.warn{background:#7c5136;color:#fff0dc}
+.content{background:#0c1c2c;color:#dce8f3;border:1px solid #26394f}.error{color:#fbb79c}.badge,.pill{background:#263b52;color:#c5d7e5}.pill.active{background:#287c98;color:white}.pill.done{background:#244e45;color:#a9e4cb}
+.meeting{border-radius:15px;border:1px solid #344960;background:#102135;box-shadow:0 14px 36px #01071081;overflow:hidden}
+.meeting-top{padding:17px 21px;border-bottom:1px solid #28435b;background:linear-gradient(115deg,#132941,#102235)}
+.meeting-kicker{color:#8ebbbf;font-size:10px;letter-spacing:.24em}.meeting-top h2{font-size:23px;color:#eef5fb}.meeting-top p{color:#b2c1d0}
+.meeting-mode button[aria-pressed="true"]{background:#2a6883;border-color:#4793a3;color:#f1fcff}
+.live-chip{background:#1a3449;color:#afc9de;border:1px solid #35536c;padding:6px 10px}.live-chip:before{background:#8ba5ba}
+.meeting-main{grid-template-columns:minmax(0,1fr) 286px;min-height:unset;background:#0b192c}
+.room-scene{padding:0;background:#071525;min-width:0;align-items:center}
+.room-scene > svg{width:100%;height:auto;max-height:760px;display:block}
+.board{padding:23px 17px;gap:15px;background:linear-gradient(150deg,#172f46,#132337 72%);border-left:1px solid #2c465c;justify-content:center}
+.board-title{color:#9cb5cd;letter-spacing:.16em}
+.board-stage{font-size:23px;color:#e5f2fa}.board-topic{color:#9eb6c9;font-size:13px}
+.board-progress{background:#294057;height:8px}.board-progress div{background:linear-gradient(90deg,#c88099,#dcab82,#71b6bf)}
+.board-count{color:#b7c9d7;font-variant-numeric:tabular-nums}
+.seat{padding:14px 10px;background:#1b3046;border:1px solid #36516b;grid-template-columns:8px minmax(0,1fr) auto}
+.seat b{color:#e8f1f9;font-size:13px}.seat small,.seat .seat-state{color:#a9bfd1}.seat .seat-state{line-height:1.4}
+.seat[data-state="approved"]{background:#203c52;border-color:#5489a4}.seat[data-state="pending"]{background:#413a30;border-color:#9f7f47}.seat[data-state="submitted"]{background:#213e3c;border-color:#558d7f}.seat[data-state="working"]{background:#483d30;border-color:#d4ab64}.seat[data-state="closed"]{background:#263746}
+.scene-status[data-state="revoked"],.scene-status[data-state="expired"],.scene-status[data-state="not_requested"]{fill:#788c9e}
+.native-avatar{width:32px;height:32px;flex:none;vertical-align:middle;filter:drop-shadow(0 2px 3px #0207116b)}
+.seat-name,.connection-name{display:flex;align-items:center;gap:8px}
+.connection-name .native-avatar{width:44px;height:44px}
+.meeting-footer{background:#102034;border-color:#2f465c;color:#9fb6c9}
+@media(max-width:1100px){.meeting-main{grid-template-columns:minmax(0,1fr) 260px}.seat-name{gap:5px}.seat-name .native-avatar{width:26px;height:26px}.seat small{font-size:11px}}
+@media(max-width:860px){.meeting-main{grid-template-columns:1fr}.board{border-left:0;border-top:1px solid #344960;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:15px}.room-scene > svg{max-height:unset}.board-title,.board-stage,.board-topic,.board-progress,.board-count{grid-column:1/-1}.seat small{display:none}.seat{grid-template-columns:8px minmax(0,1fr)}.seat-name .native-avatar{width:25px;height:25px}}
+@media(max-width:570px){header{padding:16px 18px}header h1{font-size:20px;line-height:1.28}.meeting-top{flex-direction:column;align-items:flex-start}.meeting-mode{justify-content:start}.board{grid-template-columns:1fr}.seat small{display:block}.seat{grid-template-columns:8px minmax(0,1fr) auto}.connect-head{flex-wrap:wrap}}
+[hidden]{display:none!important}
+/* Original portrait-only characters. Phase motion is symbolic, not presence. */
+.agent-avatar{pointer-events:none}
+.agent-avatar .avatar-seat-shift,.agent-avatar .avatar-scale,.agent-avatar .avatar-lean{transform-origin:0 0;transition:transform .31s cubic-bezier(.22,.7,.3,1)}
+.agent-avatar[data-location="desk"] .avatar-seat-shift,.agent-avatar[data-location="conference"] .avatar-seat-shift,.agent-avatar[data-location="lounge"] .avatar-seat-shift{transform:translateY(-14px)}
+.agent-avatar[data-location="conference"] .avatar-scale,.agent-avatar[data-location="lounge"] .avatar-scale{transform:scale(.86)}
+.agent-avatar[data-motion="walking"][data-facing="left"] .avatar-lean{transform:rotate(-7deg)}
+.agent-avatar[data-motion="walking"][data-facing="right"] .avatar-lean{transform:rotate(7deg)}
+.avatar-trigger{-webkit-tap-highlight-color:transparent}
+.avatar-hit{fill:transparent;stroke:transparent;stroke-width:5px;vector-effect:non-scaling-stroke;pointer-events:visiblePainted;cursor:pointer}
+.avatar-trigger:focus{outline:none}
+.avatar-ring{fill:none;stroke:none;vector-effect:non-scaling-stroke}
+.avatar-bubble{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
+.avatar-bubble-body{position:relative;display:flex;align-items:center;gap:6px;padding:5px 13px;border:1px solid #63809a;border-radius:999px;background:#102135;color:#f1f6fc;box-shadow:0 3px 9px #02091665;font-size:12px;font-weight:650;line-height:1.2;white-space:nowrap;opacity:0;transform:translateY(4px);transition:opacity 150ms ease,transform 150ms ease}
+.avatar-bubble-body::after{content:"";position:absolute;top:100%;left:var(--bubble-tail,50%);transform:translate(-50%,-5px) rotate(45deg);width:9px;height:9px;border-bottom-right-radius:1px;border-right:1px solid #63809a;border-bottom:1px solid #63809a;background:#102135}
+.avatar-bubble[data-open="true"] .avatar-bubble-body{opacity:1;transform:none}
+.avatar-bubble[data-tucked="true"] .avatar-bubble-body{opacity:0;transition:none}
+/* Keyboard focus is marked on the name bubble, never around the portrait. */
+.room-scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body{border-color:#b9e7f3;box-shadow:0 0 0 1px #b9e7f3,0 3px 9px #02091665}
+.room-scene:has(.avatar-trigger[aria-expanded="true"]:focus-visible) .avatar-bubble-body::after{border-color:#b9e7f3}
+.room-scene:has(>[data-office-reduced="true"]) .avatar-bubble-body{transition:none}
+.room-scene:has(>[data-office-reduced="true"]) .avatar-bubble .scene-status{animation:none}
+@media(prefers-reduced-motion:reduce){.avatar-bubble-body{transition:none}}
+.agent-avatar .avatar-ground-shadow{transition:opacity .25s ease,rx .25s ease}
+.agent-avatar[data-motion="walking"] .avatar-ground-shadow{rx:17;opacity:.32;animation:shadowStep 1s ease-in-out infinite}
+.agent-avatar .avatar-body-bob{transform-origin:0 -12px;animation:avatarIdle 3.4s ease-in-out infinite;animation-delay:var(--avatar-delay)}
+.agent-avatar[data-behavior="desk"] .avatar-body-bob{animation:avatarDesk 3.3s ease-in-out infinite;animation-delay:var(--avatar-delay)}
+.agent-avatar[data-behavior="discussion"] .avatar-body-bob{animation:avatarTalk 3.1s ease-in-out infinite;animation-delay:var(--avatar-delay)}
+.agent-avatar .avatar-eye-open,.agent-avatar .grok-open-eyes,.agent-avatar .duet-open-loop{opacity:1;animation:eyesOpen 4.2s linear infinite;animation-delay:var(--blink-delay)}
+.agent-avatar .avatar-eye-blink{opacity:0;animation:eyesClosed 4.2s linear infinite;animation-delay:var(--blink-delay)}
+.agent-avatar .avatar-speech{opacity:0;transform-origin:14px -89px}
+.agent-avatar[data-behavior="discussion"] .avatar-speech{animation:symbolicTalk 6.6s ease-in-out infinite;animation-delay:var(--speech-delay)}
+.agent-avatar[data-motion="walking"] .avatar-body-bob{animation:glideBob 1s ease-in-out infinite}
+@keyframes avatarIdle{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-3px) scale(1.016,.985)}}
+@keyframes avatarDesk{0%,100%{transform:translateY(0)}35%{transform:translateY(-2.5px) rotate(-2deg)}70%{transform:translateY(-1px) rotate(1.5deg)}}
+@keyframes avatarTalk{0%,100%{transform:translateY(0) rotate(0)}30%{transform:translateY(-4px) rotate(3deg)}65%{transform:translateY(-1px) rotate(-2deg)}}
+@keyframes eyesOpen{0%,43%,49%,100%{opacity:1}45%,47%{opacity:0}}
+@keyframes eyesClosed{0%,43%,49%,100%{opacity:0}45%,47%{opacity:1}}
+@keyframes symbolicTalk{0%,5%,38%,100%{opacity:0;transform:translateY(2px) scale(.84)}12%,29%{opacity:.88;transform:translateY(0) scale(1)}}
+@keyframes glideBob{0%,100%{transform:translateY(-2px) scale(1)}50%{transform:translateY(-7px) scale(.985,1.02)}}
+@keyframes shadowStep{0%,100%{opacity:.36}50%{opacity:.22}}
+[data-office-reduced="true"] .agent-avatar *{animation:none!important;transition:none!important}
+[data-office-reduced="true"] .agent-avatar .avatar-eye-open{opacity:0}
+[data-office-reduced="true"] .scene-status{animation:none!important}
+[data-office-hidden="true"] .agent-avatar *,[data-office-hidden="true"] .scene-status{animation-play-state:paused!important}
+.cloud-refresh-icon{width:42px;height:42px;display:inline-flex;align-items:center;justify-content:center;padding:0;flex:none;border-radius:9px}.cloud-refresh-icon svg{display:block;flex:none;transform-origin:center}.cloud-refresh-icon:focus-visible{outline:2px solid #96d3e9;outline-offset:3px}.cloud-refresh-icon:disabled{opacity:.64;cursor:wait}.cloud-refresh-icon[aria-busy="true"] svg{animation:cloudRefreshSpin 1.25s linear infinite}@keyframes cloudRefreshSpin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.cloud-refresh-icon[aria-busy="true"] svg{animation:none}}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.nav-brand{min-width:0;flex:1}.nav-brand h1,.nav-brand p{margin-right:auto}.nav-brand p{margin-top:5px}.locale-switch{display:flex;align-items:center;gap:5px;margin-left:auto;align-self:center}.locale-switch button{padding:6px 9px;background:transparent;color:#a8c1d4;border:1px solid transparent;font-weight:650}.locale-switch button[aria-pressed="true"]{color:#edf8ff;background:#24465e;border-color:#476d87}.locale-switch button:focus-visible{outline:2px solid #96d3e9;outline-offset:2px}.locale-switch span{color:#6e8ca4}@media(max-width:570px){header{gap:9px}.nav-brand{flex:1 1 65%}.locale-switch{margin-left:0}}
+html[lang="en"] .seat{grid-template-columns:8px minmax(0,1fr)}html[lang="en"] .seat small,html[lang="en"] .seat .seat-state{grid-column:2/-1;margin-top:0}html[lang="en"] .seat small{font-size:11px}html[lang="en"] .seat-name{white-space:normal}
+.room-scene[data-awaiting-first-snapshot="true"] .agent-avatar{visibility:hidden}
+.scene-controls{position:absolute;top:16px;right:16px;z-index:3;display:flex;gap:7px}
+.scene-controls button{height:42px;margin:0;border-radius:9px;background:#172d43;border:1px solid #46627b;box-shadow:0 4px 12px #02091680}
+.scene-controls button:hover:not(:disabled){background:#24445e}
+.scene-controls button:focus-visible{outline:2px solid #96d3e9;outline-offset:3px}
+.scene-controls .office-lite{padding:0 11px;white-space:nowrap}
+.scene-controls .office-lite[aria-pressed="true"]{background:#244e61;border-color:#7bb9cc;color:#edfaff}
+.room-scene:has(> [data-office-reduced="true"]) .cloud-refresh-icon svg{animation:none}
+@media(max-width:570px){
+  /* Reserve a strip for the controls, continuing the scene's own top edge color. */
+  .room-scene{padding-top:50px;background:linear-gradient(90deg,#142638,#071525 116%)}
+  .scene-controls{top:8px;right:10px}
+  .scene-controls button{height:36px}
+  .scene-controls .cloud-refresh-icon{width:36px}
+  .scene-controls .cloud-refresh-icon svg{width:18px;height:18px}
+}
+/* Docker preview additions: synthetic labelling, Account link, read-only details. */
+.header-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-left:auto}
+.header-actions .locale-switch{margin-left:0}
+.synthetic-badge{font-size:12px;font-weight:700;color:#f1dcae;background:#3a3122;border:1px solid #8a6d3b;border-radius:20px;padding:5px 10px;white-space:nowrap}
+#account-link{color:#86c4e4;font-size:13px;font-weight:650}
+#account-link:focus-visible{outline:2px solid #96d3e9;outline-offset:2px}
+.seat-avatar{display:inline-flex;flex:none}
+.preview-details h2{font-size:18px}
+.preview-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:12px}
+.preview-cards .card{margin:0;box-shadow:none;background:#172b40;border-color:#344d66}
+.preview-cards h3{font-size:15px}.preview-cards h4{margin:.6rem 0 .3rem;font-size:13px;color:#b5dbe6}
+.preview-details dl{display:grid;grid-template-columns:minmax(5rem,1fr) 1fr;gap:.35rem;margin:0}
+.preview-details dd{margin:0;overflow-wrap:anywhere}
+.preview-details p{margin:.3rem 0}
+/* No current read: finish any walk, then show only the idle gesture. */
+.room-scene[data-snapshot="unknown"] .agent-avatar[data-behavior] .avatar-body-bob{animation:avatarIdle 3.4s ease-in-out infinite;animation-delay:var(--avatar-delay)}
+.room-scene[data-snapshot="unknown"] .agent-avatar[data-motion="walking"] .avatar-body-bob{animation:glideBob 1s ease-in-out infinite}
+.room-scene[data-snapshot="unknown"] .agent-avatar .avatar-speech{animation:none;opacity:0}
 </style>
 <script src="/office_motion.js" defer></script>
 <script src="/preview.js" defer></script>
 </head>
 <body>
-<main>
-<header>
-  <div><p id="badge" class="tag">Docker Test · 合成資料</p><h1 id="title">AI 辦公室</h1></div>
-  <div class="actions" role="group" aria-label="Language">
-    <button type="button" id="zh" aria-pressed="true">繁中</button>
-    <button type="button" id="en" aria-pressed="false">English</button>
-    <button type="button" id="refresh">重新讀取</button>
-  </div>
-</header>
-<p id="instance" class="muted" role="status" aria-live="polite">無法確認狀態</p>
-<div class="scene">__OFFICE_SCENE__<div class="avatar-bubble" aria-hidden="true"><div class="avatar-bubble-body"><svg width="8" height="8" viewBox="0 0 8 8"><circle class="scene-status" data-state="waiting" cx="4" cy="4" r="4"/></svg><span></span></div></div></div>
-<div class="cards">
-  <section class="card">
-    <h2 id="meeting-heading">會議進度</h2>
-    <p id="phase">未知</p>
-    <dl id="rounds"></dl>
-    <dl id="seats"></dl>
-  </section>
-  <section class="card">
-    <h2 id="task-heading">任務與通知</h2>
-    <dl id="task"></dl>
-  </section>
+<header><div class="nav-brand"><h1 id="title" data-i18n="nav.title">AI 辦公室</h1><p data-i18n="nav.subtitle">Dot × Claude Duet × Grok Bot　會議室：獨立提案 → 交叉審查 → 修訂 → 人類決策</p></div><div class="header-actions"><span id="badge" class="synthetic-badge" data-i18n="preview.badge">Docker Test · 合成資料</span><!--ACCOUNT_LINK--><div class="locale-switch" role="group" aria-label="Language" data-i18n-aria-label="nav.language"><button type="button" data-locale="en" aria-pressed="false" title="English">EN</button><span aria-hidden="true">/</span><button type="button" data-locale="zh-TW" aria-pressed="true" title="繁體中文">中</button></div></div></header>
+<main><section class="meeting" id="meeting-visual" aria-label="AI 辦公室的三方會議室" data-i18n-aria-label="room.aria">
+<div class="meeting-top"><div><div class="meeting-kicker" data-i18n="room.kicker">AI 辦公室</div><h2 data-i18n="room.title">會議室</h2><p class="muted" data-i18n="preview.description">合成會議 · 只示意階段 · 不是真實進度</p></div><div class="meeting-mode"><span id="meeting-source" class="live-chip" data-source="unavailable">DOCKER TEST · 未確認</span></div></div>
+<div class="meeting-main">
+<div class="room-scene" data-awaiting-first-snapshot="true" data-snapshot="unknown">__OFFICE_SCENE__<div class="avatar-bubble" aria-hidden="true"><div class="avatar-bubble-body"><svg width="8" height="8" viewBox="0 0 8 8"><circle class="scene-status" data-state="waiting" cx="4" cy="4" r="4"/></svg><span></span></div></div><div class="scene-controls">
+<button id="office-lite" class="secondary office-lite" type="button" aria-pressed="false" data-i18n="room.lite" title="減少場景動畫與視覺效果" data-i18n-title="room.liteHint">精簡模式</button>
+<button id="refresh" class="secondary cloud-refresh-icon" type="button" aria-label="重新整理" data-i18n-aria-label="common.refresh" title="重新整理" data-i18n-title="common.refresh" aria-description="重新讀取這個合成預覽的快照" data-i18n-aria-description="preview.refreshHint"__REFRESH_HIDDEN__><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20.5 11.5A8.5 8.5 0 0 0 5.9 6L3.5 8.5m0 0V3.8m0 4.7h4.8M3.5 12.5A8.5 8.5 0 0 0 18.1 18l2.4-2.5m0 0v4.7m0-4.7h-4.8"/></svg></button></div></div>
+<div class="board" aria-live="polite"><div class="board-title"><span>MEETING STATUS</span><span data-i18n="room.seats">3 席</span></div><div class="board-stage" id="phase">狀態未確認</div><div class="board-topic" id="board-topic" data-i18n="preview.topic">合成會議：不顯示議題或討論內容</div><div class="board-progress"><div id="board-progress"></div></div><div class="board-count" id="board-count">— / 9 份回覆（未知）</div>
+<div class="seat" id="seat-GPT" data-state="unknown"><i style="background:#34a88a"></i><b class="seat-name"><span class="seat-avatar" data-avatar="GPT"></span><span>Dot (GPT)</span></b><small data-i18n="seat.dotRole">綜合提案</small><div class="seat-state" id="state-GPT">未知</div></div><div class="seat" id="seat-Claude" data-state="unknown"><i style="background:#cf8867"></i><b class="seat-name"><span class="seat-avatar" data-avatar="Claude"></span><span>Claude Duet</span></b><small data-i18n="seat.claudeRole">架構審查</small><div class="seat-state" id="state-Claude">未知</div></div><div class="seat" id="seat-Grok" data-state="unknown"><i style="background:#729dcd"></i><b class="seat-name"><span class="seat-avatar" data-avatar="Grok"></span><span>Grok Bot</span></b><small data-i18n="seat.grokRole">批判觀點</small><div class="seat-state" id="state-Grok">未知</div></div></div>
+</div><div class="meeting-footer"><span id="boundary" data-i18n="preview.boundary">真實 Agent 連線與額度未知。動畫只示意合成會議階段。</span><span id="instance" role="status" aria-live="polite">無法確認狀態</span></div></section>
+<section class="preview-details" aria-labelledby="task-heading">
+<div class="preview-cards">
+<section class="card"><h2 id="task-heading" data-i18n="preview.task">任務與通知</h2><dl id="task"></dl></section>
 </div>
-<section class="quota" aria-labelledby="quota-heading">
-  <h2 id="quota-heading">合成額度讀數</h2>
-  <div id="quota" class="cards"></div>
+<h2 id="quota-heading" data-i18n="preview.quota">合成額度讀數</h2>
+<div id="quota" class="preview-cards"></div>
 </section>
-<p id="boundary" class="muted">真實 Agent 連線與額度未知。動畫只示意合成會議階段。</p>
 </main>
 </body>
 </html>

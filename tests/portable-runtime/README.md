@@ -160,6 +160,19 @@ Chrome 驗收（建議用新的訪客或無痕視窗，避免其他 cookie）：
 6. 在 `/account` 按登出：回到未登入；再開 `/` 時 Office 又回到無法讀取。
 7. 失敗頁：直接開 `http://127.0.0.1:8787/account?signin=failed` 應看到「合成 Test 登入未完成」與重新開始連結。
 
+Office 畫面是舊版核准場景（基準 `d87eb0e`，見 [PORTABLE-OFFICE-PREVIEW.md](../../cloudflare-room/PORTABLE-OFFICE-PREVIEW.md)）。另外檢查：右上 `EN / 中` 切換場景標籤與 board 文字；場景內「精簡模式」停止動畫、重新載入後保留；滑鼠移到頭像或用 Tab 聚焦時，頭頂出現圓角氣泡；登入後合成會議在提案階段，三個頭像走到各自的工作桌（只示意階段，不代表在線）。
+
+選用：要看本機的 Dot 原圖時（Claude Duet 和 Grok Bot 的核准頭像本來就是向量），先把圖複製到一個只放這個檔案的暫時目錄（不要掛整個 `data/`），讓容器的 uid 999 可讀，再在上面的 `docker run` 加上唯讀掛載。不加這行時頁面只用向量頭像。原圖只給登入中的合成 owner；未登入、pending Email 帳號或登出後請求 `/avatars/dot.png` 會得到 401，畫面維持向量 Dot。
+
+```sh
+portrait_dir=$(mktemp -d /tmp/ai-office-portrait.XXXXXX)
+cp /path/to/dot.png "$portrait_dir/dot.png" && chmod 755 "$portrait_dir" && chmod 644 "$portrait_dir/dot.png"
+# 加在 docker run 參數中：
+#   --mount type=bind,src="$portrait_dir",dst=/run/ai-office-avatars,readonly
+# 測完：
+rm -f "$portrait_dir/dot.png" && rmdir "$portrait_dir"
+```
+
 停止與清理（資料都在 tmpfs，停止即消失）：
 
 ```sh

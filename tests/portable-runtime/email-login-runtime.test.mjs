@@ -20,7 +20,10 @@ test("disposable runtime: the named synthetic Email mode signs in a pending acco
     // Like the Google runtime test: a pre-rendered scene when given, never a
     // python render (the pinned runner image has no python3).
     const sceneSvg = process.env.OFFICE_PREVIEW_TEST_SCENE ? await readFile(process.env.OFFICE_PREVIEW_TEST_SCENE, "utf8") : undefined;
-    const on = await createAccountLoginRuntime({ pool: pools[0], sceneSvg, signal: AbortSignal.timeout(15000), emailLogin: true });
+    // A mounted stand-in portrait: a pending Email account must never receive it.
+    const dotPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4uUAAAAASUVORK5CYII=", "base64");
+    const IMAGE = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" };
+    const on = await createAccountLoginRuntime({ pool: pools[0], sceneSvg, signal: AbortSignal.timeout(15000), emailLogin: true, dotPng });
     runtimes.push(on);
     const origin = await on.start();
     const jar = new Map();
@@ -57,12 +60,14 @@ test("disposable runtime: the named synthetic Email mode signs in a pending acco
     // A new pending account: not the seeded owner, no room, no Office snapshot.
     assert.equal((await send("/api/workspace", { headers: FETCH })).status, 403);
     assert.deepEqual((await send("/snapshot", { headers: FETCH })).body, { available: false });
+    assert.equal((await send("/avatars/dot.png", { headers: IMAGE })).status, 401);
     const owners = await query(pools[0], "SELECT account_id FROM account_synthetic.account_memberships");
     assert.deepEqual(owners.rows, [{ account_id: "fixture-owner" }]);
     const logout = await send("/auth/logout", { method: "POST", headers: { ...FETCH, origin,
       "x-account-csrf": jar.get("__Host-office-csrf-test") } });
     assert.equal(logout.status, 204);
     assert.equal((await send("/api/workspace", { headers: FETCH })).status, 401);
+    assert.equal((await send("/avatars/dot.png", { headers: IMAGE })).status, 401);
   } finally {
     await Promise.allSettled(runtimes.map(runtime => runtime.close()));
     await Promise.allSettled([admin, ...pools].map(pool => pool.end()));

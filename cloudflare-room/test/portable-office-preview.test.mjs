@@ -37,7 +37,10 @@ test("trusted full scene injection and fixed PNG route preserve asset bytes", as
   // A tiny PNG only exercises the byte/route contract when the original is absent.
   const png = assets.dotPng ?? Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4uUAAAAASUVORK5CYII=", "base64");
-  const options = { enabled: true, snapshot: { read: () => ({ available: false }) }, resolveViewer: () => undefined };
+  // The portrait goes only to a viewer the trusted snapshot accepts.
+  let accepted = true;
+  const options = { enabled: true, snapshot: { read: viewer => ({ available: accepted && viewer?.kind === "operator" }) },
+    resolveViewer: cookie => cookie === "fixture=viewer" ? { kind: "operator" } : cookie === "fixture=agent" ? { kind: "agent" } : undefined };
   const input = Buffer.from(png);
   const preview = createPortableOfficePreview({ ...options, sceneSvg, dotPng: input });
   input.fill(0); // Server snapshots the supplied bytes.
@@ -45,9 +48,18 @@ test("trusted full scene injection and fixed PNG route preserve asset bytes", as
   const origin = await preview.start();
   const page = await (await fetch(origin)).text();
   assert.ok(page.includes(sceneSvg), "The full scene should be embedded verbatim when the PNG is present");
-  const rendered = await fetch(origin + "/avatars/dot.png");
+  for (const cookie of [undefined, "fixture=unknown", "fixture=agent"]) {
+    const denied = await fetch(origin + "/avatars/dot.png", { headers: cookie ? { cookie } : {} });
+    assert.equal(denied.status, 401, cookie);
+    assert.deepEqual(await denied.json(), { available: false });
+  }
+  const rendered = await fetch(origin + "/avatars/dot.png", { headers: { cookie: "fixture=viewer" } });
   assert.equal(rendered.status, 200);
+  assert.equal(rendered.headers.get("cache-control"), "no-store");
+  assert.equal(rendered.headers.get("cross-origin-resource-policy"), "same-origin");
   assert.deepEqual(Buffer.from(await rendered.arrayBuffer()), png);
+  accepted = false; // The viewer's grant is gone: the same cookie no longer reads it.
+  assert.equal((await fetch(origin + "/avatars/dot.png", { headers: { cookie: "fixture=viewer" } })).status, 401);
   assert.equal((await fetch(origin + "/avatars/duet.png")).status, 404);
   assert.equal((await fetch(origin + "/avatars/dot.png", { method: "POST" })).status, 405);
 });
@@ -117,30 +129,44 @@ test("real OfficeMotion opens the existing overhead bubble only on interaction",
 });
 
 for (const failure of ["none", "initialization", "update"]) {
-  test(`preview refresh, language and expiry are safe with motion failure: ${failure}`, async () => {
+  test(`preview refresh, language, Lite and expiry are safe with motion failure: ${failure}`, async () => {
     const script = await readFile(new URL("../src/portable-office-preview/preview.js", import.meta.url), "utf8");
-    const nodes = new Map(), phases = [];
-    function node() {
-      return { textContent: "", addEventListener(type, callback) { this[type] = callback; },
+    const nodes = new Map(), phases = [], states = [], lites = [], saved = new Map();
+    function node(dataset = {}) {
+      const attrs = new Map();
+      return { textContent: "", dataset, style: {}, addEventListener(type, callback) { this[type] = callback; },
         set innerHTML(_value) { assert.fail("Unexpected HTML insertion"); },
-        setAttribute() {}, append(...children) { (this.children ??= []).push(...children); },
+        setAttribute: (key, value) => attrs.set(key, value), getAttribute: key => attrs.get(key) ?? null,
+        removeAttribute: key => attrs.delete(key), attrs,
+        append(...children) { (this.children ??= []).push(...children); },
         replaceChildren(...children) { this.children = children; } };
     }
     const get = id => {
       if (!nodes.has(id)) nodes.set(id, node());
       return nodes.get(id);
     };
+    get("badge").dataset.i18n = "preview.badge";
+    get("title").dataset.i18n = "nav.title";
+    const locales = [node({ locale: "en" }), node({ locale: "zh-TW" })];
+    const room = node();
+    room.setAttribute("data-awaiting-first-snapshot", "true");
+    const select = selector => selector === "[data-locale]" ? locales
+      : selector === "[data-i18n]" ? [...nodes.values()].filter(item => item.dataset.i18n) : [];
     let available = true, expiry, reads = 0;
     const hostile = "<img src=x onerror=alert(1)>";
+    const documentElement = {};
     runInNewContext(script, {
-      document: { getElementById: get, querySelector: () => node(), documentElement: {}, createElement: node },
+      document: { getElementById: get, querySelector: selector => selector === ".room-scene" ? room : null,
+        querySelectorAll: select, documentElement, createElement: () => node(), createElementNS: () => node() },
       window: { addEventListener() {} },
-      OfficeMotion: { create() {
+      localStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) },
+      OfficeMotion: { create(_svg, options) {
         if (failure === "initialization") throw new TypeError("Missing avatar bubble");
+        lites.push(options.lite);
         return { setPhase(phase) {
           if (failure === "update") throw new TypeError("Visual controller failed");
           phases.push(phase);
-        } };
+        }, setAvatarState: (agent, state) => states.push(agent + ":" + state), setLite: value => lites.push(value) };
       } },
       AbortSignal, setTimeout: callback => { expiry = callback; return 0; }, clearTimeout() {},
       fetch: async (path, options) => {
@@ -149,7 +175,7 @@ for (const failure of ["none", "initialization", "update"]) {
         assert.equal(options.credentials, "same-origin");
         return { ok: available, json: async () => ({ available: true,
           checkedAt: "2030-01-01T00:00:00.000Z", instance: hostile,
-          meeting: { open: true, phase: "review", counts: { proposal: 3, review: 1, revision: 0 }, seats: {} }, task: null,
+          meeting: { open: true, phase: "review", counts: { proposal: 3, review: 1, revision: 0 }, seats: { dot: "approved" } }, task: null,
           quota: [{ seat: "dot", billing: "subscription", workspace: "personal", windows: [{ label: "five_hour", readings: [
             { source: "lead_self_report", state: "stale", remaining: 40, unit: "percent", observedAt: "2030-01-01T00:00:00Z",
               resetsAt: "2030-01-01T02:00:00Z", staleAfter: "2030-01-01T01:00:00Z", resetKind: "rolling" },
@@ -158,12 +184,32 @@ for (const failure of ["none", "initialization", "update"]) {
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(reads, 1);
-    if (failure === "none") assert.equal(phases.at(-1), "review");
+    assert.equal(room.getAttribute("data-awaiting-first-snapshot"), null, "Portraits show after the first read");
+    assert.equal(room.getAttribute("data-snapshot"), "read");
+    assert.equal(documentElement.lang, "zh-TW");
+    if (failure === "none") {
+      assert.equal(phases.at(-1), "review");
+      assert.ok(states.includes("GPT:approved") && states.includes("Claude:unknown") && states.includes("Grok:unknown"));
+    }
     assert.match(get("instance").textContent, /<img src=x/);
+    assert.equal(get("phase").textContent, "交叉審查");
+    assert.equal(get("svg-stage").textContent, "交叉審查");
+    assert.equal(get("board-count").textContent, "4 / 9 份回覆（各輪 3 / 1 / 0）");
+    assert.equal(get("state-GPT").textContent, "已核准席位（非即時在線證明）");
+    assert.equal(get("seat-GPT").dataset.state, "approved");
+    assert.equal(get("meeting-source").textContent, "DOCKER TEST · 合成");
+    assert.deepEqual([get("refresh").disabled, get("refresh").getAttribute("aria-busy")], [false, "false"]);
     assert.equal(get("quota").children[0].children[1].textContent, "5 小時");
-    get("en").click();
+    locales[0].click();
+    assert.equal(documentElement.lang, "en");
+    assert.equal(saved.get("tri-agent-room.locale"), "en");
+    assert.equal(locales[0].getAttribute("aria-pressed"), "true");
+    assert.equal(locales[1].getAttribute("aria-pressed"), "false");
     assert.equal(get("badge").textContent, "Docker Test · Synthetic data");
-    assert.equal(get("phase").textContent, "Review");
+    assert.equal(get("title").textContent, "AI Office");
+    assert.equal(get("phase").textContent, "Peer review");
+    assert.equal(get("svg-stage").textContent, "PEER REVIEW");
+    assert.equal(get("avatar-GPT").getAttribute("aria-label"), "Dot (GPT) illustrative avatar");
     const cards = get("quota").children;
     assert.deepEqual(Array.from(cards, card => card.children[0].textContent),
       ["Dot · Subscription · Personal test", "Claude Duet", "Grok Bot"]);
@@ -173,18 +219,31 @@ for (const failure of ["none", "initialization", "update"]) {
     const quotaLabels = get("quota").children[0].children[2].children.map(node => node.textContent);
     assert.ok(quotaLabels.includes("Stale"));
     assert.ok(quotaLabels.includes("Synthetic self-report"));
+    get("office-lite").click();
+    assert.equal(get("office-lite").getAttribute("aria-pressed"), "true");
+    assert.equal(saved.get("tri-agent-room.office-lite"), "true");
+    if (failure === "none") assert.deepEqual(lites, [false, true]);
     expiry();
-    assert.equal(get("phase").textContent, "Unknown");
+    assert.equal(get("phase").textContent, "Unable to verify remote status");
+    assert.equal(get("board-count").textContent, "— / 9 replies (unknown)");
+    assert.equal(get("state-GPT").textContent, "Status unknown");
+    assert.equal(get("meeting-source").textContent, "DOCKER TEST · UNVERIFIED");
     assert.deepEqual(Array.from(get("quota").children, card => card.children.map(node => node.textContent)),
       [["Dot", "Unknown"], ["Claude Duet", "Unknown"], ["Grok Bot", "Unknown"]]);
     await get("refresh").click();
-    assert.equal(get("phase").textContent, "Review");
+    assert.equal(get("phase").textContent, "Peer review");
     available = false;
     await get("refresh").click();
     assert.equal(reads, 3);
     assert.equal(get("instance").textContent, "Status unavailable");
-    assert.equal(get("phase").textContent, "Unknown");
-    if (failure === "none") assert.equal(phases.at(-1), null);
+    assert.equal(get("phase").textContent, "Unable to verify remote status");
+    // Stale or failed reads never stop a walk midway: motion keeps the last read
+    // phase (so it finishes and stays), while labels and gestures say unknown.
+    if (failure === "none") {
+      assert.equal(phases.at(-1), "review");
+      assert.deepEqual(phases.slice(phases.indexOf("review")).filter(phase => phase !== "review"), []);
+    }
+    assert.equal(room.getAttribute("data-snapshot"), "unknown");
   });
 }
 

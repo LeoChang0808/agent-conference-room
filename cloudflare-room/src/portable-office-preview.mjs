@@ -156,7 +156,8 @@ async function renderScene() {
   return stdout;
 }
 
-function dotAvatar(bytes) {
+/** Validates optional Dot portrait bytes (PNG magic, IHDR, at most 2 MiB). */
+export function dotAvatar(bytes) {
   if (bytes === undefined) return undefined;
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 33 || bytes.byteLength > ASSET_LIMIT) {
     throw new TypeError("Invalid Dot PNG size or type");
@@ -187,9 +188,11 @@ export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = fa
   // The original vector portrait sits below the optional image in the SVG.
   // Omit just the image overlays when no portrait was supplied.
   const art = dot ? scene : scene.replace(/<image href="\/avatars\/dot\.png"[^>]*\/>/g, "");
-  const shell = accountLink ? html.replace('<button type="button" id="refresh">重新讀取</button>',
-    '<a id="account-link" href="/account">帳號 / Account</a>' +
-      `<button type="button" id="refresh"${accountSnapshot ? "" : " hidden"}>重新讀取</button>`) : html;
+  // The Account shell links back to /account (sign-in and sign-out) and hides
+  // the refresh control when no owner snapshot is wired.
+  const shell = html
+    .replace("<!--ACCOUNT_LINK-->", accountLink ? '<a id="account-link" href="/account">帳號與登出</a>' : "")
+    .replace("__REFRESH_HIDDEN__", accountLink && !accountSnapshot ? " hidden" : "");
   assets.set("/", ["text/html; charset=utf-8", shell.replace("__OFFICE_SCENE__", () => art)]);
   if (dot) assets.set(DOT_PNG, ["image/png", dot]);
   assets.set("/preview.js", ["text/javascript; charset=utf-8", script]);
@@ -206,8 +209,8 @@ export function createPortableOfficePreview({ enabled = false, snapshot, resolve
   const dot = enabled === true ? dotAvatar(dotPng) : undefined;
   const instance = "local-" + randomUUID().slice(0, 8);
   let starting, closing, active = 0, origin;
-  function reply(res, status, body, type = "application/json; charset=utf-8") {
-    res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+  function reply(res, status, body, type = "application/json; charset=utf-8", extra = {}) {
+    res.writeHead(status, { ...extra, "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer", "Connection": "close",
       "Content-Security-Policy": OFFICE_PREVIEW_CSP,
     });
@@ -240,7 +243,7 @@ export function createPortableOfficePreview({ enabled = false, snapshot, resolve
     if (req.url !== "/snapshot" && !assets.has(req.url)) return unknown(res, 404);
     // Static assets contain no state. The resolver only sees the same-origin
     // request cookie, and the projector verifies its trusted scope again.
-    if (req.url !== "/snapshot") {
+    if (req.url !== "/snapshot" && req.url !== DOT_PNG) {
       const [type, body] = assets.get(req.url);
       return reply(res, 200, body, type);
     }
@@ -249,6 +252,14 @@ export function createPortableOfficePreview({ enabled = false, snapshot, resolve
     if (signal.aborted || res.destroyed) return;
     if (!viewer) return unknown(res, 401);
     const data = await snapshot.read(viewer);
+    if (signal.aborted || res.destroyed) return;
+    // The optional local portrait goes only to a viewer the trusted snapshot
+    // accepts right now; every other caller gets the same opaque 401.
+    if (req.url === DOT_PNG) {
+      if (data?.available !== true) return unknown(res, 401);
+      const [type, body] = assets.get(DOT_PNG);
+      return reply(res, 200, body, type, { "Cross-Origin-Resource-Policy": "same-origin", Vary: "Cookie" });
+    }
     if (signal.aborted || res.destroyed) return;
     if (!data.available) return unknown(res, 503);
     reply(res, 200, JSON.stringify({ ...data, instance, checkedAt: new Date().toISOString() }));

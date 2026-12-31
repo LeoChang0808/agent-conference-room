@@ -11,7 +11,12 @@ const NAV = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "se
 const SESSION = "__Host-office-account-test";
 const CSRF = "__Host-office-csrf-test";
 
-test("disposable runtime signs in an existing synthetic owner and reads its real meeting", {
+// A 1x1 PNG stands in for a locally mounted portrait; no private image is used.
+const PORTRAIT = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4uUAAAAASUVORK5CYII=", "base64");
+const IMAGE = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" };
+
+for (const dotPng of [undefined, PORTRAIT]) test("disposable runtime signs in an existing synthetic owner and reads its real meeting" +
+  (dotPng ? ", showing a mounted portrait to that owner only" : ""), {
   skip: !process.env.ROOM_PG_BIN,
 }, async () => {
   const cluster = await startCluster();
@@ -25,7 +30,7 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
       await query(pool, sql);
     }
     const sceneSvg = process.env.OFFICE_PREVIEW_TEST_SCENE ? await readFile(process.env.OFFICE_PREVIEW_TEST_SCENE, "utf8") : undefined;
-    runtime = await createAccountLoginRuntime({ pool, sceneSvg, signal: AbortSignal.timeout(15000) });
+    runtime = await createAccountLoginRuntime({ pool, sceneSvg, signal: AbortSignal.timeout(15000), dotPng });
     const origin = await runtime.start();
     const jar = new Map();
     async function send(path, { headers, ...options } = {}) {
@@ -43,12 +48,30 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
       }
       return response;
     }
+    // Not mounted: no route at all. Mounted: only the live owner session gets it.
+    async function portrait(expected) {
+      const answer = await send("/avatars/dot.png", { headers: IMAGE });
+      const status = dotPng ? expected : 404;
+      assert.equal(answer.status, status);
+      assert.deepEqual(answer.cookies, []);
+      assert.equal(answer.headers["cache-control"], "no-store");
+      if (status === 200) {
+        assert.equal(answer.headers["content-type"], "image/png");
+        assert.equal(Number(answer.headers["content-length"]), PORTRAIT.length);
+        assert.equal(answer.headers["cross-origin-resource-policy"], "same-origin");
+      } else assert.doesNotMatch(answer.headers["content-type"] ?? "", /image/);
+    }
     const count = async () => (await query(pool, "SELECT count(*)::text AS n FROM account_synthetic.account_sessions")).rows[0].n;
 
     assert.equal(await count(), "0");
     const shell = await send("/", { headers: NAV });
     assert.equal(shell.status, 200);
     assert.match(shell.text, /href="\/account"/);
+    // The legacy approved scene, with its vector portraits only (no mounted image).
+    for (const marker of ['id="office-lite"', 'class="locale-switch"', '<div class="avatar-bubble" aria-hidden="true">',
+      'id="state-GPT"', 'id="office-clock"', "@keyframes eyesClosed"]) assert.ok(shell.text.includes(marker), marker);
+    assert.equal(/<image href="\/avatars\/dot\.png"/.test(shell.text), Boolean(dotPng));
+    await portrait(401);
     const account = await send("/account", { headers: NAV });
     assert.match(account.text, /href="\/auth\/google\/test-login"/);
     // The synthetic Email entry exists only with the explicit Email opt-in.
@@ -98,6 +121,11 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     assert.ok(Number.isFinite(Date.parse(checkedAt)));
     assert.deepEqual(display, expected);
     assert.deepEqual(await runtime.readMeeting(digest), expected);
+    await portrait(200);
+    for (const headers of [{ ...IMAGE, "sec-fetch-site": "cross-site" }, { ...IMAGE, origin: "https://foreign.invalid" },
+      { ...IMAGE, "sec-fetch-dest": "iframe" }]) {
+      assert.equal((await send("/avatars/dot.png", { headers })).status, dotPng ? 403 : headers.origin ? 403 : 404);
+    }
     assert.equal((await send("/snapshot", { headers: { ...FETCH, origin: "https://foreign.invalid" } })).status, 403);
 
     // A valid viewer cookie may read the Account room but grants no Office state.
@@ -105,16 +133,20 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     assert.equal((await send("/api/workspace", { headers: FETCH })).status, 200);
     const forbidden = await send("/snapshot", { headers: FETCH });
     assert.deepEqual([forbidden.status, forbidden.body], [401, { available: false }]);
+    await portrait(401);
 
     // Pending/foreign membership and revoked membership are equally opaque.
     await query(pool, "DELETE FROM account_synthetic.account_memberships");
     assert.equal((await send("/api/workspace", { headers: FETCH })).status, 403);
     assert.equal((await send("/snapshot", { headers: FETCH })).status, 401);
+    await portrait(401);
     await query(pool, `INSERT INTO account_synthetic.account_memberships VALUES
       ('test', $1, 'fixture-owner', 'owner', 1)`, [runtime.expectedWorkspace.officeId]);
     assert.equal((await send("/snapshot", { headers: FETCH })).status, 401);
+    await portrait(401);
     await query(pool, "UPDATE account_synthetic.account_memberships SET revoked_at = NULL");
     assert.equal((await send("/snapshot", { headers: FETCH })).status, 200);
+    await portrait(200);
 
     const logout = await send("/auth/logout", { method: "POST", headers: { ...FETCH, origin, "x-account-csrf": csrf } });
     assert.equal(logout.status, 204);
@@ -126,6 +158,8 @@ test("disposable runtime signs in an existing synthetic owner and reads its real
     assert.deepEqual([afterLogout.status, afterLogout.body], [401, { available: false }]);
     const stale = await send("/snapshot", { headers: { ...FETCH, cookie: SESSION + "=" + token } });
     assert.equal(stale.status, 401);
+    await portrait(401);
+    assert.equal((await send("/avatars/dot.png", { headers: { ...IMAGE, cookie: SESSION + "=" + token } })).status, dotPng ? 401 : 404);
     assert.deepEqual(await runtime.readMeeting(digest), { available: false });
   } finally {
     try {

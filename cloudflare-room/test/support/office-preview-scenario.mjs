@@ -104,8 +104,12 @@ export async function exerciseOfficePreview(t, openStore, duringOutage, quotaFix
   assert.match(page, /id="svg-stage"/);
   assert.match(page, /<script src="\/office_motion\.js"/);
   assert.equal(page.includes(hostile), false);
-  const avatar = await call("/avatars/dot.png");
+  const avatar = await call("/avatars/dot.png", { headers: { Cookie: "fixture=viewer" } });
   if (assets.dotPng) {
+    // Only a viewer the snapshot accepts gets the optional portrait.
+    for (const cookie of [undefined, "fixture=agent", "fixture=other"]) {
+      assert.equal((await call("/avatars/dot.png", { headers: cookie ? { Cookie: cookie } : {} })).status, 401, cookie);
+    }
     assert.equal(avatar.status, 200);
     assert.equal(avatar.headers.get("content-type"), "image/png");
     assert.deepEqual(Buffer.from(await avatar.arrayBuffer()), assets.dotPng);

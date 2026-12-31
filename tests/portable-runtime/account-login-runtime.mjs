@@ -1,7 +1,8 @@
 // Test fixture only. The caller supplies an already-isolated PostgreSQL pool
 // with the room schema installed and the Account schemas absent.
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { SCOPES } from "../../cloudflare-room/src/core.mjs";
 import { createPgAccountLogoutStore } from "../../cloudflare-room/src/office-account-logout-pg.mjs";
 import { createAccountLogout } from "../../cloudflare-room/src/office-account-logout.mjs";
@@ -32,7 +33,39 @@ const title = "Synthetic owner workspace";
 export const SYNTHETIC_EMAIL = "pending-person@account-runtime.invalid";
 const PENDING_POLICY = Object.freeze({ stock: 5, window: 5, windowMs: 3_600_000 });
 
-export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0, emailLogin: emailOn = false }) {
+// The optional private Dot portrait. It is never in the repository, the build
+// context or the image: for a local Chrome check an operator may bind-mount a
+// directory holding only dot.png here, read-only. Absent by default, so the
+// Office keeps the scene's own vector Dot. The server validates the bytes again.
+export const DOT_PORTRAIT_MOUNT = "/run/ai-office-avatars/dot.png";
+const PORTRAIT_LIMIT = 2 * 1024 * 1024;
+
+export async function readOptionalDotPortrait(path = DOT_PORTRAIT_MOUNT) {
+  let file;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw new Error("The optional Dot portrait mount is unreadable");
+  }
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > PORTRAIT_LIMIT) throw new Error("The optional Dot portrait mount is invalid");
+    // Read to EOF: a short read on a bind mount must not pass a truncated PNG.
+    const buffer = Buffer.alloc(PORTRAIT_LIMIT + 1);
+    let length = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+      if (length > PORTRAIT_LIMIT) throw new Error("The optional Dot portrait mount is invalid");
+    }
+    if (length !== info.size) throw new Error("The optional Dot portrait mount is invalid");
+    return buffer.subarray(0, length);
+  } finally { await file.close(); }
+}
+
+export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listenPort = 0, emailLogin: emailOn = false, dotPng }) {
   signal?.throwIfAborted();
   const client = await pool.connect();
   try {
@@ -106,7 +139,7 @@ export async function createAccountLoginRuntime({ pool, sceneSvg, signal, listen
   const googleLogin = createPortableGoogleLogin({ ...common, login, signInStore: createPgAccountSignInStore({ pool }) });
   const snapshot = createPgAccountOfficeSnapshot({ ...common, ...scope, pool, meetingId });
   const server = createPortableAccountServer({
-    enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
+    enabled: true, uiPreview: true, officeShell: true, sceneSvg, dotPng, scope, googleLogin, syntheticProvider, loginOrigin, ownerSnapshot: snapshot,
     listenPort, ...email,
     reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
     refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
