@@ -104,6 +104,39 @@ test("account sign-in on a real PostgreSQL", async t => {
     return () => { control.hold = null; release(); };
   };
 
+  await t.test("proof expiring while the real creation count is in flight writes nothing", async () => {
+    await fresh();
+    let at = NOW;
+    const reached = Promise.withResolvers(), resume = Promise.withResolvers();
+    const base = stores[0].pool;
+    const pool = { async connect() {
+      const client = await base.connect();
+      return { ...client, async query(sql, values) {
+        const result = await client.query(sql, values);
+        if (sql.includes("count(*)") && sql.includes("account_synthetic.account_creations")) {
+          reached.resolve();
+          await resume.promise;
+        }
+        return result;
+      } };
+    } };
+    const expired = attempt("expires-in-quota", "expires-in-quota", {
+      store: createPgAccountSignInStore({ pool }), now: () => at, proofOptions: { expiresAt: NOW + 1 },
+    });
+    try {
+      await Promise.race([reached.promise, expired.then(() => assert.fail("Sign-in ended before the count"))]);
+      at = NOW + 1;
+      assert.deepEqual(await counts(), [0, 0, 0, 0, 0]);
+    } finally { resume.resolve(); }
+    assert.deepEqual(await expired, { status: "unauthenticated" });
+    assert.deepEqual(await counts(), [0, 0, 0, 0, 0]);
+    assert.deepEqual(await attempt("fresh-after-quota", "fresh-after-quota", {
+      now: () => at, proofOptions: { expiresAt: NOW + 2 },
+    }), { status: "signed_in" });
+    assert.deepEqual(await counts(), [1, 1, 1, 1, 1]);
+    assert.equal(await count("account_memberships"), 0);
+  });
+
   await t.test("a new identity gets a pending account and a session, and nothing else", async () => {
     await fresh();
     assert.deepEqual(await attempt("new", "s1"), { status: "signed_in" });

@@ -2,9 +2,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
+import { IDLE_MS } from "../src/account-workspace-read.mjs";
 import { pendingPolicy } from "../src/account-session-write.mjs";
 import { createPgAccountSignInStore } from "../src/office-account-signin-pg.mjs";
-import { createAccountSignIn } from "../src/office-account-signin.mjs";
+import { SESSION_MS, createAccountSignIn } from "../src/office-account-signin.mjs";
 import { NOW } from "./contracts/account-read-cases.mjs";
 import { POLICY, digests, sha, syntheticVerifier } from "./support/account-signin.mjs";
 
@@ -125,4 +126,30 @@ test("success needs a real commit, and failures carry nothing and keep a listene
     bad.log.clients[0].emit("error", new Error("Connection terminated"));
     if (change.standby) assert.ok(!bad.log.statements.includes("INSERT"));
   }
+});
+
+test("proof expiry during the quota read refuses every write; fresh proof uses the final time", async () => {
+  const verifier = syntheticVerifier();
+  const writes = [];
+  let at = NOW;
+  const store = { async signIn(_request, decide) {
+    const { value, write } = await decide({ used: null, accountId: null, pending: 0 }, async since => {
+      assert.equal(since, at - POLICY.windowMs);
+      await Promise.resolve();
+      at++;
+      return 0;
+    });
+    if (write) writes.push(write);
+    return value;
+  } };
+  const { signIn } = service(store, verifier, { now: () => at });
+  const expired = verifier.issue("expires-in-quota", { expiresAt: NOW + 1 });
+  assert.deepEqual(await signIn({ proof: expired, ...digests("expired") }), { status: "unauthenticated" });
+  assert.deepEqual(writes, []);
+  const fresh = verifier.issue("fresh-after-quota", { expiresAt: NOW + 3 });
+  assert.deepEqual(await signIn({ proof: fresh, ...digests("fresh") }), { status: "signed_in" });
+  assert.equal(writes.length, 1);
+  const [write] = writes;
+  assert.deepEqual([write.at, write.expiresAt, write.idleExpiresAt],
+    [NOW + 2, NOW + 2 + SESSION_MS, NOW + 2 + IDLE_MS]);
 });

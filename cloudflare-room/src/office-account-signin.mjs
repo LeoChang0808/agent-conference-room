@@ -81,8 +81,8 @@ export function createAccountSignIn({ store, verifier, environment, now, policy 
       if (priorTokenHash === tokenHash) return answer("unauthenticated");
 
       const decide = async (seen, createdSince) => {
-        // After the locks: what is judged cannot change before the commit.
-        const at = clock();
+        // Locked rows stay stable, but the proof may expire during a quota read.
+        let at = clock();
         if (expiresAt <= at || expiresAt > at + LOGIN_MS) return refuse("unauthenticated");
         if (seen.used) {
           // The same request again, as after an unknown commit, writes nothing.
@@ -95,7 +95,12 @@ export function createAccountSignIn({ store, verifier, environment, now, policy 
         const create = seen.accountId === null;
         if (create) {
           if (limits === null || !(seen.pending < limits.stock)) return refuse("limited");
-          if (!(await createdSince(at - limits.windowMs) < limits.window)) return refuse("limited");
+          // Keep the earlier cutoff: that count is conservative at the final time.
+          const created = await createdSince(at - limits.windowMs);
+          if (signal.aborted) throw unavailable();
+          at = clock();
+          if (expiresAt <= at) return refuse("unauthenticated");
+          if (!(created < limits.window)) return refuse("limited");
         }
         return {
           value: answer("signed_in"),
