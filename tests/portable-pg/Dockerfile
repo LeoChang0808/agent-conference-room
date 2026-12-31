@@ -1,0 +1,22 @@
+FROM docker.io/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS dependencies
+WORKDIR /runner
+COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
+RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+
+FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+WORKDIR /runner
+COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
+COPY --from=dependencies /runner/node_modules ./node_modules
+COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs
+COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs
+COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
+COPY cloudflare-room/test/office-room-storage-pg.integration.mjs cloudflare-room/test/office-room-storage-pg.integration.mjs
+COPY cloudflare-room/test/office-room-storage-pg.test.mjs cloudflare-room/test/office-room-storage-pg.test.mjs
+COPY cloudflare-room/test/contracts/room-storage-port-cases.mjs cloudflare-room/test/contracts/room-storage-port-cases.mjs
+COPY cloudflare-room/test/contracts/room-storage-port-programs.mjs cloudflare-room/test/contracts/room-storage-port-programs.mjs
+COPY cloudflare-room/test/support/pg-test-client.mjs cloudflare-room/test/support/pg-test-client.mjs
+COPY cloudflare-room/test/support/pg-test-cluster.mjs cloudflare-room/test/support/pg-test-cluster.mjs
+ENV ROOM_PG_BIN=/usr/lib/postgresql/17/bin HOME=/tmp TMPDIR=/tmp
+USER 999:999
+ENTRYPOINT ["/usr/local/bin/node", "--test"]
+CMD ["cloudflare-room/test/office-room-storage-pg.integration.mjs"]

@@ -1,0 +1,29 @@
+name: ai-office-portable-pg-test
+x-test-defaults: &test-defaults
+  image: ai-office-portable-pg-test:local
+  build:
+    context: ../..
+    dockerfile: tests/portable-pg/Dockerfile
+  profiles: [contract]
+  network_mode: none
+  read_only: true
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+    # Override the upstream image's declared volume with ephemeral storage.
+    - /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 2.0
+  mem_limit: 768m
+  pids_limit: 128
+  restart: "no"
+services:
+  pg:
+    <<: *test-defaults
+    environment:
+      ROOM_PG_CLIENT: pg
+  minimal:
+    <<: *test-defaults
+    environment:
+      ROOM_PG_CLIENT: minimal

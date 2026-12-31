@@ -1,0 +1,13 @@
+**
+!tests/portable-pg/Dockerfile
+!tests/portable-pg/package.json
+!tests/portable-pg/package-lock.json
+!cloudflare-room/src/office-room-storage-port.mjs
+!cloudflare-room/src/office-room-storage-pg.mjs
+!cloudflare-room/schema/office-room-storage-postgres.sql
+!cloudflare-room/test/office-room-storage-pg.integration.mjs
+!cloudflare-room/test/office-room-storage-pg.test.mjs
+!cloudflare-room/test/contracts/room-storage-port-cases.mjs
+!cloudflare-room/test/contracts/room-storage-port-programs.mjs
+!cloudflare-room/test/support/pg-test-client.mjs
+!cloudflare-room/test/support/pg-test-cluster.mjs
