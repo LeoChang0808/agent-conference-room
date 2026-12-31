@@ -18,3 +18,11 @@
 `createAccountOfficeOwnerReader` 已提供 Account 資料層的最小 owner-only 讀取。由伺服器固定 Test office 與 room，讀取方只交付 session digest。現有 PostgreSQL source 在主庫的一次唯讀 SELECT 內查 session、account、membership、mapping 與房間投影。頁面資料僅包含合成房間名稱、開關狀態與 revision，沒有即時會議或任務狀態。此介面尚未掛到 HTTP；`/snapshot` 維持拒絕，直到 Office 顯示資料能以同一權威快照讀取。
 
 `createPgAccountOfficeSnapshot` 是下一階段的專用資料讀取介面。它用 PostgreSQL 主庫的一次唯讀 SELECT 查核 Account 權限和固定房間的 `meeting-state`。伺服器須配置該合成房間與 meeting UUID，並提供具備必要 SELECT 權限的專用 pool。結果只包含會議開關、階段、各輪數量和席次狀態；任務與額度仍未知。此版本尚未掛接 `/snapshot`。
+
+## 合成 Google runtime fixture
+
+`tests/portable-runtime/account-login-runtime.mjs` 可接到現有一次性 runtime。呼叫方須傳入隔離 PostgreSQL pool，先套用 room storage schema，且 Account schemas 尚未建立。fixture 套用既有 Account read、sign-in、OIDC schema，預先種入唯一合成 owner identity 與固定 room mapping，再透過既有會議服務建立並提交一則合成 proposal。測試前沒有 browser session。Google Test 控制由 Account server 提供，使用本機合成 provider。會議資料目前只由 fixture 獨立呼叫 Account-authorized reader，HTTP `/snapshot` 仍拒絕。
+
+待 Google HTTP 修正合併後，用既有固定 PG17／Node22 runner、`--network none` 且無 port mapping 執行 `node --test tests/portable-runtime/account-login-runtime.test.mjs`。設定 `ROOM_PG_BIN` 指向 runner 內 PG17 binaries，可用 `ROOM_PG_CLIENT=pg` 或 runner 預設 driver；沒有 Python 時須透過 `OFFICE_PREVIEW_TEST_SCENE` 傳入既有 Office 場景的可信預渲染檔。另一個接線步驟才會將 fixture 加入容器 smoke entry，現有 `--account-shell` 維持原樣。
+
+若後續要在家機瀏覽器看 Docker 預覽，須另建專用容器入口，僅在該容器內綁 `0.0.0.0`，由 Docker 明確發布到 host 的 `127.0.0.1` 新埠。先確認無外部或同 LAN 可達路徑，再用獨立 browser profile 驗證 exact Host／Origin、同源 CSRF 和原有 Secure／HttpOnly cookie。需要 HTTPS 時用受信的本機 TLS。此 fixture 未實作該發布模式。
