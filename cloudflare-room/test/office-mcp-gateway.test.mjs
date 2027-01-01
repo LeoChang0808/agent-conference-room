@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS, MEETING_GATEWAY_TOOLS, TRIAGE_TOOLS }
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS, MEETING_DISPATCH_GATEWAY_TOOL, MEETING_GATEWAY_TOOLS,
+  TRIAGE_TOOLS }
   from "../src/office-mcp-gateway.mjs";
 
 const HOST = "mcp.test.invalid";
@@ -751,4 +752,37 @@ test("N7 meeting tools: absent by default, open and decide listed only to Dot, s
   assert.throws(() => createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fakeGate().gate, allowedHost: HOST,
     bearerPattern: PATTERN, limits: LIMITS, now: Date.now, sleep: async () => {}, meetingTools: true }), TypeError, "a gate without meeting ops");
   assert.throws(() => build("yes"), TypeError);
+});
+
+test("N7-A3 dispatch tool: only with meeting and triage tools and its own switch, listed to Dot only, tasks shape-checked", async () => {
+  const build = options => {
+    const clock = fakeClock(), fake = fakeGate();
+    for (const op of ["meetingOpen", "meetingRead", "meetingContribute", "meetingDecide", "meetingDispatch", "triageList", "triageDecide"]) {
+      fake.gate[op] = async (bearer, input) => { fake.calls.push([op, input]); return { op }; };
+    }
+    const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fake.gate, allowedHost: HOST, bearerPattern: PATTERN,
+      limits: LIMITS, now: clock.now, sleep: clock.sleep, ...options });
+    return { gateway, fake };
+  };
+  const names = async (gateway, bearer) => json(await (await open(gateway, bearer)).call(rpc(9, "tools/list"))).result.tools.map(t => t.name);
+  assert.ok(!(await names(build({ meetingTools: true, triageTools: true }).gateway, BEARERS.dot)).includes("office_meeting_dispatch"), "default off");
+  for (const options of [{ meetingDispatchTool: true }, { meetingDispatchTool: true, meetingTools: true },
+    { meetingDispatchTool: true, triageTools: true }, { meetingDispatchTool: "true", meetingTools: true, triageTools: true }]) {
+    assert.throws(() => build(options), TypeError, JSON.stringify(options));
+  }
+  const on = build({ meetingTools: true, triageTools: true, meetingDispatchTool: true });
+  assert.ok((await names(on.gateway, BEARERS.dot)).includes("office_meeting_dispatch"));
+  assert.ok(!(await names(on.gateway, BEARERS.claude)).includes("office_meeting_dispatch"), "Dot only");
+  assert.equal(MEETING_DISPATCH_GATEWAY_TOOL.scope, "office.task:write");
+  assert.doesNotMatch(JSON.stringify(MEETING_DISPATCH_GATEWAY_TOOL.input.schema), /taskId|ordinal|seat"|room|delegate|authority|epoch/);
+  const dot = await open(on.gateway, BEARERS.dot);
+  const id = "0b6e2f7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+  const task = { workstreamId: "ws-1", assignee: "claude", verifier: "grok", title: "T", acceptance: [{ id: "c1", check: "C", evidence: "E" }] };
+  for (const bad of [{ requestId: id, tasks: [] }, { requestId: id, tasks: [task, task, task, task] }, { requestId: id, tasks: [{ ...task, taskId: "t" }] },
+    { requestId: id, tasks: [{ ...task, ordinal: 1 }] }, { requestId: id, tasks: [task], room: "room-test-a" }, { requestId: "x", tasks: [task] }]) {
+    assert.equal(json(await dot.call(tool(4, "office_meeting_dispatch", bad))).result.isError, true, JSON.stringify(bad));
+  }
+  assert.equal(on.fake.calls.filter(([name]) => name === "meetingDispatch").length, 0, "refused inputs never reach core");
+  assert.equal(json(await dot.call(tool(5, "office_meeting_dispatch", { requestId: id, tasks: [task] }))).result.isError, undefined);
+  assert.deepEqual(on.fake.calls.filter(([name]) => name === "meetingDispatch"), [["meetingDispatch", { requestId: id, tasks: [task] }]]);
 });
