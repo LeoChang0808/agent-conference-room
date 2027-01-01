@@ -262,6 +262,7 @@
       "environment": {
         "AI_OFFICE_ACCOUNT_ENABLED": "false",
         "AI_OFFICE_ACCOUNT_CLAIM": "false",
+        "AI_OFFICE_ACCOUNT_TASK_REQUESTS": "false",
         "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED": "false"
       },
       "networks": [

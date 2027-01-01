@@ -11,7 +11,7 @@
 //                 task:<id>, event:<n> or seat-generation. No credential, grant,
 //                 cursor, receipt or other authority record is visible.
 //                 EXECUTE on the functions in ACCOUNT_FUNCTIONS that exist (package
-//                 E's owner claim and revoke), and nothing more.
+//                 E's owner claim; N1's task-request submit and list), and nothing more.
 //
 // migrateRole runs as the superuser in one transaction under an advisory lock. It
 // grants only what is listed, then checks what each role can EFFECTIVELY do —
@@ -48,6 +48,17 @@ export const ACCOUNT_FUNCTIONS = Object.freeze([Object.freeze({
   signature: "account_synthetic.consume_owner_claim(text,text,text,text,text)",
   module: "../../cloudflare-room/src/office-account-owner-bootstrap.mjs",
   check: "consumeFunctionState",
+}), Object.freeze({
+  // N1: the owner's task-request intake, default off (office-account-task-request.mjs).
+  name: "account_synthetic.submit_task_request",
+  signature: "account_synthetic.submit_task_request(text,text,text,text,text,text,text,text,text)",
+  module: "../../cloudflare-room/src/office-account-task-request.mjs",
+  check: "submitFunctionState",
+}), Object.freeze({
+  name: "account_synthetic.list_task_requests",
+  signature: "account_synthetic.list_task_requests(text,text,text,text,text)",
+  module: "../../cloudflare-room/src/office-account-task-request.mjs",
+  check: "listFunctionState",
 })]);
 
 /** E's reviewed check, consumeFunctionState(client), or null when its module or export is not in this tree. */

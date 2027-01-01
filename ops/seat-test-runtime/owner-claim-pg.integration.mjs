@@ -251,6 +251,64 @@ test("operational runtime: the owner's local claim, login, refresh, logout and r
     assert.equal((await sql("SELECT count(*)::text AS n FROM account_synthetic.account_sessions WHERE token_hash = $1", ["e".repeat(64)])).rows[0].n, "0");
   });
 
+  await t.test("N1 task requests: off by default, refused until migrated, then owner-only on seat_account", async () => {
+    const REQUESTS = { ...ON, AI_OFFICE_ACCOUNT_TASK_REQUESTS: "true" };
+    const SUBMIT = "account_synthetic.submit_task_request(text, text, text, text, text, text, text, text, text)";
+    const early = await startAccount({ paths, room, Pool, db, env: REQUESTS, listenPort: 0 }).catch(error => error);
+    await early.close?.();
+    assert.equal(early.code, "E_TASK_REQUESTS_UNAVAILABLE", "before the migration");
+    assert.deepEqual(await operator("account", "requests", "migrate"),
+      { code: 0, out: "task requests created; nothing started, no seat or grant\n", err: "" });
+    assert.deepEqual(await operator("account", "requests", "migrate"),
+      { code: 0, out: "task requests present; nothing started, no seat or grant\n", err: "" });
+    assert.deepEqual(await operator("account", "roles"), { code: 0, out: "account role present; functions " +
+      "account_synthetic.consume_owner_claim(text,text,text,text,text) " +
+      "account_synthetic.submit_task_request(text,text,text,text,text,text,text,text,text) " +
+      "account_synthetic.list_task_requests(text,text,text,text,text); password file written once, not shown\n", err: "" });
+    const records = async () => (await sql("SELECT count(*)::text AS n FROM office_synthetic.room_records")).rows[0].n;
+    const recordsBefore = await records();
+
+    account = await startAccount({ paths, room, Pool, db, env: ON, listenPort: 0 });
+    assert.equal(account.taskRequests, false, "off unless asked for");
+    assert.equal((await call(account.origin, "/api/task-requests", { headers: FETCH })).status, 404);
+    await account.close();
+    account = await startAccount({ paths, room, Pool, db, env: REQUESTS, listenPort: 0 });
+    assert.equal(account.taskRequests, true);
+    const origin = account.origin;
+    const code = await issue(1);
+    const body = JSON.stringify({ code });
+    const claimed = await call(origin, "/auth/local-claim", { method: "POST", body, headers: { origin, ...FETCH, "x-account-claim": "1",
+      "content-type": "application/json", "content-length": Buffer.byteLength(body) } });
+    assert.equal(claimed.status, 204);
+    const token = /^__Host-office-account-test=([A-Za-z0-9_-]{43});/.exec(claimed.cookies[0])[1];
+    const csrf = /^__Host-office-csrf-test=([A-Za-z0-9_-]{43});/.exec(claimed.cookies[1])[1];
+    const request = JSON.stringify({ requestKey: "runtime-key-0001", title: "Plan the week", description: "Three items." });
+    const submit = extra => call(origin, "/api/task-requests", { method: "POST", body: request, headers: { origin, ...FETCH,
+      "content-type": "application/json", "content-length": Buffer.byteLength(request),
+      cookie: `__Host-office-account-test=${token}; __Host-office-csrf-test=${csrf}`, "x-account-csrf": csrf, ...extra } });
+    const made = await submit();
+    assert.equal(made.status, 201, made.text);
+    assert.equal(made.body.status, "pending");
+    assert.equal((await submit()).body.replayed, true);
+    assert.equal((await submit({ "x-account-csrf": "z".repeat(43) })).status, 401, "another CSRF value");
+    const listed = await call(origin, "/api/task-requests", { headers: { ...FETCH, cookie: `__Host-office-account-test=${token}` } });
+    assert.deepEqual(listed.body.requests.map(entry => [entry.title, entry.status]), [["Plan the week", "pending"]]);
+    assert.equal(await records(), recordsBefore, "a request writes no room record, task or grant");
+    assert.equal(await refused("SELECT 1 FROM account_synthetic.account_task_requests"), "42501");
+    assert.equal(await refused("INSERT INTO account_synthetic.account_task_requests (environment) VALUES ('test')"), "42501");
+    // After the operator revokes the owner's sessions, the same cookie writes nothing.
+    assert.equal((await operator("owner", "session", "revoke")).code, 0);
+    assert.equal((await submit()).status, 401);
+    await account.close();
+    account = null;
+    // A changed function keeps the service from starting with the flag on.
+    await sql(`ALTER FUNCTION ${SUBMIT} SET search_path = public, pg_temp`);
+    const tampered = await startAccount({ paths, room, Pool, db, env: REQUESTS, listenPort: 0 }).catch(error => error);
+    await tampered.close?.();
+    assert.equal(tampered.code, "E_TASK_REQUESTS_UNAVAILABLE");
+    await sql(`ALTER FUNCTION ${SUBMIT} SET search_path = pg_catalog, pg_temp`);
+  });
+
   await t.test("no claim code reached any operator output line", () => {
     assert.ok(codes.length >= 4);
     const all = printed.join("");

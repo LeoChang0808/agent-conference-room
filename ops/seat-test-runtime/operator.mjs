@@ -15,6 +15,10 @@
 //       init makes them for a new install. Core refuses to start without it.
 //   account roles
 //       The optional Account service's role seat_account, after account migrate.
+//   account requests migrate
+//       The owner's task-request table and its two reviewed functions (N1,
+//       office-account-task-request.mjs); run account roles after it to grant them.
+//       The service still keeps them off unless AI_OFFICE_ACCOUNT_TASK_REQUESTS is "true".
 //   owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
 //   owner claim issue <hours 1-8> | owner session revoke
 //       The owner bootstrap (cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md), run as the
@@ -59,7 +63,7 @@ async function rolePassword(path) {
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
   "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-  "owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
+  "account requests migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
   "owner session revoke | events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
@@ -198,14 +202,20 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
     if (command === "account") {
       const migrate = rest.length === 1 && rest[0] === "migrate";
       const bind = rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room";
-      if (!migrate && !bind) return usage();
+      const requests = rest.length === 2 && rest[0] === "requests" && rest[1] === "migrate";
+      if (!migrate && !bind && !requests) return usage();
       const room = await readConfig(paths.config);
       Pool ??= (await import("pg")).default.Pool;
       const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
       pool.on?.("error", () => {});
       try {
         const { bindAccount, migrateAccount } = await import("./account.mjs");
-        if (migrate) {
+        if (requests) {
+          // N1: the owner's task-request table and its two reviewed functions (default off in the service).
+          const { migrateTaskRequests } = await import("../../cloudflare-room/src/office-account-task-request.mjs");
+          const result = await migrateTaskRequests({ pool });
+          out(`task requests ${result.status}; nothing started, no seat or grant`);
+        } else if (migrate) {
           const result = await migrateAccount({ pool });
           out(`account schema ${result.account}; binding table ${result.board}`);
         } else {

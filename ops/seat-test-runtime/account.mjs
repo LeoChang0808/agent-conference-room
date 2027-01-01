@@ -10,6 +10,10 @@
 // consume function is present in its reviewed shape. The claim runs on the same
 // seat_account pool, which may only EXECUTE that function.
 //
+// The owner's task-request intake (office-account-task-request.mjs, N1) is off
+// unless AI_OFFICE_ACCOUNT_TASK_REQUESTS is exactly "true" (compose sets "false")
+// and both reviewed functions are present; a request is only stored as pending.
+//
 // Operator steps (operator.mjs), each explicit:
 //   account migrate   the Account read schema, if absent, and the binding table
 //   account bind --account-office <id> --account-room <id>
@@ -32,6 +36,7 @@ import { createAccountSessionRefresh } from "../../cloudflare-room/src/office-ac
 import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-account-test-seat-board.mjs";
 import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
 import { checkConsumeFunction, consumeOwnerClaim } from "../../cloudflare-room/src/office-account-owner-bootstrap.mjs";
+import { checkTaskRequestFunctions, createPgTaskRequestService } from "../../cloudflare-room/src/office-account-task-request.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { startAccountRelay } from "./account-preview.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
@@ -164,6 +169,13 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
       const claimScope = { environment: "test", accountOfficeId: account.accountOfficeId };
       ownerClaim = { scope: claimScope, consume: code => consumeOwnerClaim({ pool, ...claimScope, code }) };
     }
+    // The owner's task requests: explicit, default off, and only on both reviewed functions.
+    let taskRequests;
+    if (env.AI_OFFICE_ACCOUNT_TASK_REQUESTS === "true") {
+      if ((await checkTaskRequestFunctions({ pool })).state !== "current") throw coded("E_TASK_REQUESTS_UNAVAILABLE");
+      taskRequests = createPgTaskRequestService({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
+        officeId: room.officeId, roomId: room.roomId, enabled: true });
+    }
     const common = { environment: "test", now, enabled: true };
     const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: sceneSvg !== undefined, sceneSvg,
       scope: { officeId: account.accountOfficeId, roomId: account.accountRoomId }, listenPort,
@@ -171,9 +183,10 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
       reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
       refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
       logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),
-      ...(ownerClaim ? { ownerClaim } : {}) });
+      ...(ownerClaim ? { ownerClaim } : {}), ...(taskRequests ? { taskRequests } : {}) });
     const origin = await server.start();
-    return { origin, officePage: sceneSvg !== undefined, claimRoute: ownerClaim !== undefined, close: async () => { await server.close(); await pool.end(); } };
+    return { origin, officePage: sceneSvg !== undefined, claimRoute: ownerClaim !== undefined,
+      taskRequests: taskRequests !== undefined, close: async () => { await server.close(); await pool.end(); } };
   } catch (error) {
     await pool.end();
     throw error;
@@ -198,6 +211,7 @@ export async function runAccount({ signal, say, paths, env = process.env }) {
     await markReady(paths.run, paths.ready("account"));
     say(account.officePage ? "seat_runtime_account_ready" : "seat_runtime_account_ready_no_office_page");
     if (account.claimRoute) say("seat_runtime_account_owner_claim_route_on");
+    if (account.taskRequests) say("seat_runtime_account_task_requests_on");
     if (relay) say("seat_runtime_account_preview_relay_on");
     await untilAborted(signal);
   } finally {
