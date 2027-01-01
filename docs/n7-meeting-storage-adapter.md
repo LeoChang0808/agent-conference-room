@@ -28,12 +28,11 @@ in the dispatch-contract follow-up, not by broadening authentication here.
 No owner transcript, external seat connector, notification delivery, real model usage
 or UI/runtime integration is included.
 
-**Required security gate before enabling meeting-mode dispatch:** each individual mutation
-authenticates its acting seat and rechecks it again within the transaction, but the
-N7 v1 contribution record has only seat/time/content, not its reviewed credential epoch
-or generation. Following a revocation/reissue of a previously contributing seat, Dot's
-valid bearer alone cannot prove all three historical contributions still belong to the
-current authority epoch. The decision/dispatch integration must fail closed when a
-required contribution is stale, with a reviewed generation/epoch-binding and recovery
-contract that stores no bearer, digest, grant reference or secret. This source-only
-adapter does not claim that gate has been satisfied.
+**Required security gate before enabling meeting-mode dispatch (updated by N7-A):**
+The [N7 authority proof](n7-meeting-authority.md) binds all new PostgreSQL v2
+meetings to the three current authority epochs and room generation, and rejects
+new mutations if that proof goes stale. Existing v1 records remain historical and
+unbound, not authorized decisions. The future dispatch path must independently
+read the decided thread and recheck the pin within the same room-locked transaction
+as matching task creation/owner-request decision. A view or exact replay is not
+authorization. The runtime, actual connector and dispatch guard remain unwired.
