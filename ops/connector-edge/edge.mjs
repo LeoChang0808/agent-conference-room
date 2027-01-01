@@ -18,13 +18,19 @@
 //   CONNECTOR_EDGE_DUET_OAUTH  exactly "true" to add the Claude Duet pairing front; then also
 //   CONNECTOR_EDGE_CLIENT_ID   the pre-registered client ID, and
 //   CONNECTOR_EDGE_PAIRING     absolute pairing file path (owner 0600, owner-only directory)
+//   CONNECTOR_EDGE_DOT_OAUTH   exactly "true" to add the Dot (ChatGPT) client; then also
+//   CONNECTOR_EDGE_DOT_CLIENT_ID     its pre-registered client ID (not the Claude one)
+//   CONNECTOR_EDGE_DOT_REDIRECT_URI  the exact callback from that client's registration (https, on chatgpt.com or openai.com)
+//   CONNECTOR_EDGE_DOT_PAIRING       absolute pairing file path in a directory of its own (not Claude's, not any other edge directory)
+//   CONNECTOR_EDGE_TENANT, CONNECTOR_EDGE_OFFICE_ID, CONNECTOR_EDGE_ROOM_ID
+//                              the Test room this edge's gateway serves (server-selected); the Dot client is bound to it
 import { randomBytes } from "node:crypto";
 import { constants as FS, promises as fs, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createConnectorEdge, createFilePairingStore } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { createConnectorEdge, createFilePairingStore, OPENAI_REDIRECT_DOMAINS } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-seat-gate-client.mjs";
 import { createServiceIdentity } from "../../cloudflare-room/src/office-core-service-identity.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
@@ -43,7 +49,10 @@ const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z
 const CLIENT_ID = /^[A-Za-z0-9._-]{8,64}$/;
 const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTOR_EDGE_SOCKET", "CONNECTOR_EDGE_CONTROL",
   "CONNECTOR_EDGE_CORE_URL", "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
-  "CONNECTOR_EDGE_PAIRING"];
+  "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
+  "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID"];
+const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
+  "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
 const absolute = value => typeof value === "string" && isAbsolute(value) && resolve(value) === value && !value.includes("\0");
 const usage = reason => Object.assign(new TypeError("E_EDGE_CONFIG"), { code: "E_EDGE_CONFIG", reason });
@@ -68,7 +77,27 @@ export function loadEdgeConfig(env) {
   try { core = new URL(env.CONNECTOR_EDGE_CORE_URL); } catch { throw usage("core_url"); }
   if (core.protocol !== "http:" || core.pathname !== "/" || core.search || core.hash || core.username ||
     env.CONNECTOR_EDGE_CORE_URL.endsWith("/")) throw usage("core_url");
-  let oauth = null;
+  const { oauth, dot } = oauthSettings(env);
+  // Each pairing store is dedicated: not in the socket, control or key directory.
+  for (const settings of [oauth, dot].filter(Boolean)) {
+    const dir = dirname(settings.pairingPath);
+    if ([dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)].includes(dir)) {
+      throw usage("pairing_dir_shared");
+    }
+  }
+  return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
+    controlDir: env.CONNECTOR_EDGE_CONTROL, coreUrl: env.CONNECTOR_EDGE_CORE_URL, serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
+    oauth, dot });
+}
+
+/**
+ * The OAuth client settings alone (also read by the operator pairing command, so the client ID and pairing path it
+ * writes to are exactly the ones the edge reads). Claude: CONNECTOR_EDGE_DUET_OAUTH; Dot: CONNECTOR_EDGE_DOT_OAUTH.
+ * The Dot client needs its own client ID, the exact registered callback on an OpenAI domain, a pairing file in a
+ * directory of its own (never Claude's), and the server's Test room. Nothing here registers a client.
+ */
+export function oauthSettings(env) {
+  let oauth = null, dot = null;
   if (env.CONNECTOR_EDGE_DUET_OAUTH !== undefined) {
     if (env.CONNECTOR_EDGE_DUET_OAUTH !== "true") throw usage("duet_oauth");
     if (!CLIENT_ID.test(env.CONNECTOR_EDGE_CLIENT_ID ?? "") || !absolute(env.CONNECTOR_EDGE_PAIRING)) throw usage("duet_oauth");
@@ -76,9 +105,30 @@ export function loadEdgeConfig(env) {
   } else if (env.CONNECTOR_EDGE_CLIENT_ID !== undefined || env.CONNECTOR_EDGE_PAIRING !== undefined) {
     throw usage("duet_oauth");
   }
-  return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
-    controlDir: env.CONNECTOR_EDGE_CONTROL, coreUrl: env.CONNECTOR_EDGE_CORE_URL, serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
-    oauth });
+  if (env.CONNECTOR_EDGE_DOT_OAUTH !== undefined) {
+    if (env.CONNECTOR_EDGE_DOT_OAUTH !== "true" || !CLIENT_ID.test(env.CONNECTOR_EDGE_DOT_CLIENT_ID ?? "") ||
+      !absolute(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_oauth");
+    if (!openAiCallback(env.CONNECTOR_EDGE_DOT_REDIRECT_URI)) throw usage("dot_redirect");
+    const room = { tenant: env.CONNECTOR_EDGE_TENANT, officeId: env.CONNECTOR_EDGE_OFFICE_ID, roomId: env.CONNECTOR_EDGE_ROOM_ID };
+    if (!/^tenant-[a-z0-9-]{1,48}$/.test(room.tenant ?? "") || !/^office-test-[a-z0-9-]{1,48}$/.test(room.officeId ?? "") ||
+      !/^room-test-[a-z0-9-]{1,48}$/.test(room.roomId ?? "")) throw usage("dot_room");
+    if (oauth) {
+      if (oauth.clientId === env.CONNECTOR_EDGE_DOT_CLIENT_ID) throw usage("dot_client_shared");
+      if (dirname(oauth.pairingPath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_pairing_shared");
+    }
+    dot = Object.freeze({ clientId: env.CONNECTOR_EDGE_DOT_CLIENT_ID, redirectUri: env.CONNECTOR_EDGE_DOT_REDIRECT_URI,
+      pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING, room: Object.freeze(room) });
+  } else if (DOT_NAMES.some(name => env[name] !== undefined)) {
+    throw usage("dot_oauth");
+  }
+  return { oauth, dot };
+}
+
+function openAiCallback(value) {
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return url.protocol === "https:" && url.href === value && !url.search && !url.hash && !url.username && !url.password && !url.port &&
+    OPENAI_REDIRECT_DOMAINS.some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
 }
 
 /** Engaged (stopped) unless the control directory holds "run" and not "kill"; unreadable counts as engaged. */
@@ -94,9 +144,9 @@ export function controlKillSwitch(directory) {
   };
 }
 
-async function ownerOnlyDirectory(dir) {
-  const stat = await fs.lstat(dir);
-  if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || (uid() !== null && stat.uid !== uid())) throw usage("socket_dir");
+async function ownerOnlyDirectory(dir, reason = "socket_dir") {
+  const stat = await fs.lstat(dir).catch(() => null);
+  if (!stat || !stat.isDirectory() || (stat.mode & 0o077) !== 0 || (uid() !== null && stat.uid !== uid())) throw usage(reason);
 }
 
 /** Reads the service key file: a regular owner-only file with one link, {"keyId","secret": base64url of 32 bytes}. */
@@ -153,6 +203,8 @@ export async function startConnectorEdge(config, { gate, now = Date.now, log = (
     if (live) throw usage("socket_in_use");
     await fs.unlink(config.socketPath);
   }
+  // Each pairing directory must exist, be ours and be owner-only before anything listens.
+  for (const settings of [config.oauth, config.dot].filter(Boolean)) await ownerOnlyDirectory(dirname(settings.pairingPath), "pairing_dir");
   const killSwitch = controlKillSwitch(config.controlDir);
   const seatGate = gate ?? createCoreSeatGateClient({ enabled: true, baseUrl: config.coreUrl,
     identity: await readServiceIdentity(config.serviceKeyPath), limits: EDGE_CLIENT_LIMITS, now, random: size => randomBytes(size) });
@@ -161,7 +213,11 @@ export async function startConnectorEdge(config, { gate, now = Date.now, log = (
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),
-      inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS } : undefined });
+      inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS } : undefined,
+    room: config.dot ? { ...config.dot.room } : undefined,
+    dotOauth: config.dot ? { enabled: true, clientId: config.dot.clientId, redirectUri: config.dot.redirectUri,
+      pairings: createFilePairingStore(config.dot.pairingPath), inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS,
+      room: { ...config.dot.room } } : undefined });
   const server = createServer({ requestTimeout: 15000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createGatewayNodeListener(edge, EDGE_LISTENER_LIMITS));
   const previous = process.umask(0o177); // the socket is created 0600
@@ -182,7 +238,7 @@ export async function main(env = process.env, { out = text => process.stdout.wri
     return null;
   }
   const running = await startConnectorEdge(config, { log: entry => { if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`); } });
-  out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"}\n`);
+  out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"} dot=${config.dot ? "on" : "off"}\n`);
   const stop = () => running.close().then(() => { out("connector_edge_stopped\n"); process.exit(0); });
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);

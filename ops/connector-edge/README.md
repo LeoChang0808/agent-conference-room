@@ -7,6 +7,8 @@ This folder runs the edge from `cloudflare-room/EXTERNAL-TEST-CONNECTOR.md` as a
 | `edge.mjs` | Process entry: reads `CONNECTOR_EDGE_*`, refuses to start unless `CONNECTOR_EDGE_ENABLED` is exactly `true`, listens on **one Unix socket only** (0600, in an owner-only directory), never on TCP |
 | `compose.connector-edge.json` | Two services under profiles that nothing starts: `connector-edge` (internal `core` network only) and `cloudflared` (its own egress network only, no token) |
 | `edge.test.mjs` | Offline tests over a real Unix socket in a temp directory, with a fake seat gate |
+| `pair.mjs` | Operator pairing command bound to the edge's own settings (Claude or Dot) |
+| `dot.test.mjs`, `dot-oauth.env.example` | Dot client settings tests and a fictional example |
 
 ## Trust boundary
 
@@ -65,6 +67,23 @@ The four modules import only Node built-ins. The base image tag is a suggestion 
 - `CONNECTOR_EDGE_KEY_DIR`: holds `service.json` `{"keyId","secret"}` (owner-only, one link), the same service identity the core adapter verifies.
 - `CONNECTOR_EDGE_CONTROL_DIR`, `CONNECTOR_EDGE_TUNNEL_DIR`: owner-only directories on the operator host.
 - For stage 2 only: `CONNECTOR_EDGE_DUET_OAUTH=true`, `CONNECTOR_EDGE_CLIENT_ID`, `CONNECTOR_EDGE_PAIRING`, plus a read-write owner-only bind for the pairing directory (the edge removes the pairing after use). Duet also needs the seat gate's `inspect` to return `expiresAt`; until then the edge refuses every Duet sign-in.
+
+## Dot (ChatGPT) client settings (package L, default off)
+
+The edge can also run the separate Dot OAuth client (see `cloudflare-room/EXTERNAL-TEST-CONNECTOR.md`). It stays off unless `CONNECTOR_EDGE_DOT_OAUTH` is exactly `true`; Dot values without that flag stop the start. `dot-oauth.env.example` shows the shape with fictional values only.
+
+- `CONNECTOR_EDGE_DOT_CLIENT_ID`: the pre-registered client ID, never the Claude one.
+- `CONNECTOR_EDGE_DOT_REDIRECT_URI`: the exact callback from that client's registration: https, no query, fragment, port or userinfo, on `chatgpt.com` or `openai.com`. Nothing here guesses or registers it.
+- `CONNECTOR_EDGE_DOT_PAIRING`: an absolute file path in a directory of its own. It may not be Claude's pairing directory or the socket, control or key directory, and the directory must exist, be owned by the edge user and be owner-only (0700) before anything listens. Mount it read-write (the edge removes a pairing after use); no other service mounts it.
+- `CONNECTOR_EDGE_TENANT`, `CONNECTOR_EDGE_OFFICE_ID`, `CONNECTOR_EDGE_ROOM_ID`: the Test room this edge's gateway serves, chosen by the server. The Dot client is bound to it; request parameters cannot name a seat, tenant or room.
+
+Operator pairing (after the Dot bearer is issued on the local operator terminal):
+
+```sh
+node ops/connector-edge/pair.mjs dot --bearer-file <owner-only bearer file> --bearer-expires-at <issue expiry, ISO> [--ttl-minutes 10]
+```
+
+`pair.mjs` reads the same `CONNECTOR_EDGE_*` settings as the edge, so the client ID and pairing path are the configured ones (`--client-id` and `--out` are refused). It writes the pairing once (0600, never overwrites) and prints the code once; `pair.mjs claude` does the same for the Claude client.
 
 ## Shortest realistic first Test (after Leo's approvals)
 
