@@ -32,6 +32,7 @@ COPY cloudflare-room/src/portable-meeting-mcp.mjs cloudflare-room/src/portable-m
 COPY cloudflare-room/src/portable-office-task-mcp.mjs cloudflare-room/src/portable-office-task-mcp.mjs
 COPY tests/portable-runtime/meeting.mjs tests/portable-runtime/meeting.mjs
 COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
+COPY cloudflare-room/src/office-room-meeting-thread.mjs cloudflare-room/src/office-room-meeting-thread.mjs
 COPY tests/portable-runtime/office-task-mcp.mjs tests/portable-runtime/office-task-mcp.mjs
 COPY cloudflare-room/src/portable-mcp-credential-pg.mjs cloudflare-room/src/portable-mcp-credential-pg.mjs
 COPY cloudflare-room/schema/portable-mcp-credential-postgres.sql cloudflare-room/schema/portable-mcp-credential-postgres.sql
@@ -60,6 +61,7 @@ COPY cloudflare-room/src/office-account-refresh-pg.mjs cloudflare-room/src/offic
 COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-account-refresh.mjs
 COPY cloudflare-room/src/account-workspace-read.mjs cloudflare-room/src/account-workspace-read.mjs
 COPY cloudflare-room/src/portable-account-server.mjs cloudflare-room/src/portable-account-server.mjs
+COPY cloudflare-room/src/office-meeting-status.mjs cloudflare-room/src/office-meeting-status.mjs
 COPY cloudflare-room/src/account-ui.mjs cloudflare-room/src/account-ui.mjs
 COPY cloudflare-room/schema/office-account-signin-postgres.sql cloudflare-room/schema/office-account-signin-postgres.sql
 COPY cloudflare-room/schema/office-account-oidc-postgres.sql cloudflare-room/schema/office-account-oidc-postgres.sql

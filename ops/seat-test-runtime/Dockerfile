@@ -58,10 +58,12 @@ COPY cloudflare-room/src/office-mcp-events-store-pg.mjs cloudflare-room/src/offi
 COPY cloudflare-room/src/office-mcp-events-synthetic-callback.mjs cloudflare-room/src/office-mcp-events-synthetic-callback.mjs
 COPY cloudflare-room/src/office-mcp-events.mjs cloudflare-room/src/office-mcp-events.mjs
 COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
+COPY cloudflare-room/src/office-meeting-status.mjs cloudflare-room/src/office-meeting-status.mjs
 COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
 COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs
 COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs
 COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
+COPY cloudflare-room/src/office-room-meeting-thread.mjs cloudflare-room/src/office-room-meeting-thread.mjs
 COPY cloudflare-room/src/office-room-seat-operator-cli.mjs cloudflare-room/src/office-room-seat-operator-cli.mjs
 COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs
 COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs

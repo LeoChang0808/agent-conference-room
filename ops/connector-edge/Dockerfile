@@ -17,7 +17,9 @@ COPY --chown=0:0 --chmod=0444 cloudflare-room/src/office-auth-fixture.mjs \
     cloudflare-room/src/office-mcp-events-core-client.mjs \
     cloudflare-room/src/office-mcp-events-core.mjs \
     cloudflare-room/src/office-mcp-gateway.mjs \
+    cloudflare-room/src/office-room-meeting-thread.mjs \
     cloudflare-room/src/office-room-seat-credential.mjs \
+    cloudflare-room/src/office-room-storage-port.mjs \
     cloudflare-room/src/office-room-task-service.mjs \
     cloudflare-room/src/office-task-model.mjs \
     cloudflare-room/src/

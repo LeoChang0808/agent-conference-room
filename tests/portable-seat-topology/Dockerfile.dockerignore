@@ -7,6 +7,7 @@
 !cloudflare-room/src/office-mcp-gateway.mjs
 !cloudflare-room/src/office-room-seat-authority.mjs
 !cloudflare-room/src/office-room-seat-credential.mjs
+!cloudflare-room/src/office-room-meeting-thread.mjs
 !cloudflare-room/src/office-room-storage-pg.mjs
 !cloudflare-room/src/office-room-storage-port.mjs
 !cloudflare-room/src/office-room-task-service.mjs

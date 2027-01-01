@@ -31,9 +31,24 @@ assert.deepEqual(fs.readdirSync("/app").sort(), ["cloudflare-room", "ops"]);
 assert.deepEqual(fs.readdirSync("/app/ops/connector-edge"), ["edge.mjs"]);
 const entry = fs.statSync("/app/ops/connector-edge/edge.mjs");
 assert.equal(entry.uid, 0); assert.equal(entry.mode & 0o777, 0o444);
-const deps = fs.readdirSync("/app/cloudflare-room/src");
-assert.equal(deps.length, 13);
-assert.ok(deps.every(f => /^office-[a-z-]+\.mjs$/.test(f)));
+const deps = fs.readdirSync("/app/cloudflare-room/src").sort();
+assert.deepEqual(deps, [
+  "office-auth-fixture.mjs",
+  "office-connector-edge.mjs",
+  "office-connector-pairing-cli.mjs",
+  "office-core-seat-gate-client.mjs",
+  "office-core-seat-gate.mjs",
+  "office-core-service-identity.mjs",
+  "office-edge-link-key.mjs",
+  "office-mcp-events-core-client.mjs",
+  "office-mcp-events-core.mjs",
+  "office-mcp-gateway.mjs",
+  "office-room-meeting-thread.mjs",
+  "office-room-seat-credential.mjs",
+  "office-room-storage-port.mjs",
+  "office-room-task-service.mjs",
+  "office-task-model.mjs",
+].sort());
 for (const f of deps) {
   const st = fs.statSync("/app/cloudflare-room/src/" + f);
   assert.equal(st.uid, 0); assert.equal(st.mode & 0o777, 0o444);

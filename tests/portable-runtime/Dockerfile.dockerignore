@@ -27,6 +27,7 @@
 !cloudflare-room/src/portable-office-task-mcp.mjs
 !tests/portable-runtime/meeting.mjs
 !cloudflare-room/src/office-room-seat-credential.mjs
+!cloudflare-room/src/office-room-meeting-thread.mjs
 !tests/portable-runtime/office-task-mcp.mjs
 !cloudflare-room/src/portable-mcp-credential-pg.mjs
 !cloudflare-room/schema/portable-mcp-credential-postgres.sql
@@ -49,6 +50,7 @@
 !cloudflare-room/src/office-account-refresh.mjs
 !cloudflare-room/src/account-workspace-read.mjs
 !cloudflare-room/src/portable-account-server.mjs
+!cloudflare-room/src/office-meeting-status.mjs
 !cloudflare-room/src/account-ui.mjs
 !cloudflare-room/schema/office-account-signin-postgres.sql
 !cloudflare-room/schema/office-account-oidc-postgres.sql
