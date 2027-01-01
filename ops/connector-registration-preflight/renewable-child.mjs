@@ -9,15 +9,16 @@ export async function runRenewableChild({lease,readLease,file,args,stdio='ignore
   assert.ok(typeof readLease==='function');
   lease.status(750);
   const started=performance.now(), child=spawn(file,args,{stdio,shell:false,env:{PATH:'/usr/local/bin:/usr/bin:/bin',HOME:'/tmp'}});
-  let reason='child_exit',stopping=false,forced=false,timer;
+  let reason='child_exit',fault=null,stopping=false,forced=false,timer;
   const stop=why=>{if(stopping)return;stopping=true;reason=why;lease.stop();child.kill('SIGTERM');
     timer=setTimeout(()=>{forced=true;child.kill('SIGKILL');},400);};
-  const check=()=>{if(stopping)return;try{lease.renew(readLease());lease.status(750);}catch{stop('lease_refused_or_expired');}};
+  const check=()=>{if(stopping)return;let raw;try{raw=readLease();}catch{fault='lease_read';stop('lease_refused_or_expired');return;}
+    try{lease.renew(raw);lease.status(750);}catch{fault='lease_validation_or_expiry';stop('lease_refused_or_expired');}};
   const watch=setInterval(check,100);
   const term=()=>stop('parent_signal');
   process.once('SIGTERM',term);process.once('SIGINT',term);
   let result;
   try{result=await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal}));});}
   finally{clearInterval(watch);clearTimeout(timer);process.removeListener('SIGTERM',term);process.removeListener('SIGINT',term);lease.stop();}
-  return Object.freeze({reason,forced,...result,elapsedMs:Math.round(performance.now()-started)});
+  return Object.freeze({reason,fault,forced,...result,elapsedMs:Math.round(performance.now()-started)});
 }

@@ -106,11 +106,30 @@ test('actual stubborn local child continues through renewal and dies at overall 
   const renew=setTimeout(()=>{raw=make(Date.now(),s+2600,2);},350);
   try{
     const result=await runRenewableChild({lease,readLease:()=>raw,file:process.execPath,args:['-e','process.on("SIGTERM",()=>{});setInterval(()=>{},1000)']});
-    assert.equal(result.reason,'lease_refused_or_expired');assert.equal(result.signal,'SIGKILL');assert.ok(result.elapsedMs>1700&&result.elapsedMs<2800);
+    assert.equal(result.reason,'lease_refused_or_expired');assert.equal(result.signal,'SIGKILL');assert.equal(result.fault,'lease_validation_or_expiry');assert.ok(result.elapsedMs>1700&&result.elapsedMs<2800);
   }finally{clearTimeout(renew);}
 });
 test('missing/invalid updated file forces live child close before initial expiry',async()=>{
   const s=Date.now(),raw=make(s,s+4000,1),lease=createRenewableLease(approval(s,s+6000,raw),raw);
   const result=await runRenewableChild({lease,readLease:()=>{throw Error('missing')},file:process.execPath,args:['-e','setInterval(()=>{},1000)']});
-  assert.equal(result.reason,'lease_refused_or_expired');assert.ok(result.elapsedMs<2000);
+  assert.equal(result.reason,'lease_refused_or_expired');assert.equal(result.fault,'lease_read');assert.ok(result.elapsedMs<2000);
+});
+test('deterministic old-open-inode atomic replacement only: reopen fresh exact file once, never old bytes',async()=>{
+ const fs=(await import('node:fs')).default,{syncBuiltinESMExports}=await import('node:module');
+ const dir=await mkdtemp(join(tmpdir(),'lease-rename-'));await chmod(dir,0o700);
+ const p=join(dir,'lease.json'),uid=process.getuid(),orig=fs.readSync;
+ function replace(name,data){const next=join(dir,'next');fs.writeFileSync(next,data,{mode:0o600});fs.renameSync(next,join(dir,name));}
+ async function tryCase(name,action,check){
+  const target=join(dir,name);fs.rmSync(target,{force:true});fs.writeFileSync(target,'old',{mode:0o600});let calls=0;
+  fs.readSync=function(...args){const n=orig.apply(this,args);if(n>0){calls++;action(calls,target);}return n;};syncBuiltinESMExports();
+  try{check(()=>readTrustedLease(dir,uid,name));}finally{fs.readSync=orig;syncBuiltinESMExports();}
+ }
+ try{
+  await tryCase('lease.json',n=>{if(n===1)replace('lease.json','new');},run=>assert.equal(run(),'new'));
+  await tryCase('lease.json',(n,target)=>{if(n===1)fs.unlinkSync(target);},run=>assert.throws(run));
+  await tryCase('lease.json',(n,target)=>{if(n===1)fs.writeFileSync(target,'bad');},run=>assert.throws(run));
+  await tryCase('lease.json',(n,target)=>{if(n===1){fs.unlinkSync(target);fs.symlinkSync(join(dir,'missing'),target);}},run=>assert.throws(run));
+  await tryCase('lease.json',n=>{if(n===1)replace('lease.json','new');if(n===2)replace('lease.json','newer');},run=>assert.throws(run));
+  await tryCase('session.json',n=>{if(n===1)replace('session.json','new');},run=>assert.throws(run));
+ }finally{await rm(dir,{recursive:true,force:true});}
 });

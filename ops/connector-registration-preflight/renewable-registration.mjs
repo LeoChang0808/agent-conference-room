@@ -23,16 +23,32 @@ export function readTrustedLease(dir,uid,name='lease.json'){
     else assert.ok((d.mode&0o022)===0||(d.mode&0o1000)!==0);
     if(at==='/')break;
   }
-  const fd=openSync(join(dir,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-  try{
-    const s=fstatSync(fd);
-    assert.ok(s.isFile()&&s.nlink===1&&s.uid===uid&&(s.mode&0o777)===0o600&&s.size>0&&s.size<=max);
-    const bytes=Buffer.alloc(s.size);let offset=0;
-    while(offset<bytes.length){const n=readSync(fd,bytes,offset,bytes.length-offset,null);assert.ok(n>0);offset+=n;}
-    assert.equal(readSync(fd,Buffer.alloc(1),0,1,null),0);const raw=bytes.toString('utf8');assert.ok(Buffer.byteLength(raw)===s.size);
-    const after=fstatSync(fd);assert.ok(after.dev===s.dev&&after.ino===s.ino&&after.size===s.size&&after.mtimeMs===s.mtimeMs&&after.ctimeMs===s.ctimeMs);
-    return raw;
-  }finally{closeSync(fd);}
+  // An atomic rename can unlink an already open old inode while its
+  // immutable bytes are being read. Recognize ONLY that distinct case and
+  // reopen the exact current path once; never return the unlinked bytes.
+  let unlinked=null;
+  for(let attempt=0;attempt<2;attempt++){
+    const fd=openSync(join(dir,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+      const s=fstatSync(fd);
+      assert.ok(s.isFile()&&s.nlink===1&&s.uid===uid&&(s.mode&0o777)===0o600&&s.size>0&&s.size<=max);
+      if(unlinked)assert.ok(s.dev!==unlinked.dev||s.ino!==unlinked.ino);
+      const bytes=Buffer.alloc(s.size);let offset=0;
+      while(offset<bytes.length){const n=readSync(fd,bytes,offset,bytes.length-offset,null);assert.ok(n>0);offset+=n;}
+      assert.equal(readSync(fd,Buffer.alloc(1),0,1,null),0);
+      const raw=bytes.toString('utf8');assert.ok(Buffer.byteLength(raw)===s.size);
+      const after=fstatSync(fd);
+      const unchanged=after.isFile()&&after.dev===s.dev&&after.ino===s.ino&&after.size===s.size&&
+        after.mtimeMs===s.mtimeMs&&after.mode===s.mode&&after.uid===s.uid&&after.gid===s.gid;
+      assert.ok(unchanged);
+      if(after.nlink===1&&after.ctimeMs===s.ctimeMs)return raw;
+      if(name==='lease.json'&&attempt===0&&after.nlink===0&&after.ctimeMs>=s.ctimeMs){
+        unlinked=s;continue; // close in finally, then one exact secure reopen.
+      }
+      throw Error('lease file changed');
+    }finally{closeSync(fd);}
+  }
+  throw Error('lease file changed');
 }
 
 const command=Object.freeze(['tunnel','--protocol','quic','--edge-ip-version','4','--no-autoupdate','--metrics','127.0.0.1:20241','run','--token-file','/run/cloudflared-token']);
@@ -70,7 +86,9 @@ if(isMain){
     console.log(JSON.stringify({event:'renewable_child_exit',...result}));
     // No local child exit is proof of an authorized successful Test. An unsolicited
     // child exit or lease stop requires host-side readback and cannot signal PASS.
-    if(result.reason!=='parent_signal')process.exitCode=1;
+    if(result.reason==='child_exit')process.exitCode=21;
+    else if(result.reason==='lease_refused_or_expired')process.exitCode=result.fault==='lease_read'?22:23;
+    else if(result.reason!=='parent_signal')process.exitCode=24;
   }finally{await resolver.close();}
- }catch{console.error('renewable_test_refused');process.exitCode=1;}
+ }catch{console.error('renewable_test_refused');process.exitCode=24;}
 }
