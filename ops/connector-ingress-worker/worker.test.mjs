@@ -406,3 +406,75 @@ test("redirects: only the edge's 302 from POST /authorize to a registered callba
   const fromGet = fakeEdge(() => new Response(null, { status: 302, headers: { location: passes[0] } }));
   assert.equal((await handleIngress(new Request(ORIGIN + "/authorize?state=s"), env(fromGet))).status, 502, "never from GET");
 });
+
+// --- C2.2 (Dot's QA): no late side effect after the deadline ---
+
+const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test("no upstream call ever after a 408: complete POST bytes without EOF, where cancel ends the pending read", async () => {
+  const edge = fakeEdge();
+  // Two declared bytes arrive, then no end of stream; cancelling the reader makes the pending read settle as done,
+  // which is exactly what used to let the run resume and call the binding after the 408.
+  const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([123, 125])); }, pull: () => new Promise(() => {}) });
+  const response = await handleIngress(raw(ORIGIN + "/mcp", "POST", { "content-length": "2", "content-type": "application/json" }, body),
+    env(edge), { deadlineMs: 10 });
+  assert.deepEqual([response.status, await json(response)], [408, { error: "request_timeout" }]);
+  await settle(60);
+  assert.equal(edge.calls.length, 0, "no late call");
+});
+
+test("no upstream call after a 408 for stalled zero-body GET and DELETE either", async () => {
+  for (const request of [raw(ORIGIN + EDGE_PATHS.serverMetadata, "GET", {}, new ReadableStream({ pull: () => new Promise(() => {}) })),
+    raw(ORIGIN + "/mcp", "DELETE", {}, new ReadableStream({ pull: () => new Promise(() => {}) }))]) {
+    const edge = fakeEdge();
+    const response = await handleIngress(request, env(edge), { deadlineMs: 10 });
+    assert.deepEqual([response.status, await json(response)], [408, { error: "request_timeout" }], request.method);
+    await settle(60);
+    assert.equal(edge.calls.length, 0, request.method + ": no late call");
+  }
+});
+
+test("a late upstream answer after the 502: its body is never read, is cancelled without waiting, and is left unlocked", async () => {
+  for (const hostileCancel of [false, true]) {
+    let pulled = 0, cancelled = 0;
+    const late = new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(8)); },
+      cancel() { cancelled++; return hostileCancel ? new Promise(() => {}) : undefined; } }, { highWaterMark: 0 });
+    let resolveLate;
+    const edge = fakeEdge(() => new Promise(resolve => { resolveLate = () => resolve(new Response(late, { status: 200 })); }));
+    const alive = setTimeout(() => {}, 1000);
+    const response = await handleIngress(post("/mcp", INIT), env(edge), { deadlineMs: 10 });
+    assert.deepEqual([response.status, await json(response)], [502, { error: "outcome_unknown" }]);
+    resolveLate();
+    await settle(30);
+    clearTimeout(alive);
+    assert.equal(pulled, 0, "never read");
+    assert.equal(cancelled, 1, "cancelled once");
+    assert.equal(late.locked, false, "no lock left behind");
+    assert.equal(edge.calls.length, 1);
+  }
+});
+
+test("a response read that settles after the deadline is not used, and its reader is released", async () => {
+  let release;
+  const slow = new ReadableStream({ pull(c) { return new Promise(resolve => { release = () => { try { c.enqueue(new Uint8Array(4)); c.close(); } catch {} resolve(); }; }); } },
+    { highWaterMark: 0 });
+  const edge = fakeEdge(() => new Response(slow, { status: 200 }));
+  const alive = setTimeout(() => {}, 1000);
+  const response = await handleIngress(new Request(ORIGIN + EDGE_PATHS.serverMetadata), env(edge), { deadlineMs: 10 });
+  assert.deepEqual([response.status, await json(response)], [502, { error: "upstream_unavailable" }]);
+  release?.();
+  await settle(30);
+  clearTimeout(alive);
+  assert.equal(slow.locked, false);
+});
+
+test("redirect trust boundary: the Worker checks shape only; the exact registered callback is the edge's check", async () => {
+  // An https path under chatgpt.com that no client registered passes the Worker's shape check. The edge refuses any
+  // redirect URI other than the client's registered one before it answers 302, so such a 302 never comes from it.
+  const location = `https://chatgpt.com/unregistered/path?iss=${encodeURIComponent(ORIGIN)}`;
+  const edge = fakeEdge(() => new Response(null, { status: 302, headers: { location } }));
+  const response = await handleIngress(post("/authorize", "request=r", { "content-type": "application/x-www-form-urlencoded" }), env(edge));
+  assert.equal(response.status, 302);
+  const source = await (await import("node:fs/promises")).readFile(new URL("worker.mjs", import.meta.url), "utf8");
+  assert.ok(source.replace(/\s*\/\/\s*|\s*\*\s*/g, " ").includes("the edge enforces the exact registered redirect URI"));
+});

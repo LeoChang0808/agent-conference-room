@@ -11,7 +11,9 @@
 //   POST and reads at most 16 KiB (the edge listener's limit, as session A's relay); no body on GET/DELETE;
 // - calls env.EDGE.fetch (the single Workers VPC Service binding) once, to https://<public host><path>, with
 //   redirect "manual" and no retry; one finite 15 s deadline covers admission, the binding call and the response, even
-//   when the binding or a stream ignores AbortSignal, and no cancel is ever waited on;
+//   when the binding or a stream ignores AbortSignal, and no cancel is ever waited on; once the deadline passes an
+//   irrevocable expired state (set before any abort or cancel) stops the request: no binding call after a 408, no
+//   read result used, and a late answer's body is cancelled unread and left unlocked;
 // - returns the edge's status and body unchanged, buffered up to 256 KiB, with a fixed response header allowlist and
 //   no-store; 101/204/205/304 bodyless; the only redirect passed is the edge's OAuth 302 from POST /authorize to a
 //   provider callback carrying this host as `iss`; anything else from upstream (throw, timeout, redirect, over-long body)
@@ -95,16 +97,33 @@ function drop(target) {
   try { Promise.resolve(target?.cancel?.()).catch(() => {}); } catch {}
 }
 
-/** Reads at most `limit` bytes; null when the stream is longer. Registers its reader so a deadline can drop it. */
-async function readBounded(stream, limit, open) {
+class Expired extends Error {}
+
+/** Throws once the deadline has passed: no read result, subrequest or response is used after that point. */
+function live(state) {
+  if (state.expired) throw new Expired("expired");
+}
+
+/** Releases a reader's lock if that is possible now; never throws, never waits. */
+function release(reader) {
+  try { reader.releaseLock(); } catch {}
+}
+
+/**
+ * Reads at most `limit` bytes; null when the stream is longer. Registers its reader so a deadline can drop it, and
+ * stops (throwing Expired) as soon as a read settles after the deadline, without looking at what it returned.
+ */
+async function readBounded(stream, limit, state) {
   if (stream === null || stream === undefined) return new Uint8Array(0);
+  live(state);
   const reader = stream.getReader();
-  open?.add(reader);
+  state.open.add(reader);
   const chunks = [];
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      live(state);
       if (done) break;
       if (!(value instanceof Uint8Array)) throw new TypeError("Not bytes");
       total += value.byteLength;
@@ -114,8 +133,12 @@ async function readBounded(stream, limit, open) {
       }
       chunks.push(value);
     }
+  } catch (error) {
+    if (error instanceof Expired) drop(reader);
+    throw error;
   } finally {
-    open?.delete(reader);
+    state.open.delete(reader);
+    release(reader);
   }
   const out = new Uint8Array(total);
   let at = 0;
@@ -124,7 +147,7 @@ async function readBounded(stream, limit, open) {
 }
 
 /** The checks before anything leaves: [error response] or [null, path, search, headers, body]. */
-async function admit(request, settings, open) {
+async function admit(request, settings, state) {
   let url;
   if (typeof request?.url !== "string" || request.url.length > INGRESS_LIMITS.maxUrlLength || request.url.includes("#")) {
     return [fixed(400, "bad_request")];
@@ -175,12 +198,12 @@ async function admit(request, settings, open) {
     if (declared === null || !/^(0|[1-9][0-9]{0,5})$/.test(declared)) return [fixed(411, "length_required")];
     const length = Number(declared);
     if (length > INGRESS_LIMITS.maxBodyBytes) return [fixed(413, "body_too_large")];
-    body = await readBounded(request.body, INGRESS_LIMITS.maxBodyBytes, open);
+    body = await readBounded(request.body, INGRESS_LIMITS.maxBodyBytes, state);
     if (body === null) return [fixed(413, "body_too_large")];
     if (body.byteLength !== length) return [fixed(400, "bad_request")];
   } else {
     if (declared !== null && declared !== "0") return [fixed(400, "bad_request")];
-    const rest = await readBounded(request.body, 0, open);
+    const rest = await readBounded(request.body, 0, state);
     if (rest === null) return [fixed(400, "bad_request")];
     body = undefined;
     headers.delete("content-length");
@@ -192,12 +215,22 @@ async function admit(request, settings, open) {
 async function relay(settings, method, path, search, headers, body, state) {
   const failed = () => mayChangeState(method, path) ? fixed(502, "outcome_unknown") : fixed(502, "upstream_unavailable");
   let upstream;
+  // The last check before anything leaves: once the deadline has passed (and 408 may already be answered), never call.
+  live(state);
+  const outgoing = new Request(`https://${settings.host}${path}${search}`,
+    { method, headers, body, redirect: "manual", signal: state.controller.signal });
+  live(state);
+  state.sent = true;
   try {
-    state.sent = true;
-    upstream = await settings.edge.fetch(new Request(`https://${settings.host}${path}${search}`,
-      { method, headers, body, redirect: "manual", signal: state.controller.signal }));
+    upstream = await settings.edge.fetch(outgoing);
   } catch {
+    live(state);
     return failed();
+  }
+  // A late answer (after the deadline's 502): its body is dropped unread, never waited on.
+  if (state.expired) {
+    drop(upstream?.body);
+    live(state);
   }
   if (!(upstream instanceof Response)) return failed();
   const status = upstream.status;
@@ -208,8 +241,9 @@ async function relay(settings, method, path, search, headers, body, state) {
   }
   let data;
   try {
-    data = await readBounded(upstream.body, INGRESS_LIMITS.maxResponseBytes, state.open);
-  } catch {
+    data = await readBounded(upstream.body, INGRESS_LIMITS.maxResponseBytes, state);
+  } catch (error) {
+    if (error instanceof Expired) throw error;
     return failed();
   }
   if (data === null) return failed();
@@ -230,7 +264,13 @@ async function relay(settings, method, path, search, headers, body, state) {
   }
 }
 
-/** The edge's one redirect: 302 from POST /authorize to a registered provider callback, with this host as `iss`. */
+/**
+ * The edge's one redirect: 302 from POST /authorize with this host as `iss`. Trust boundary: the Worker checks only its
+ * shape (https, no user info, port or fragment; Claude's exact callback URL, or an https host on or under chatgpt.com or
+ * openai.com; exactly one `iss` equal to this host). It does not know which callback each client registered: the edge
+ * enforces the exact registered redirect URI (RFC 6749 4.1.2.1) before it ever answers 302. The Worker keeps no list of
+ * registered callbacks and adds none without a reviewed contract.
+ */
 function trustedRedirect(settings, method, path, status, location) {
   if (status !== 302 || method !== "POST" || path !== INGRESS_PATHS.authorize || typeof location !== "string") return false;
   let target;
@@ -246,10 +286,12 @@ function trustedRedirect(settings, method, path, status, location) {
 async function run(request, settings, state) {
   let admitted;
   try {
-    admitted = await admit(request, settings, state.open);
-  } catch {
+    admitted = await admit(request, settings, state);
+  } catch (error) {
+    if (error instanceof Expired) throw error;
     return fixed(400, "bad_request");
   }
+  live(state);
   const [refusal, path, search, headers, body] = admitted;
   if (refusal) return refusal;
   state.mutating = mayChangeState(request.method, path);
@@ -265,7 +307,7 @@ export async function handleIngress(request, env, options = {}) {
   const settings = ingressSettings(env);
   if (!settings) return fixed(503, "unavailable");
   const deadlineMs = options.deadlineMs ?? INGRESS_LIMITS.deadlineMs;
-  const state = { sent: false, mutating: true, open: new Set(), controller: new AbortController() };
+  const state = { sent: false, expired: false, mutating: true, open: new Set(), controller: new AbortController() };
   let timer;
   const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), deadlineMs); });
   let answer;
@@ -275,6 +317,8 @@ export async function handleIngress(request, env, options = {}) {
     clearTimeout(timer);
   }
   if (answer instanceof Response) return answer;
+  // Irrevocable, and set before abort and cancel: anything they make settle sees it and stops (no late subrequest).
+  state.expired = true;
   try { state.controller.abort(); } catch {}
   for (const reader of state.open) drop(reader);
   state.open.clear();
