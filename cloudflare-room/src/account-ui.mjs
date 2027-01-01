@@ -100,9 +100,14 @@ h1{font-size:clamp(2.2rem,5vw,3.7rem);letter-spacing:-.035em;line-height:1.07;ma
 .panel{min-width:0;background:white;border:1px solid #ccdbe5;border-radius:19px;box-shadow:0 12px 35px #193a5415;padding:clamp(20px,4vw,36px)}
 h2{font-size:1.45rem;line-height:1.25;margin:0 0 12px}#status{color:#425b6d;margin:0 0 16px;overflow-wrap:anywhere}
 label{display:block;font-weight:650;margin-bottom:5px}
-input,button{font:inherit}input{width:100%;min-width:0;border:1px solid #9cb3c4;border-radius:8px;padding:10px 12px;color:inherit;background:#fff}
+input,button,textarea{font:inherit}input,textarea{width:100%;min-width:0;border:1px solid #9cb3c4;border-radius:8px;padding:10px 12px;color:inherit;background:#fff}
 button{border:1px solid transparent;border-radius:8px;min-height:44px;padding:9px 14px;background:#176488;color:white;font-weight:650;cursor:pointer}
-button:disabled{opacity:.58;cursor:wait}input:focus-visible,button:focus-visible{outline:3px solid #63a3be;outline-offset:2px}
+button:disabled{opacity:.58;cursor:wait}input:focus-visible,button:focus-visible,textarea:focus-visible{outline:3px solid #63a3be;outline-offset:2px}
+textarea{resize:vertical;min-height:96px}#task-form label+input,#task-form label+textarea{margin-bottom:10px}
+.task-list{list-style:none;margin:0 0 16px;padding:0;display:grid;gap:8px}
+.task-list li{padding:10px 12px;border:1px solid #d7e5eb;border-radius:10px;background:#f7fafc;overflow-wrap:anywhere}
+.task-list strong{display:block}.task-list small{display:block;color:#536c7b}.task-list p{margin:6px 0 0;white-space:pre-wrap;color:#34495a}
+.task-note{font-size:.9rem}#task-requests h3{font-size:1.05rem;margin:18px 0 8px}
 .google{width:100%;background:#fff;color:#183149;border:1px solid #9cb3c4}.secondary{background:#e6eef4;color:#193c54}
 .divider{display:flex;align-items:center;gap:10px;margin:17px 0;color:#536c7b;font-size:.85rem}
 .divider::before,.divider::after{content:"";height:1px;background:#dbe5eb;flex:1}
@@ -138,6 +143,26 @@ const copy = {
     linkReady:"兩種方式皆已驗證。", googleVerify:"使用 Google 驗證", verifyLink:"驗證 Email", finishLink:"完成連結", cancelLink:"取消連結",
     linkExpired:"連結已過期，請重新開始。", linkError:"驗證或連結未完成，請重新檢查或重試。", linkDone:"登入方式已連結。",
     room:"合成工作區", readOnly:"唯讀", revision:"修訂版本", refresh:"重新檢查", logout:"登出",
+    taskPanel:"任務需求", taskHelp:"送出的需求會是「待處理」。Dot 之後會審閱、分派；送出不會自動啟動任何 agent、提供者或授權，也不能指定座席。",
+    taskTitleLabel:"標題", taskDescriptionLabel:"說明（選填）", taskSubmit:"送出需求", taskReload:"重新讀取",
+    taskSent:"需求已送出，狀態：待處理。", taskAlready:"這個需求先前已送出，沒有重複建立。",
+    taskConflict:"這個需求碼已用於不同內容。請再送出一次，會用新的需求碼。", taskLimit:"這個房間已有 50 個待處理需求，請等 Dot 處理後再送。",
+    taskInvalid:"標題需 1 到 120 字、不能有控制字元；說明最多 2000 字，只能換行。", taskSignedOut:"登入已失效，請重新領取 owner session。",
+    taskRetry:"無法確認是否已送出。再按一次送出會用同一個需求碼，不會重複建立。", taskFailed:"需求沒有送出，請重新整理頁面後再試。",
+    taskMine:"我的需求", taskNone:"還沒有需求。", taskListUnknown:"目前無法讀取需求清單，不代表沒有需求。", taskTruncated:"只顯示最新 20 筆。",
+    taskBoard:"任務區（Test 真實座席，只讀）", taskTimeline:"最近事件", taskBoardUnknown:"目前無法讀取任務區，不代表沒有任務。",
+    taskBoardEmpty:"這間 Test 房間目前沒有任務。", taskNoEvents:"沒有已讀取的事件。",
+    taskLinkNote:"需求還不會連到任務區的任務；Dot 接手建立任務後，進度、完成與驗收才會出現在任務區。Agent 是否在線未知。",
+    taskCreatedAt:"送出時間", taskReadAt:"讀取時間", operator:"operator", unknownStatus:"未知狀態",
+    "status.pending":"待處理", "status.triaged":"已分流", "status.assigned":"已指派", "status.in_progress":"進行中", "status.completed":"已完成",
+    "status.accepted":"已驗收", "status.declined":"已婉拒", "status.withdrawn":"已撤回",
+    "state.assigned":"已指派", "state.acknowledged":"已確認", "state.in_progress":"進行中", "state.blocked":"受阻", "state.reported":"已回報，待核對",
+    "state.verified":"已驗收", "state.needs_work":"需修正", "state.closed":"已結案", "state.cancelled":"已取消",
+    "event.task.created":"建立任務", "event.task.acknowledged":"確認接單", "event.task.started":"開始", "event.task.blocked":"受阻",
+    "event.task.unblocked":"解除受阻", "event.task.reported":"完成回報（自報）", "event.task.verified":"核對通過", "event.task.needs_work":"退回修正",
+    "event.task.closed":"結案", "event.task.cancelled":"取消", "event.question.asked":"提問", "event.question.answered":"回答",
+    "event.progress.posted":"進度", "event.handoff.proposed":"交接", "event.next_step.set":"下一步", "event.event.corrected":"更正",
+    "event.handoff.observed":"觀察到的交接", "event.handoff.accepted":"觀察交接的核對決定",
   },
   en: {
     brand:"AI Office", test:"Synthetic Test", heading:"Account & workspace", intro:"Sign in to view your approved synthetic workspace.",
@@ -157,6 +182,28 @@ const copy = {
     linkReady:"Both methods are verified.", googleVerify:"Verify with Google", verifyLink:"Verify Email", finishLink:"Finish linking", cancelLink:"Cancel linking",
     linkExpired:"Linking expired. Start again.", linkError:"Verification or linking did not complete. Check again or retry.", linkDone:"Sign-in method linked.",
     room:"Synthetic workspace", readOnly:"Read-only", revision:"Revision", refresh:"Check again", logout:"Sign out",
+    taskPanel:"Task requests", taskHelp:"A request you send starts as Pending. Dot reviews and assigns it later; sending starts no agent, provider or grant, and can't pick a seat.",
+    taskTitleLabel:"Title", taskDescriptionLabel:"Description (optional)", taskSubmit:"Send request", taskReload:"Read again",
+    taskSent:"Request sent. Status: Pending.", taskAlready:"This request was already sent; no duplicate was made.",
+    taskConflict:"That request key was used for different text. Send again to use a new key.", taskLimit:"This room already has 50 pending requests. Send again once Dot has handled some.",
+    taskInvalid:"The title needs 1 to 120 characters with no control characters; the description allows up to 2000 characters and line breaks only.",
+    taskSignedOut:"Your session has ended. Claim a new owner session.",
+    taskRetry:"It isn't known whether the request went through. Sending again reuses the same key, so no duplicate is made.",
+    taskFailed:"The request wasn't sent. Reload the page and try again.",
+    taskMine:"My requests", taskNone:"No requests yet.", taskListUnknown:"The request list can't be read right now; that doesn't mean there are none.", taskTruncated:"Showing the newest 20.",
+    taskBoard:"Task board (Test real seats, read-only)", taskTimeline:"Recent events", taskBoardUnknown:"The task board can't be read right now; that doesn't mean there are no tasks.",
+    taskBoardEmpty:"This Test room has no tasks.", taskNoEvents:"No events were read.",
+    taskLinkNote:"Requests aren't linked to board tasks yet. Progress, completion and acceptance appear on the board once Dot creates a task for one. Agent presence is unknown.",
+    taskCreatedAt:"Sent", taskReadAt:"Read at", operator:"operator", unknownStatus:"Unknown status",
+    "status.pending":"Pending", "status.triaged":"Triaged", "status.assigned":"Assigned", "status.in_progress":"In progress", "status.completed":"Completed",
+    "status.accepted":"Accepted", "status.declined":"Declined", "status.withdrawn":"Withdrawn",
+    "state.assigned":"Assigned", "state.acknowledged":"Acknowledged", "state.in_progress":"In progress", "state.blocked":"Blocked", "state.reported":"Reported, awaiting check",
+    "state.verified":"Verified", "state.needs_work":"Needs work", "state.closed":"Closed", "state.cancelled":"Cancelled",
+    "event.task.created":"Task created", "event.task.acknowledged":"Acknowledged", "event.task.started":"Started", "event.task.blocked":"Blocked",
+    "event.task.unblocked":"Unblocked", "event.task.reported":"Reported (self-report)", "event.task.verified":"Check passed", "event.task.needs_work":"Sent back",
+    "event.task.closed":"Closed", "event.task.cancelled":"Cancelled", "event.question.asked":"Question", "event.question.answered":"Answer",
+    "event.progress.posted":"Progress", "event.handoff.proposed":"Handoff", "event.next_step.set":"Next step", "event.event.corrected":"Correction",
+    "event.handoff.observed":"Observed handoff", "event.handoff.accepted":"Decision on observed handoff",
   },
 };
 const $ = id => document.getElementById(id);
@@ -199,6 +246,7 @@ function render() {
   $("revision").textContent = room?.revision ?? "";
   renderLink();
   document.querySelectorAll(".panel button").forEach(button => { button.disabled = busy; });
+  renderTasks();
 }
 
 async function refresh() {
@@ -216,6 +264,7 @@ async function refresh() {
     } else throw Error();
   } catch { state = "error"; }
   await refreshLink();
+  await loadTasks();
   render();
 }
 
@@ -428,11 +477,168 @@ $("claim-form")?.addEventListener("submit", async event => {
   if (!claimed) { notice = "claimFailed"; render(); return; }
   await refresh();
 });
+
+// Owner task requests (only when the server mounted them: #task-requests exists). A request is
+// only ever sent as "pending"; this page shows what the server and the real-seat board return,
+// nothing invented. The request key is made once per intended request and reused on retry.
+const taskPanel = $("task-requests");
+const SEATS = { dot:"Dot", claude:"Claude Duet", grok:"Grok Bot" };
+const REQUEST_STATUSES = ["pending","triaged","assigned","in_progress","completed","accepted","declined","withdrawn"];
+let taskIntent, taskNotice = "", taskBusy = false, taskRequests, taskBoard;
+const label = key => copy[language][key] ?? "";
+const at = value => {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString(language === "en" ? "en-GB" : "zh-TW", { hour12:false }) : "";
+};
+const node = (tag, text, className) => {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = String(text);
+  if (className) item.className = className;
+  return item;
+};
+function newRequestKey() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+const points = value => Array.from(value).length;
+function validRequest(title, description) {
+  return points(title) >= 1 && points(title) <= 120 && title === title.trim() && !/[\\u0000-\\u001f\\u007f-\\u009f]/.test(title) &&
+    points(description) <= 2000 && !/[\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]/.test(description);
+}
+const validRequestRow = row => row !== null && typeof row === "object" && typeof row.requestId === "string" &&
+  typeof row.title === "string" && typeof row.description === "string" && typeof row.status === "string" && typeof row.createdAt === "string";
+
+async function loadTasks() {
+  if (!taskPanel) return;
+  if (state !== "workspace") { taskRequests = undefined; taskBoard = undefined; return; }
+  const read = async (path, check) => {
+    try {
+      const response = await fetch(path, { credentials:"same-origin", headers:{ "Accept":"application/json" } });
+      if (response.status !== 200) return null;
+      const body = await response.json();
+      return check(body) ? body : null;
+    } catch { return null; }
+  };
+  [taskRequests, taskBoard] = await Promise.all([
+    read("/api/task-requests", body => body?.available === true && Array.isArray(body.requests) && body.requests.every(validRequestRow)),
+    read("/test-seat/board", body => body?.available === true && body.board?.namespace === "test-seat" &&
+      Array.isArray(body.board.tasks) && Array.isArray(body.board.events)),
+  ]);
+}
+
+function renderTasks() {
+  if (!taskPanel) return;
+  taskPanel.hidden = state !== "workspace";
+  $("task-status").textContent = taskBusy ? label("working") : label(taskNotice);
+  $("task-submit").disabled = taskBusy || busy;
+  $("task-reload").disabled = taskBusy || busy;
+  const requests = $("task-request-list");
+  if (!taskRequests) {
+    $("task-requests-note").textContent = label("taskListUnknown");
+    requests.replaceChildren();
+  } else {
+    $("task-requests-note").textContent = taskRequests.requests.length ? (taskRequests.truncated === true ? label("taskTruncated") : "") : label("taskNone");
+    requests.replaceChildren(...taskRequests.requests.map(request => {
+      const item = node("li");
+      const status = REQUEST_STATUSES.includes(request.status) ? label("status." + request.status) : label("unknownStatus");
+      item.append(node("strong", request.title), node("small", status + " · " + label("taskCreatedAt") + " " + at(request.createdAt)));
+      if (request.description) item.append(node("p", request.description));
+      return item;
+    }));
+  }
+  const tasks = $("task-board-tasks"), events = $("task-board-events");
+  if (!taskBoard) {
+    $("task-board-note").textContent = label("taskBoardUnknown");
+    tasks.replaceChildren();
+    events.replaceChildren();
+    return;
+  }
+  const board = taskBoard.board;
+  $("task-board-note").textContent = (board.tasks.length ? "" : label("taskBoardEmpty") + " ") + label("taskReadAt") + " " + at(taskBoard.checkedAt);
+  const titles = new Map(board.tasks.map(task => [task.taskId, task.title]));
+  tasks.replaceChildren(...board.tasks.map(task => {
+    const item = node("li");
+    item.append(node("strong", task.title), node("small", (SEATS[task.assignee] ?? task.assignee) + " · " +
+      (label("state." + task.state) || task.state) + " · " + at(task.lastEventAt)));
+    return item;
+  }));
+  const recent = [...board.events].sort((a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt)).slice(0, 15);
+  events.replaceChildren(...(recent.length ? recent.map(event => {
+    const item = node("li");
+    const actor = event.actor?.kind === "operator" ? label("operator") : SEATS[event.actor?.seat] ?? label("unknownStatus");
+    item.append(node("strong", (label("event." + event.type) || event.type) + " · " + (titles.get(event.taskId) ?? event.taskId ?? "")),
+      node("small", actor + " · " + at(event.committedAt)));
+    return item;
+  }) : [node("li", label("taskNoEvents"))]));
+}
+
+async function sendTaskRequest() {
+  const title = $("task-title-input").value.trim();
+  const description = $("task-description").value.replaceAll("\\r\\n", "\\n");
+  if (!validRequest(title, description)) { taskNotice = "taskInvalid"; return; }
+  const csrf = sessionCsrf();
+  if (!csrf) { taskNotice = "taskSignedOut"; return; }
+  // The same text keeps its key, so a retry can never make a second request.
+  if (!taskIntent || taskIntent.title !== title || taskIntent.description !== description) taskIntent = { key:newRequestKey(), title, description };
+  let response;
+  try {
+    response = await fetch("/api/task-requests", { method:"POST", credentials:"same-origin", mode:"same-origin",
+      headers:{ "Accept":"application/json", "Content-Type":"application/json", "X-Account-CSRF":csrf },
+      body:JSON.stringify({ requestKey:taskIntent.key, title, description }) });
+  } catch { taskNotice = "taskRetry"; return; }
+  if (response.status === 201 || response.status === 200) {
+    let replayed = false;
+    try { replayed = (await response.json()).replayed === true; } catch { replayed = false; }
+    taskNotice = replayed ? "taskAlready" : "taskSent";
+    taskIntent = undefined;
+    $("task-form").reset();
+  } else if (response.status === 409) { taskNotice = "taskConflict"; taskIntent = undefined; }
+  else if (response.status === 429) taskNotice = "taskLimit";
+  else if (response.status === 400) { taskNotice = "taskInvalid"; taskIntent = undefined; }
+  else if (response.status === 401) { taskNotice = "taskSignedOut"; taskIntent = undefined; }
+  else if (response.status === 403 || response.status === 404 || response.status === 405) taskNotice = "taskFailed";
+  else taskNotice = "taskRetry";
+}
+
+$("task-form")?.addEventListener("submit", event => {
+  event.preventDefault();
+  if (taskBusy) return;
+  taskBusy = true; taskNotice = ""; render();
+  void (async () => {
+    try { await sendTaskRequest(); } catch { taskNotice = "taskRetry"; }
+    if (taskNotice === "taskSignedOut") { taskBusy = false; await refresh(); return; }
+    await loadTasks();
+    taskBusy = false;
+    render();
+  })();
+});
+$("task-reload")?.addEventListener("click", () => {
+  if (taskBusy) return;
+  taskBusy = true; taskNotice = ""; render();
+  void loadTasks().finally(() => { taskBusy = false; render(); });
+});
 void refresh();
 `;
 
+const TASK_PANEL = '<section id="task-requests" class="panel settings" aria-labelledby="task-panel-title" hidden>' +
+  '<h2 id="task-panel-title" data-copy="taskPanel">任務需求</h2>' +
+  '<p data-copy="taskHelp">送出的需求會是「待處理」。Dot 之後會審閱、分派；送出不會自動啟動任何 agent、提供者或授權，也不能指定座席。</p>' +
+  '<form id="task-form"><label for="task-title-input" data-copy="taskTitleLabel">標題</label>' +
+  '<input id="task-title-input" type="text" maxlength="240" autocomplete="off" required>' +
+  '<label for="task-description" data-copy="taskDescriptionLabel">說明（選填）</label>' +
+  '<textarea id="task-description" maxlength="4000" rows="4"></textarea>' +
+  '<button id="task-submit" type="submit" data-copy="taskSubmit">送出需求</button></form>' +
+  '<p id="task-status" role="status" aria-live="polite"></p>' +
+  '<h3 data-copy="taskMine">我的需求</h3><p id="task-requests-note" class="task-note"></p><ul id="task-request-list" class="task-list"></ul>' +
+  '<h3 data-copy="taskBoard">任務區（Test 真實座席，只讀）</h3>' +
+  '<p data-copy="taskLinkNote" class="task-note">需求還不會連到任務區的任務；Dot 接手建立任務後，進度、完成與驗收才會出現在任務區。Agent 是否在線未知。</p>' +
+  '<p id="task-board-note" class="task-note"></p><ul id="task-board-tasks" class="task-list"></ul>' +
+  '<h3 data-copy="taskTimeline">最近事件</h3><ol id="task-board-events" class="task-list"></ol>' +
+  '<div class="actions"><button id="task-reload" type="button" class="secondary" data-copy="taskReload">重新讀取</button></div></section>';
+
 export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false,
-  testSeat = false, localClaim = false } = {}) {
+  testSeat = false, localClaim = false, taskRequests = false } = {}) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
@@ -471,6 +677,11 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
       '<input id="claim-code" type="password" autocomplete="off" spellcheck="false" maxlength="43" required>' +
       '<button type="submit" data-copy="claimSubmit">領取本機 owner session</button><p data-copy="claimHelp">只有 owner 在這台電腦上由 operator 寫出的檔案裡才有這個碼。5 分鐘內有效，只能用一次。這不是登入頁。</p></form>' +
       '<div id="signed-out" hidden>');
+  }
+  // Owner task requests (N1's routes), only on the real-seat Test page when the server mounted them.
+  if (path === "/account" && localPreview === true && testSeat === true && taskRequests === true &&
+      syntheticLogin !== true && syntheticEmailLogin !== true) {
+    body = body.replace("</main>", TASK_PANEL + "</main>");
   }
   if (path === "/account" && localPreview === true && officeLink === true) {
     body = body.replace('<div class="actions">', '<div class="actions"><a id="office-entry" href="/" data-copy="officeLink" hidden>前往辦公室</a>');
