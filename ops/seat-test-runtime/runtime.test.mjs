@@ -148,6 +148,8 @@ test("the host operator maps each command to one fixed docker argv and nothing e
   assert.equal(composeArgs(["account", "triage", "enable"], { composeFile: file }), null);
   assert.deepEqual(composeArgs(["account", "meeting-status", "migrate"], { composeFile: file }), [[...operatorRun, "account", "meeting-status", "migrate"]]);
   assert.equal(composeArgs(["account", "meeting-status", "enable"], { composeFile: file }), null);
+  assert.deepEqual(composeArgs(["account", "meeting", "migrate"], { composeFile: file }), [[...operatorRun, "account", "meeting", "migrate"]]);
+  assert.equal(composeArgs(["account", "meeting", "enable"], { composeFile: file }), null);
   for (const bad of [["account", "requests"], ["account", "requests", "migrate", "x"], ["account", "requests", "enable"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
   }

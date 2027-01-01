@@ -82,6 +82,11 @@ export const CORE_FUNCTIONS = Object.freeze([Object.freeze({
   signature: "account_synthetic.triage_decide_task_request(text,text,text,text,text,text,text[],text)",
   module: "../../cloudflare-room/src/office-room-task-request-triage.mjs",
   check: "triageDecideFunctionState",
+}), Object.freeze({
+  name: "account_synthetic.meeting_request_is_pending",
+  signature: "account_synthetic.meeting_request_is_pending(text,text,text,text)",
+  module: "../../cloudflare-room/src/office-room-meeting-thread-pg.mjs",
+  check: "meetingRequestFunctionState",
 })]);
 
 /** E's reviewed check, consumeFunctionState(client), or null when its module or export is not in this tree. */

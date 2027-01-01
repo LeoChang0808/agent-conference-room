@@ -20,11 +20,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { migrateMeetingRequests } from "../../cloudflare-room/src/office-room-meeting-thread-pg.mjs";
 import { Pool as MinimalPool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 import { dispatchTasksOf, dispatchPlanFor } from "../../cloudflare-room/src/office-room-meeting-dispatch.mjs";
 const Pool = process.env.ROOM_PG_CLIENT === "pg" ? (await import("pg")).default.Pool : MinimalPool;
-import { CORE_ROLE, migrateRole } from "./db-roles.mjs";
+import { HBA_AFTER } from "./db-roles.mjs";
 import { readConfig, readOwnerFile } from "./files.mjs";
 import { GATEWAY, layout } from "./layout.mjs";
 import { createdFor } from "./probe.mjs";
@@ -33,7 +32,6 @@ import { buildGateway, runPostgres, startCore } from "./roles.mjs";
 
 const trustRolesOnSocket = pgData => appendFile(join(pgData, "pg_hba.conf"), "local office_seat_test seat_core,seat_account trust\n");
 const ROOM = ["--office", "office-test-n7", "--room", "room-test-n7"];
-const FN = "account_synthetic.meeting_request_is_pending(text,text,text,text)";
 const IDS = [null, null, null]; // All three UUIDs come from the real Owner HTTP intake.
 const MEETING = ["office_meeting_open", "office_meeting_read", "office_meeting_contribute", "office_meeting_decide"];
 const SEATS = ["dot", "claude", "grok"];
@@ -133,7 +131,15 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
     assert.equal(result.code, 0, args.join(" ") + ": " + result.err);
   }
   await sql("SELECT 1");
-  await migrateRole({ pool: superuser, role: CORE_ROLE, password: readOwnerFile(paths.dbCoreSecret) });
+  // Operator validates canonical HBA. This isolated socket-only fixture adds local trust for the two test roles;
+  // present the real init-time HBA only during the actual operator command, then restore fixture-only trust.
+  const operatorCoreRoles = async () => {
+    const hba=join(paths.pgData,"pg_hba.conf");
+    await writeFile(hba,HBA_AFTER,{mode:0o600});
+    try { return await operator("roles","migrate"); }
+    finally { await trustRolesOnSocket(paths.pgData); await sql("SELECT pg_catalog.pg_reload_conf()"); }
+  };
+  assert.equal((await operatorCoreRoles()).code,0);
   // Actual operator migration and scoped role grant, no runtime self-elevation.
   assert.equal((await operator("account","roles")).code,0);
   const accountEnv={AI_OFFICE_ACCOUNT_ENABLED:"true",AI_OFFICE_ACCOUNT_CLAIM:"true",AI_OFFICE_ACCOUNT_TASK_REQUESTS:"true",AI_OFFICE_TASK_TRIAGE:"true",AI_OFFICE_ACCOUNT_MEETING_STATUS:"true"};
@@ -215,9 +221,18 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
 
   await t.test("core refuses to start with meetings on until the reviewed function exists and seat_core may run it", async () => {
     await assert.rejects(startCore({ paths, Pool, db, env: ON }), { code: "E_MEETING_UNAVAILABLE" });
-    assert.deepEqual(await migrateMeetingRequests({ pool: superuser }), { status: "created" });
+    assert.equal((await operator("account","meeting","migrate")).code,0);
     await assert.rejects(startCore({ paths, Pool, db, env: ON }), { code: "E_MEETING_UNAVAILABLE" }, "no EXECUTE for seat_core yet");
-    await sql(`GRANT EXECUTE ON FUNCTION ${FN} TO seat_core`);
+    assert.equal((await operator("account","meeting","migrate")).code,0);
+    assert.equal((await operatorCoreRoles()).code,0);
+    const predicate="account_synthetic.meeting_request_is_pending(text,text,text,text)";
+    const projection="account_synthetic.read_owner_meeting_status(text,text,text,text,text,text)";
+    const privilege=async (role,fn,kind)=>(await sql("SELECT pg_catalog.has_function_privilege($1,$2,$3)::text AS allowed",[role,fn,kind])).rows[0].allowed;
+    for(const [role,fn,allowed] of [["seat_core",predicate,"true"],["seat_account",predicate,"false"],
+      ["seat_account",projection,"true"],["seat_core",projection,"false"],["public",predicate,"false"],["public",projection,"false"]]){
+      assert.equal(await privilege(role,fn,"EXECUTE"),allowed);
+      assert.equal(await privilege(role,fn,"EXECUTE WITH GRANT OPTION"),"false");
+    }
     core = await startCore({ paths, Pool, db, env: ON });
     await startEdge();
   });
