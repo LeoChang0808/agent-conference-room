@@ -19,6 +19,7 @@ const COOKIE = "__Host-office-account-test";
 const CSRF_COOKIE = "__Host-office-csrf-test";
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const WORKSPACE = "/api/workspace";
+const TEST_SEAT_BOARD = "/test-seat/board";
 const LOGOUT = "/auth/logout";
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
 const DOT_PNG = "/avatars/dot.png";
@@ -183,7 +184,8 @@ function sameOriginNavigation(headers) {
  */
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
-  googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng } = {}) {
+  googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng,
+  testSeatBoard } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -213,6 +215,13 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   if (officeOn && dotPng !== undefined && !snapshotOn) {
     throw new TypeError("A mounted portrait needs the owner snapshot reader");
   }
+  // The real-seat Test owner board (office-account-test-seat-board.mjs): one JSON route, only with its reader,
+  // and only for owners of this server's own Account office.
+  const testSeatOn = on && testSeatBoard !== undefined;
+  if (testSeatOn && (typeof testSeatBoard?.read !== "function" || testSeatBoard.scope?.environment !== "test" ||
+      testSeatBoard.scope.accountOfficeId !== scope?.officeId)) {
+    throw new TypeError("A real-seat Test board reader for this server's Account office is required");
+  }
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
       typeof logouter?.logout !== "function")) {
@@ -240,6 +249,33 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (!address || headers.host?.length !== 1 || headers.host[0] !== `127.0.0.1:${address.port}` ||
         (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
       return refuse(res, 403, "forbidden");
+    }
+    if (testSeatOn && req.url === TEST_SEAT_BOARD) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intended(headers)) return refuse(res, 403, "forbidden");
+      if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
+        return refuse(res, 400, "invalid_request");
+      }
+      const token = sessionToken(headers.cookie);
+      if (!token) return reply(res, 401, { available: false });
+      if (active >= maxActive) return reply(res, 503, { available: false });
+      try {
+        const result = await withinDeadline(requestTimeoutMs, async signal => {
+          active++;
+          try {
+            const read = await testSeatBoard.read(digest(token));
+            return signal.aborted ? null : read;
+          } finally { active--; }
+        });
+        // Missing sessions, other roles, other offices or rooms and storage trouble all read the same.
+        if (result?.available !== true || result.board?.namespace !== "test-seat") return reply(res, 401, { available: false });
+        const { environment, namespace, tasks, events, truncated } = result.board;
+        return reply(res, 200, { available: true, board: { environment, namespace, tasks, events,
+          truncated: { tasks: truncated?.tasks === true, events: truncated?.events === true } },
+          checkedAt: new Date().toISOString() });
+      } catch {
+        return reply(res, 503, { available: false });
+      }
     }
     const officeAsset = officeOn && officeRoutes.get(req.url);
     const officeSnapshot = officeOn && req.url === "/snapshot";
