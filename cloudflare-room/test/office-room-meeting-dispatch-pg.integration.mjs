@@ -229,7 +229,10 @@ test("N7-C4 meeting dispatch on the real gate, proof and N3 function in one Post
 
   await t.test("C5 strict: the meeting dispatch creates through the gate with the strict flag on", async () => {
     const id = await decided();
-    const result = await dispatcher.dispatch(bearer.dot, { requestId: id, tasks: planned(id) });
+    // C6: the same tasks with every object's keys in reverse order dispatch as well.
+    const reversed = value => Array.isArray(value) ? value.map(reversed) : value !== null && typeof value === "object"
+      ? Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reversed(item)])) : value;
+    const result = await dispatcher.dispatch(bearer.dot, { requestId: id, tasks: reversed(planned(id)) });
     assert.equal(result.tasks.length, 3);
     assert.equal((await strict.readTask(bearer.dot, { taskId: taskIdOf(id, 3) })).meeting.delegate, "codex");
   });

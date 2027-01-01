@@ -306,3 +306,35 @@ test("a decision that needs more than 3 tasks is refused before any write", asyn
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_PLAN_TOO_LARGE");
   assert.deepEqual(written(w), []);
 });
+
+test("C6: Dot's tasks compare by value, not key order; exact keys, array order and values still hold", async () => {
+  const two = [{ id: "c1", check: "First fictional check", evidence: "First note" }, { id: "c2", check: "Second check", evidence: "Second note" }];
+  const plan = [ws("ws-build", "claude", "grok", { acceptance: two }), ws("ws-data", "grok", "dot"), ws("ws-fixture", "dot", "claude", { delegate: "codex" })];
+  const reversed = value => Array.isArray(value) ? value.map(reversed) : value !== null && typeof value === "object"
+    ? Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reversed(item)])) : value;
+  const w = world();
+  await decided(w, plan);
+  const planned = tasksFor(w);
+  const shuffled = reversed(planned);
+  assert.notEqual(JSON.stringify(shuffled), JSON.stringify(planned), "the keys really are in another order");
+  assert.deepEqual(shuffled, planned);
+  const before = structuredClone([...w.data()]);
+  const cases = [
+    ["extra task field", planned.map((t, i) => i === 0 ? { ...t, note: "x" } : t), "E_INVALID_REQUEST"],
+    ["extra acceptance field", planned.map((t, i) => i === 0 ? { ...t, acceptance: [{ ...t.acceptance[0], weight: 1 }, t.acceptance[1]] } : t), "E_INVALID_REQUEST"],
+    ["missing task field", planned.map((t, i) => { if (i !== 1) return t; const { verifier, ...rest } = t; return rest; }), "E_INVALID_REQUEST"],
+    ["missing acceptance field", planned.map((t, i) => i === 0 ? { ...t, acceptance: [{ id: "c1", check: "First fictional check" }, t.acceptance[1]] } : t), "E_INVALID_REQUEST"],
+    ["wrong type", planned.map((t, i) => i === 2 ? { ...t, title: 7 } : t), "E_INVALID_REQUEST"],
+    ["changed value", planned.map((t, i) => i === 0 ? { ...t, acceptance: [{ ...t.acceptance[0], evidence: "Other" }, t.acceptance[1]] } : t), "E_PLAN_MISMATCH"],
+    ["task order", [planned[1], planned[0], planned[2]], "E_PLAN_MISMATCH"],
+    ["acceptance order", planned.map((t, i) => i === 0 ? { ...t, acceptance: [t.acceptance[1], t.acceptance[0]] } : t), "E_PLAN_MISMATCH"],
+    ["null task", [null, planned[1], planned[2]], "E_INVALID_REQUEST"]];
+  for (const [name, tasks, expected] of cases) {
+    assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: reversed(tasks) })), expected, name);
+  }
+  assert.deepEqual([...w.data()], before, "nothing written by any refusal");
+  const result = await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: shuffled });
+  assert.equal(result.replayed, false, "reordered keys dispatch");
+  assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned })).replayed, true, "and replay in the plan's own order");
+  assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: reversed(shuffled) })).replayed, true);
+});

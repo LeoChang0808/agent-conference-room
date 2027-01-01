@@ -48,7 +48,23 @@ const object = value => value !== null && typeof value === "object" && !Array.is
 const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const text = (value, max) => typeof value === "string" && value.length >= 1 && value.length <= max && value.trim() === value &&
   value.isWellFormed() && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value);
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Exact JSON equality, independent of object key order: arrays in the same order and length, objects with exactly the
+ * same own keys (no extra, no missing) and equal values, primitives strictly equal. Plain JSON data only.
+ */
+function same(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => same(item, b[i]));
+  }
+  if (object(a) || object(b)) {
+    if (!object(a) || !object(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && same(a[key], b[key]));
+  }
+  return a === b;
+}
+const TASK_KEYS = ["workstreamId", "assignee", "verifier", "title", "acceptance"];
+const CHECK_KEYS = ["id", "check", "evidence"];
 function plain(value) {
   try { return JSON.parse(JSON.stringify(value)); } catch { return fail("E_INVALID_REQUEST", 400); }
 }
@@ -106,11 +122,18 @@ export function dispatchPlanHash(requestId, version, decision, plan) {
     threadVersion: version, decidedAt: decision.decidedAt, plan })).digest("hex");
 }
 
-/** Dot's input: { requestId, tasks }, where tasks must equal dispatchTasksOf(dispatchPlanFor(...)). */
+/**
+ * Dot's input: { requestId, tasks }, where tasks must equal dispatchTasksOf(dispatchPlanFor(...)). Each task and each
+ * acceptance item must have exactly its keys, in any order (E_INVALID_REQUEST otherwise); the values are compared
+ * with the plan later, in order (E_PLAN_MISMATCH).
+ */
 function dispatchInput(value) {
   const input = plain(value);
   if (!exact(input, ["requestId", "tasks"]) || typeof input.requestId !== "string" || !UUID.test(input.requestId) ||
-    !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > DISPATCH_TASK_CAP) fail("E_INVALID_REQUEST", 400);
+    !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > DISPATCH_TASK_CAP ||
+    !input.tasks.every(task => exact(task, TASK_KEYS) && ["workstreamId", "assignee", "verifier", "title"].every(key => typeof task[key] === "string") &&
+      Array.isArray(task.acceptance) && task.acceptance.every(check => exact(check, CHECK_KEYS) &&
+        CHECK_KEYS.every(key => typeof check[key] === "string")))) fail("E_INVALID_REQUEST", 400);
   return input;
 }
 
