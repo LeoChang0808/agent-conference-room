@@ -498,16 +498,47 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       unknownInFlight, windows: windows.size }) });
 }
 
-// Keep the accepted shape byte-for-byte equivalent to the former combined predicate;
-// this splits existing checks into bounded local reasons, not compatibility changes.
+// Metadata from the negotiated MCP Implementation schema is inert: validate
+// bounded shape only, never log, retain, render, resolve, or dereference it.
+// 2025-06-18 permits title; 2025-11-25 adds description, websiteUrl, icons.
+// Existing body caps also apply to the aggregate request.
+const metadataString = (v, limit) => typeof v === "string" && v.length <= limit;
+function metadataUrl(value, { icon = false } = {}) {
+  if (!metadataString(value, icon ? 8192 : 2048) || value.length === 0) return false;
+  if (icon && /^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    const data = value.slice(value.indexOf(",") + 1);
+    return data.length % 4 === 0;
+  }
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !!url.hostname && !url.username && !url.password;
+  } catch { return false; }
+}
+function implementationIcons(value) {
+  return Array.isArray(value) && value.length <= 4 && value.every(icon =>
+    keysWithin(icon, ["src", "mimeType", "sizes", "theme"]) && metadataUrl(icon.src, { icon: true }) &&
+    (!Object.hasOwn(icon, "mimeType") || metadataString(icon.mimeType, 128) && /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(icon.mimeType)) &&
+    (!Object.hasOwn(icon, "sizes") || Array.isArray(icon.sizes) && icon.sizes.length <= 8 &&
+      icon.sizes.every(size => metadataString(size, 24) && /^(?:any|[1-9][0-9]{0,5}x[1-9][0-9]{0,5})$/.test(size))) &&
+    (!Object.hasOwn(icon, "theme") || icon.theme === "light" || icon.theme === "dark"));
+}
 function initializeRejection(params) {
   if (!keysWithin(params, ["protocolVersion", "capabilities", "clientInfo", "_meta"])) return "initialize_params_shape";
   if (typeof params.protocolVersion !== "string" || params.protocolVersion.length > 32) return "initialize_params_version";
   if (!object(params.capabilities)) return "initialize_params_capabilities";
   const value = params.clientInfo;
-  if (!keysWithin(value, ["name", "version", "title"])) return "initialize_clientinfo_shape";
+  const version = GATEWAY_PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion
+    : GATEWAY_PROTOCOL_VERSIONS.at(-1);
+  const modern = version === "2025-11-25";
+  if (!keysWithin(value, modern ? ["name", "version", "title", "description", "websiteUrl", "icons"] : ["name", "version", "title"])) return "initialize_clientinfo_shape";
   if (typeof value.name !== "string" || value.name.length > 128) return "initialize_clientinfo_name";
   if (typeof value.version !== "string" || value.version.length > 64) return "initialize_clientinfo_version";
+  if ((Object.hasOwn(value, "title") && !metadataString(value.title, 128)) ||
+      (Object.hasOwn(value, "description") && !metadataString(value.description, 1024)) ||
+      (Object.hasOwn(value, "websiteUrl") && !metadataUrl(value.websiteUrl)) ||
+      (Object.hasOwn(value, "icons") && !implementationIcons(value.icons))) return "initialize_clientinfo_shape";
+  // Limit this entire optional metadata object independently of HTTP body caps.
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 12288) return "initialize_clientinfo_shape";
   return null;
 }
 

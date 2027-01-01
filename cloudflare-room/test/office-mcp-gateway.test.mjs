@@ -823,3 +823,45 @@ test("fixed protocol rejection diagnostics preserve response and validation, nev
   assert.ok(!JSON.stringify(w.logs).includes(BEARERS.claude));
   assert.ok(json(await call(rpc(43,"tools/list",{}))).result.tools.length>0);
 });
+
+test("MCP 2025-11-25 Implementation metadata is bounded and inert; 2025-06-18 remains title-only", async () => {
+  for (const protocolVersion of GATEWAY_PROTOCOL_VERSIONS) {
+    const w = world();
+    const clientInfo = { name: "fixture", version: "1", title: "Fixture title" };
+    if (protocolVersion === "2025-11-25") Object.assign(clientInfo, { description: "FIXTURE-PRIVATE-METADATA",
+      websiteUrl: "https://fixture.invalid/about", icons: [
+        { src: "https://fixture.invalid/icon.png", mimeType: "image/png", sizes: ["48x48", "any"], theme: "dark" },
+        { src: "data:image/png;base64,AA==" }
+      ] });
+    const response = await w.gateway.handle(request(rpc(42,"initialize",{...initParams(),protocolVersion,clientInfo})));
+    assert.equal(response.status, 200);
+    assert.equal(json(response).result.protocolVersion,protocolVersion);
+    assert.deepEqual(json(response).result.capabilities,{tools:{}});
+    assert.equal(w.gateway.sessionCount(),1);
+    assert.equal(w.fake.ops().length,0);
+    assert.doesNotMatch(JSON.stringify(w.logs),/FIXTURE-PRIVATE-METADATA|fixture\.invalid\/icon|data:image/);
+  }
+});
+test("MCP metadata rejects unknown keys, invalid types, unsafe URI schemes and bounded excess", async () => {
+  const cases=[
+    ["2025-06-18",{description:"not in old schema"}],
+    ["2025-11-25",{title:{}}],["2025-11-25",{description:"x".repeat(1025)}],
+    ["2025-11-25",{websiteUrl:"file:///fixture"}],["2025-11-25",{websiteUrl:"https://u:p@fixture.invalid"}],
+    ["2025-11-25",{icons:[{src:"file:///fixture"}]}],["2025-11-25",{icons:[{src:"data:text/html;base64,AA=="}]}],
+    ["2025-11-25",{icons:Array(5).fill({src:"https://fixture.invalid/icon.png"})}],
+    ["2025-11-25",{icons:[{src:"https://fixture.invalid/icon.png",theme:"other"}]}],
+    ["2025-11-25",{icons:[{src:"https://fixture.invalid/icon.png",sizes:["bogus"]}]}],
+    ["2025-11-25",{icons:[{src:"https://fixture.invalid/icon.png",unrecognized:true}]}],
+    ["2025-11-25",{icons:[{src:"https://fixture.invalid/icon.png",mimeType:42}]}],
+    ["2025-11-25",{unknown:"FIXTURE-PRIVATE-METADATA"}],
+  ];
+  for(const [protocolVersion,metadata] of cases){
+    const w=world();
+    const r=await w.gateway.handle(request(rpc(42,"initialize",{...initParams(), protocolVersion, clientInfo:{name:"fixture",version:"1",...metadata}})));
+    assert.deepEqual(json(r),{jsonrpc:"2.0",id:42,error:{code:-32602,message:"Invalid params"}},JSON.stringify(metadata));
+    assert.equal(w.logs.at(-1).reason,"initialize_clientinfo_shape");
+    assert.equal(w.gateway.sessionCount(),0);
+    assert.equal(w.fake.ops().length,0);
+    assert.doesNotMatch(JSON.stringify(w.logs),/FIXTURE-PRIVATE-METADATA|file:\/\/|data:image/);
+  }
+});
