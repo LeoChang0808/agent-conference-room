@@ -1,0 +1,241 @@
+// Package I end to end, offline: the real P1 real-seat Test room, the MCP gateway with the events route, the
+// core-side seat authority, the completion source, G1/G2, and a fake callback (mock transport, fake DNS).
+// Nothing leaves the process.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+import { createOfficeMcpGateway } from "../src/office-mcp-gateway.mjs";
+import { createOfficeMcpEventsRuntime } from "../src/office-mcp-events-runtime.mjs";
+import { decodeCursor, subscriptionKey } from "../src/office-mcp-events.mjs";
+import { mockTransport, signatureValid } from "./contracts/mcp-events-delivery-cases.mjs";
+import { ROOM, setup } from "./contracts/room-seat-authority-cases.mjs";
+import {
+  BASE, DAY, GATEWAY_LIMITS, HOST, LATEST, TENANT, claudeReports, deliveriesOf, driver, eventPosts, mcpRequest, rpc, seats, secret, session,
+  sleep, subscribeParams, world,
+} from "./contracts/mcp-events-integration-world.mjs";
+
+test("a committed report reaches Dot's callback signed, once, and Dot still pulls it itself", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    const dot = await session(w.gateway, bearer.dot);
+    const claude = await session(w.gateway, bearer.claude);
+    assert.deepEqual(dot.capabilities, { tools: {}, events: {} });
+    assert.deepEqual(claude.capabilities, { tools: {} }, "only Dot sees events");
+    assert.equal((await claude.rpc("events/subscribe", subscribeParams(secret()))).error.code, -32601);
+    assert.equal((await dot.rpc("events/list")).result.events[0].name, "office.completion.ready");
+    const key = secret();
+    const subscribed = (await dot.rpc("events/subscribe", subscribeParams(key))).result;
+    assert.match(subscribed.id, /^sub_/);
+    assert.equal(w.transport.sent.length, 1, "one verification challenge");
+    await claudeReports(w.room, bearer, "t1");
+    const first = await w.runtime.tick();
+    assert.equal(first.swept.emitted, 1, "only the report is an event; the acknowledgement and start are not");
+    assert.equal(first.swept.scanned, 3);
+    const [sent] = eventPosts(w.transport);
+    const envelope = JSON.parse(sent.body);
+    assert.deepEqual(envelope.data, { taskId: "t1", officeEventId: "r3" });
+    assert.equal(sent.headers["x-mcp-subscription-id"], subscribed.id);
+    assert.ok(signatureValid(sent.headers["webhook-signature"], key, envelope.eventId, sent.headers["webhook-timestamp"], sent.body));
+    await w.runtime.tick();
+    assert.equal(eventPosts(w.transport).length, 1, "a second sweep and pass send nothing new");
+    const inbox = await dot.call("office_inbox_read", { cursor: null, limit: 10 });
+    assert.deepEqual(inbox.items.map(item => item.eventRef.eventId), ["a1", "a2", "r3"], "Dot's own pull is unchanged");
+  } finally { await w.room.cleanup(); }
+});
+
+test("after the challenge the exact request credential is rechecked; a replacement never reauthorizes it", async () => {
+  let rotateOnInspect = 0, inspects = 0;
+  const w = await world({ gateWrap: (gate, room) => ({ ...gate, inspect: async (...args) => {
+    inspects++;
+    if (rotateOnInspect && inspects === rotateOnInspect) { rotateOnInspect = 0; await room.operator.issue({ seat: "dot", ttlMs: DAY }); }
+    return gate.inspect(...args);
+  } }) });
+  try {
+    const bearer = await seats(w.room);
+    const dot = await session(w.gateway, bearer.dot);
+    // The gateway inspects once for the request; the route's first recheck is the next inspect. Reissue Dot just before it.
+    rotateOnInspect = inspects + 2;
+    const answer = await dot.rpc("events/subscribe", subscribeParams(secret()));
+    assert.equal(answer.error.code, -32601, "the old credential is refused although Dot has a valid new one");
+    assert.deepEqual(await w.eventsBackend.transaction(tx => tx.list("sub:", 10)), []);
+  } finally { await w.room.cleanup(); }
+});
+
+test("reissuing or revoking Dot's credential ends the subscription; the new credential starts a new epoch", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    const dot = await session(w.gateway, bearer.dot);
+    const first = (await dot.rpc("events/subscribe", subscribeParams(secret()))).result;
+    const renewed = (await w.room.operator.issue({ seat: "dot", ttlMs: DAY })).bearer;
+    await claudeReports(w.room, { ...bearer, dot: renewed }, "t1");
+    await w.runtime.tick();
+    assert.equal(eventPosts(w.transport).length, 0);
+    assert.equal((await deliveriesOf(w))[0].lastReason, "seat_changed");
+    assert.equal((await w.eventsBackend.transaction(tx => tx.get(subscriptionKey(first.id)))).state, "invalidated");
+    assert.equal((await dot.rpc("events/subscribe", subscribeParams(secret()))).httpStatus, 401, "the old bearer is gone");
+    const next = await session(w.gateway, renewed);
+    const again = (await next.rpc("events/subscribe", subscribeParams(secret()))).result;
+    assert.equal(again.id, first.id);
+    assert.notEqual(decodeCursor(again.cursor).epoch, decodeCursor(first.cursor).epoch);
+    await claudeReports(w.room, { ...bearer, dot: renewed }, "t2", "b");
+    await w.runtime.tick();
+    assert.deepEqual(eventPosts(w.transport).map(entry => JSON.parse(entry.body).data.taskId), ["t2"]);
+    // A report committed, then Dot's credential revoked before the next pass: nothing is sent.
+    await claudeReports(w.room, { ...bearer, dot: renewed }, "t3", "c");
+    await w.room.operator.revoke({ seat: "dot" });
+    await w.runtime.tick();
+    assert.equal(eventPosts(w.transport).length, 1, "nothing after the revocation");
+    const last = (await deliveriesOf(w)).filter(d => d.state === "dropped").at(-1);
+    assert.equal((await deliveriesOf(w)).filter(d => d.lastReason === "revoked").length, 1);
+    assert.equal((await next.rpc("events/subscribe", subscribeParams(secret()))).httpStatus, 401, "a revoked bearer cannot subscribe");
+    assert.ok(last);
+  } finally { await w.room.cleanup(); }
+});
+
+test("a report committed while nothing ran is sent after a restart, once, with one event id", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    const dot = await session(w.gateway, bearer.dot);
+    const key = secret();
+    await dot.rpc("events/subscribe", subscribeParams(key));
+    await claudeReports(w.room, bearer, "t1");
+    // The first process emits but stops before delivering.
+    const swept = await w.runtime.source.sweep();
+    assert.equal(swept.emitted, 1);
+    const [delivery] = await deliveriesOf(w);
+    // A new process over the same backends.
+    const restarted = w.runtimeOf();
+    await restarted.tick();
+    await w.runtimeOf().tick();
+    const posts = eventPosts(w.transport);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].headers["webhook-id"], delivery.eventId);
+    await claudeReports(w.room, bearer, "t2", "b");
+    const loop = w.runtimeOf();
+    const running = loop.start();
+    loop.kick();
+    for (let i = 0; i < 200 && eventPosts(w.transport).length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await loop.stop();
+    await running;
+    assert.equal(eventPosts(w.transport).length, 2, "the post-commit kick wakes the loop");
+  } finally { await w.room.cleanup(); }
+});
+
+test("a quarantined seat checkpoint stops subscriptions and deliveries; another tenant is never active", async () => {
+  let quarantined = false;
+  const w = await world({ checkpointWrap: checkpoint => ({ read: async () => quarantined ? { state: "pending" } : checkpoint.read() }) });
+  try {
+    const bearer = await seats(w.room);
+    const dot = await session(w.gateway, bearer.dot);
+    await dot.rpc("events/subscribe", subscribeParams(secret()));
+    await claudeReports(w.room, bearer, "t1");
+    quarantined = true;
+    await w.runtime.tick();
+    assert.equal(eventPosts(w.transport).length, 0);
+    assert.equal((await deliveriesOf(w))[0].lastReason, "revoked");
+    quarantined = false;
+    const other = w.runtimeOf({ tenant: "tenant-personal-b" });
+    assert.deepEqual(await other.authority.current({ owner: w.runtime.events.owner }), { active: false });
+    assert.equal((await w.runtime.authority.current({ owner: w.runtime.events.owner })).active, true);
+    assert.deepEqual(await other.worker.runOnce(), { claimed: 0, written: 0 });
+    assert.equal((await other.source.sweep()).emitted, 1, "the other tenant keeps its own events");
+    assert.equal(eventPosts(w.transport).length, 0, "but has no subscription, so nothing is sent");
+    // A credential marked revoked (grant untouched) is not active either.
+    await w.room.openStore({ ...ROOM, enabled: true }).transaction(async tx => {
+      const active = await tx.get("seat-credential-active:dot");
+      const credential = await tx.get("seat-credential:" + active.digest);
+      await tx.put("seat-credential:" + active.digest, { ...credential, revoked: true });
+    });
+    assert.deepEqual(await w.runtime.authority.current({ owner: w.runtime.events.owner }), { active: false });
+  } finally { await w.room.cleanup(); }
+});
+
+test("the gateway without the events option answers exactly as the base gateway", async t => {
+  let source;
+  try {
+    source = execFileSync("git", ["show", `${BASE}:cloudflare-room/src/office-mcp-gateway.mjs`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    t.skip("the base commit is not in this clone");
+    return;
+  }
+  const directory = await mkdtemp(join(tmpdir(), "gateway-base-"));
+  const room = await setup(driver);
+  try {
+    const file = join(directory, "office-mcp-gateway-base.mjs");
+    await writeFile(file, source);
+    const base = await import(pathToFileURL(file).href);
+    const bearer = await seats(room);
+    const build = create => {
+      let n = 0;
+      return create({ enabled: true, killSwitch: () => false, gate: room.gate, allowedHost: HOST, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/,
+        limits: GATEWAY_LIMITS, now: () => room.clock.value, sleep, random: size => Buffer.alloc(size, ++n) });
+    };
+    const script = async gateway => {
+      const out = [];
+      const push = response => out.push({ status: response.status, headers: response.headers, body: response.body });
+      const init = await gateway.handle(mcpRequest(rpc(1, "initialize", { protocolVersion: LATEST, capabilities: {}, clientInfo: { name: "f", version: "1" } }), { bearer: bearer.dot }));
+      push(init);
+      const sessionId = init.headers["mcp-session-id"];
+      const send = message => gateway.handle(mcpRequest(message, { bearer: bearer.dot, session: sessionId, version: LATEST }));
+      push(await send(rpc(2, "events/list")));
+      push(await send({ jsonrpc: "2.0", method: "notifications/initialized" }));
+      for (const [id, method, params] of [[3, "events/list"], [4, "events/subscribe", subscribeParams(secret())], [5, "events/unsubscribe", {}],
+        [6, "tools/list"], [7, "tools/call", { name: "office_inbox_read", arguments: { cursor: null, limit: 5 } }], [8, "resources/list"]]) {
+        push(await send(rpc(id, method, params)));
+      }
+      push(await gateway.handle({ ...mcpRequest(rpc(9, "ping"), { bearer: bearer.dot, session: sessionId, version: LATEST }), method: "DELETE", body: undefined }));
+      return out;
+    };
+    const before = await script(build(base.createOfficeMcpGateway));
+    const after = await script(build(createOfficeMcpGateway));
+    assert.deepEqual(after, before);
+    assert.equal(JSON.parse(after[1].body).error.code, -32601, "events methods are unknown without the option");
+  } finally {
+    await room.cleanup();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("only committed reports emit, and a cursor that no longer matches the inbox stops the sweep", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    await claudeReports(w.room, bearer, "t1");
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "a1" })).reason, "not_committed", "an acknowledgement is not a report");
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r9" })).reason, "not_committed");
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t9", officeEventId: "r3" })).reason, "not_committed");
+    assert.equal((await w.runtime.source.sweep()).emitted, 1);
+    const [row] = await w.eventsBackend.transaction(tx => tx.list("swp:", 10));
+    assert.deepEqual(row.value, { position: 3, seq: row.value.seq });
+    await w.eventsBackend.transaction(tx => tx.put(row.key, { position: 3, seq: row.value.seq + 100 }));
+    await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" });
+    await w.eventsBackend.transaction(tx => tx.put(row.key, { position: 99, seq: 1 }));
+    await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" });
+  } finally { await w.room.cleanup(); }
+});
+
+test("the route builds the principal from the server binding only", async () => {
+  const { createOfficeMcpEventsRoute } = await import("../src/office-mcp-events-route.mjs");
+  const seen = [];
+  const route = createOfficeMcpEventsRoute({ binding: { tenant: TENANT, ...ROOM },
+    events: { capability: principal => { seen.push(principal); return {}; }, handle: async input => { seen.push(input); return { result: {} }; } } });
+  route.capability({ seat: "dot", scopes: ["office.inbox:read"], expiresAt: 5, tenant: "tenant-other", roomId: "room-test-other", extra: 1 });
+  assert.deepEqual(seen[0], { seat: "dot", scopes: ["office.inbox:read"], expiresAt: 5, tenant: TENANT, ...ROOM });
+  await route.handle({ seen: { seat: "dot", scopes: [], expiresAt: 1 }, method: "events/list", params: {}, revalidate: "no" });
+  assert.equal(seen[1].revalidate, undefined, "a non-function recheck is dropped, so G1 refuses the write methods");
+  assert.throws(() => createOfficeMcpEventsRoute({ events: { capability() {}, handle() {} }, binding: { tenant: TENANT, ...ROOM, roomId: "room-a" } }), TypeError);
+  assert.throws(() => createOfficeMcpEventsRoute({ events: { capability() {}, handle() {} }, binding: { ...ROOM } }), TypeError);
+});
+
+test("the runtime refuses to start without an injected transport and resolver", () => {
+  assert.throws(() => createOfficeMcpEventsRuntime({ enabled: true, killSwitch: () => false, now: () => 0, sleep }), TypeError);
+  assert.throws(() => createOfficeMcpEventsRuntime({ transport: mockTransport(), killSwitch: () => false, now: () => 0, sleep }), TypeError);
+});

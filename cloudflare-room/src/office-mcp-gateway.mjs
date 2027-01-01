@@ -37,6 +37,7 @@ export const GATEWAY_LIMIT_BOUNDS = Object.freeze({
   callTimeoutMs: 30000,
 });
 const SCOPES = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
+const EVENT_METHODS = Object.freeze(["events/list", "events/subscribe", "events/unsubscribe"]);
 const MINUTE = 60000;
 const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
 const ID = "^[A-Za-z0-9][A-Za-z0-9._-]*$";
@@ -113,13 +114,17 @@ const stopped = code => Object.assign(new Error(code), { code });
  * Each gate call also gets `{ signal }`, aborted when the gateway stops waiting; it undoes nothing.
  */
 export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allowedHost, bearerPattern, limits, now, sleep,
-  log = () => {}, random = size => randomBytes(size) } = {}) {
+  log = () => {}, random = size => randomBytes(size), events } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" ||
     typeof log !== "function" || typeof random !== "function") {
     throw new TypeError("A kill switch, clock, sleep, log and randomness are required");
   }
   if (typeof gate?.inspect !== "function" || !GATEWAY_TOOLS.every(tool => typeof gate[tool.operation] === "function")) {
     throw new TypeError("A seat gate with inspect and the five task operations is required");
+  }
+  // Optional MCP Events (office-mcp-events-route.mjs). Absent: this gateway behaves exactly as without it.
+  if (events !== undefined && (typeof events?.capability !== "function" || typeof events?.handle !== "function")) {
+    throw new TypeError("events must be an MCP Events route with capability and handle");
   }
   if (typeof allowedHost !== "string" || !/^[a-z0-9.-]{1,253}(:[0-9]{1,5})?$/.test(allowedHost) ||
     !(bearerPattern instanceof RegExp) || !bearerPattern.source.startsWith("^") || !bearerPattern.source.endsWith("$") ||
@@ -283,8 +288,10 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       const key = Buffer.from(random(16)).toString("base64url");
       if (!SESSION_ID.test(key) || sessions.has(key)) refuse(500, "session_id");
       sessions.set(key, { digest, version, initialized: false, createdAt: at, usedAt: at });
-      return [result(message, { protocolVersion: version, capabilities: { tools: {} }, serverInfo: SERVER_INFO },
-        { "mcp-session-id": key }), "initialize"];
+      let advertised = false;
+      try { advertised = events !== undefined && events.capability(seen) !== undefined; } catch { advertised = false; }
+      return [result(message, { protocolVersion: version, capabilities: advertised ? { tools: {}, events: {} } : { tools: {} },
+        serverInfo: SERVER_INFO }, { "mcp-session-id": key }), "initialize"];
     }
     if (!found) refuse(400, "session_missing");
     const { session } = found;
@@ -297,6 +304,28 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (method === "ping") {
       if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) return [rpcError(message, -32602, "Invalid params"), "ping_params"];
       return [result(message, {}), "ping"];
+    }
+    if (events !== undefined && EVENT_METHODS.includes(method)) {
+      if (!session.initialized) return [rpcError(message, -32600, "Not initialized"), "not_initialized"];
+      let answer;
+      try {
+        // The route gets this request's inspection and a recheck of the same bearer; it decides everything else.
+        answer = await bounded(signal => events.handle({ seen, method, params: message.params, signal,
+          revalidate: () => bounded(inner => gate.inspect(bearer, { signal: inner })) }));
+      } catch (error) {
+        if (error?.code === "E_GATE_TIMEOUT") refuse(504, "events_timeout", { unknown: true });
+        stillOn("off_during_call", { unknown: true });
+        return [rpcError(message, -32603, "Internal error"), "events_error"];
+      }
+      stillOn("off_during_call", { unknown: true });
+      const name = "events:" + method.slice("events/".length);
+      if (object(answer) && object(answer.result)) return [result(message, answer.result), name];
+      const code = Number.isSafeInteger(answer?.error?.code) ? answer.error.code : -32603;
+      const reason = typeof answer?.error?.data?.reason === "string" && /^[a-z_]{1,40}$/.test(answer.error.data.reason)
+        ? answer.error.data.reason : undefined;
+      return [reply(200, { jsonrpc: "2.0", id: message.id, error: { code, message: typeof answer?.error?.message === "string" &&
+        answer.error.message.length <= 64 ? answer.error.message : "Internal error", ...(reason ? { data: { reason } } : {}) } }),
+      name + ":" + code];
     }
     if (method !== "tools/list" && method !== "tools/call") return [rpcError(message, -32601, "Method not found"), "method"];
     if (!session.initialized) return [rpcError(message, -32600, "Not initialized"), "not_initialized"];
