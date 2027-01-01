@@ -1,0 +1,259 @@
+{
+  "name": "ai-office-seat-fixture",
+  "services": {
+    "postgres": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "restart": "no",
+      "stop_grace_period": "10s",
+      "profiles": [
+        "seat-fixture"
+      ],
+      "image": "ai-office-seat-topology-test:local",
+      "pull_policy": "never",
+      "command": [
+        "postgres"
+      ],
+      "networks": [
+        "db"
+      ],
+      "volumes": [
+        "db-handoff:/handoff/db"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777",
+        "/var/lib/postgresql/data:size=64m,mode=0700,uid=999,gid=999"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "384m",
+      "pids_limit": 96,
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/usr/local/bin/node",
+          "/runner/tests/portable-seat-topology/role.mjs",
+          "ready",
+          "postgres"
+        ],
+        "interval": "2s",
+        "timeout": "3s",
+        "retries": 30,
+        "start_period": "5s"
+      },
+      "build": {
+        "context": "../..",
+        "dockerfile": "tests/portable-seat-topology/Dockerfile"
+      }
+    },
+    "core": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "restart": "no",
+      "stop_grace_period": "10s",
+      "profiles": [
+        "seat-fixture"
+      ],
+      "image": "ai-office-seat-topology-test:local",
+      "pull_policy": "never",
+      "command": [
+        "core"
+      ],
+      "networks": {
+        "core": {
+          "aliases": [
+            "core-gate"
+          ]
+        },
+        "db": {}
+      },
+      "volumes": [
+        "db-handoff:/handoff/db:ro",
+        "seat-handoff:/handoff/seats",
+        "service-handoff:/handoff/service",
+        "control:/control:ro"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "256m",
+      "pids_limit": 64,
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/usr/local/bin/node",
+          "/runner/tests/portable-seat-topology/role.mjs",
+          "ready",
+          "core"
+        ],
+        "interval": "2s",
+        "timeout": "3s",
+        "retries": 30,
+        "start_period": "5s"
+      },
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy"
+        }
+      }
+    },
+    "mcp-gateway": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "restart": "no",
+      "stop_grace_period": "10s",
+      "profiles": [
+        "seat-fixture"
+      ],
+      "image": "ai-office-seat-topology-test:local",
+      "pull_policy": "never",
+      "command": [
+        "gateway"
+      ],
+      "networks": {
+        "edge": {
+          "aliases": [
+            "mcp-edge"
+          ]
+        },
+        "core": {}
+      },
+      "volumes": [
+        "service-handoff:/handoff/service:ro",
+        "control:/control:ro"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "256m",
+      "pids_limit": 64,
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/usr/local/bin/node",
+          "/runner/tests/portable-seat-topology/role.mjs",
+          "ready",
+          "gateway"
+        ],
+        "interval": "2s",
+        "timeout": "3s",
+        "retries": 30,
+        "start_period": "5s"
+      },
+      "environment": {
+        "AI_OFFICE_GATEWAY_ENABLED": "true"
+      },
+      "depends_on": {
+        "core": {
+          "condition": "service_healthy"
+        }
+      }
+    },
+    "harness": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "restart": "no",
+      "stop_grace_period": "10s",
+      "profiles": [
+        "seat-fixture"
+      ],
+      "image": "ai-office-seat-topology-test:local",
+      "pull_policy": "never",
+      "command": [
+        "harness"
+      ],
+      "networks": [
+        "edge"
+      ],
+      "volumes": [
+        "seat-handoff:/handoff/seats:ro",
+        "control:/control"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "256m",
+      "pids_limit": 64,
+      "depends_on": {
+        "mcp-gateway": {
+          "condition": "service_healthy"
+        }
+      }
+    }
+  },
+  "networks": {
+    "edge": {
+      "internal": true
+    },
+    "core": {
+      "internal": true
+    },
+    "db": {
+      "internal": true
+    }
+  },
+  "volumes": {
+    "db-handoff": {
+      "driver": "local",
+      "driver_opts": {
+        "type": "tmpfs",
+        "device": "tmpfs",
+        "o": "size=1m,uid=999,gid=999,mode=0700"
+      }
+    },
+    "seat-handoff": {
+      "driver": "local",
+      "driver_opts": {
+        "type": "tmpfs",
+        "device": "tmpfs",
+        "o": "size=1m,uid=999,gid=999,mode=0700"
+      }
+    },
+    "service-handoff": {
+      "driver": "local",
+      "driver_opts": {
+        "type": "tmpfs",
+        "device": "tmpfs",
+        "o": "size=1m,uid=999,gid=999,mode=0700"
+      }
+    },
+    "control": {
+      "driver": "local",
+      "driver_opts": {
+        "type": "tmpfs",
+        "device": "tmpfs",
+        "o": "size=1m,uid=999,gid=999,mode=0700"
+      }
+    }
+  }
+}
