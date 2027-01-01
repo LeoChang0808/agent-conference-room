@@ -18,6 +18,7 @@ const hostName = n => typeof n === 'string' && n.length <= 120 && n.split('.').l
   n.split('.').every(p => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p));
 const serviceName = n => typeof n === 'string' && n.startsWith('_v2-origintunneld._tcp.') &&
   hostName(n.slice('_v2-origintunneld._tcp.'.length));
+const uint16 = n => Number.isInteger(n) && n >= 0 && n <= 65535;
 const word = n => {const b=Buffer.alloc(2); b.writeUInt16BE(n); return b;};
 const dword = n => {const b=Buffer.alloc(4); b.writeUInt32BE(n); return b;};
 const encodeName = name => Buffer.concat([...name.split('.').map(s=>Buffer.concat([Buffer.from([s.length]),Buffer.from(s,'ascii')])),Buffer.from([0])]);
@@ -37,9 +38,9 @@ export function compileFixedDns(enable, approval) {
       txt.some(s=>typeof s!=='string'|| !/^[ -~]{1,128}$/.test(s))) fail();
   const map=new Map(), ips=[];
   for (const target of targets) {
-    if (!shape(target,['name','addresses'])||!hostName(target.name)||target.name===txtName||
-        map.has(target.name)||!array(target.addresses,1,10)) fail();
-    const addresses=[...target.addresses]; ips.push(...addresses); map.set(target.name,addresses);
+    if (!shape(target,['name','priority','weight','addresses'])||!hostName(target.name)||target.name===txtName||
+        map.has(target.name)||!uint16(target.priority)||!uint16(target.weight)||!array(target.addresses,1,10)) fail();
+    const addresses=[...target.addresses]; ips.push(...addresses); map.set(target.name,{addresses,priority:target.priority,weight:target.weight});
   }
   // Require the identical complete approved QUIC destination set, no DNS egress.
   // The policy rejects private/reserved/host/gateway/LAN overlaps and duplicates.
@@ -58,9 +59,9 @@ export function compileFixedDns(enable, approval) {
     let records=[],rcode=0;
     const name=query.name, type=query.type;
     if (name===srvName && type===TYPE.SRV) {
-      records=[...map.keys()].map(target=>Buffer.concat([word(0),word(0),word(7844),encodeName(target)]));
+      records=[...map].map(([target,record])=>Buffer.concat([word(record.priority),word(record.weight),word(7844),encodeName(target)]));
     } else if (map.has(name) && type===TYPE.A) {
-      records=map.get(name).map(ip=>Buffer.from(ip.split('.').map(Number)));
+      records=map.get(name).addresses.map(ip=>Buffer.from(ip.split('.').map(Number)));
     } else if (map.has(name) && type===TYPE.AAAA) {
       // Explicit NOERROR/NODATA; no IPv6 literal.
     } else if (name===txtName && type===TYPE.TXT) {

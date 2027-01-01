@@ -18,14 +18,14 @@ test('actual system file + libc lookup + c-ares SRV in isolated test namespace',
     assert.ok(mount && mount[5].split(',').includes('ro'),'must be an actual read-only mount');
     const now=Date.now();
     const server=await startFixedDns({enabled:true},{issuedAt:now-1000,expiresAt:now+60000,ttl:30,
-      srvName:srv,targets:[{name:a,addresses:[ips[0]]},{name:b,addresses:[ips[1]]}],txtName:txt,
+      srvName:srv,targets:[{name:a,priority:7,weight:11,addresses:[ips[0]]},{name:b,priority:13,weight:17,addresses:[ips[1]]}],txtName:txt,
       txt:['synthetic-feature'],endpointApproval:{approvedQuicEndpoints:ips,approvedResolverIPv4:null,
         hostIPv4:['192.168.1.2'],gatewayIPv4:['192.168.1.1'],lanCIDRs:['192.168.1.0/24'],localCIDRs:['172.20.0.0/16']}});
     try {
       const result=await dns.resolveSrv(srv);
       assert.equal(result.length,2);
       assert.deepEqual(result.map(x=>x.name).sort(),[a,b]);
-      assert.ok(result.every(x=>x.port===7844&&x.priority===0&&x.weight===0));
+      assert.deepEqual(result.sort((x,y)=>x.name.localeCompare(y.name)),[{name:a,port:7844,priority:7,weight:11},{name:b,port:7844,priority:13,weight:17}]);
       assert.deepEqual(await dns.resolve4(a),[ips[0]]);
       assert.deepEqual(await dns.lookup(b,{all:true}),[{address:ips[1],family:4}]);
       await assert.rejects(dns.resolve6(a),{code:'ENODATA'});

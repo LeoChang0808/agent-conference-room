@@ -7,7 +7,7 @@ function fixture(){
   const now=Date.now(),ips=['11.22.33.44','12.23.34.45'];
   const dnsApproval={issuedAt:now-2000,expiresAt:now+600000,ttl:30,
     srvName:'_v2-origintunneld._tcp.synthetic.invalid',
-    targets:[{name:'region1.synthetic.invalid',addresses:[ips[0]]},{name:'region2.synthetic.invalid',addresses:[ips[1]]}],
+    targets:[{name:'region1.synthetic.invalid',priority:7,weight:11,addresses:[ips[0]]},{name:'region2.synthetic.invalid',priority:13,weight:17,addresses:[ips[1]]}],
     txtName:'features.synthetic.invalid',txt:[],endpointApproval:{approvedQuicEndpoints:ips,
       approvedResolverIPv4:null,hostIPv4:['192.168.1.2'],gatewayIPv4:['192.168.1.1'],
       lanCIDRs:['192.168.1.0/24'],localCIDRs:['172.20.0.0/16']}};
@@ -46,6 +46,7 @@ test('every exact immutable option rejects fallback or ingress',()=>{
 test('DNS records and endpoint digests both pinned; change and mismatches rejected',()=>{
   let f=fixture();f.approval.dnsApproval.txt=['changed'];
   assert.throws(()=>run(f),{reason:'dns_digest'});
+  for(const k of ['priority','weight']){f=fixture();f.approval.dnsApproval.targets[0][k]++;assert.notEqual(calculateDnsReviewDigest(f.approval.dnsApproval),f.approval.expectedDnsSha256);assert.throws(()=>run(f),{reason:'dns_digest'});}
   f=fixture();f.approval.expectedPolicySha256='0'.repeat(64);assert.throws(()=>run(f),{reason:'policy_digest'});
   f=fixture();f.approval.dnsApproval.endpointApproval.hostIPv4.push('11.22.33.44');assert.throws(()=>run(f));
   f=fixture();f.approval.dnsApproval.expiresAt=f.approval.expiresAt-1;

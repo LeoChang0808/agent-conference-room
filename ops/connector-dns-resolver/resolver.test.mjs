@@ -10,7 +10,7 @@ const enable={enabled:true};
 function approval() {
   const now=Date.now();
   return {issuedAt:now-1000,expiresAt:now+60000,ttl:30,srvName:srv,
-    targets:[{name:a,addresses:[ips[0]]},{name:b,addresses:[ips[1]]}],
+    targets:[{name:a,priority:7,weight:11,addresses:[ips[0]]},{name:b,priority:13,weight:17,addresses:[ips[1]]}],
     txtName:txt,txt:['synthetic-feature'],
     endpointApproval:{approvedQuicEndpoints:[...ips],approvedResolverIPv4:null,hostIPv4:['192.168.1.2'],
       gatewayIPv4:['192.168.1.1'],lanCIDRs:['192.168.1.0/24'],localCIDRs:['172.20.0.0/16']}};
@@ -43,7 +43,7 @@ test('approved exact two SRVs, A, AAAA NODATA, TXT; RD echo no RA',()=>{
   const dns=compileFixedDns(enable,approval());
   let q=query(srv,33,true), r=decode(dns.answer(q),q);
   assert.equal(r.records.length,2);assert.equal(r.rcode,0);
-  for(const [i,x] of r.records.entries()){assert.equal(x.type,33);assert.equal(x.data.readUInt16BE(4),7844);
+  for(const [i,x] of r.records.entries()){assert.equal(x.type,33);assert.equal(x.data.readUInt16BE(0),[7,13][i]);assert.equal(x.data.readUInt16BE(2),[11,17][i]);assert.equal(x.data.readUInt16BE(4),7844);
     assert.equal(x.data.subarray(6).toString().replace(/[\x00-\x1f]/g,'.').slice(1,-1),[a,b][i]);}
   q=query(a.toUpperCase(),1);r=decode(dns.answer(q),q);assert.deepEqual([...r.records[0].data],ips[0].split('.').map(Number));
   q=query(b,28);assert.deepEqual(decode(dns.answer(q),q),{rcode:0,records:[]});
@@ -71,15 +71,18 @@ test('malformed and overlong dropped; EDNS only empty v0',()=>{
   for(const packet of bad) assert.equal(dns.answer(packet),null);
 });
 test('immutable approved mapping, complete unique endpoint policy',()=>{
-  const config=approval();const dns=compileFixedDns(enable,config);config.targets[0].addresses[0]='127.0.0.1';config.txt[0]='changed';
+  const config=approval();const dns=compileFixedDns(enable,config);config.targets[0].addresses[0]='127.0.0.1';config.targets[0].priority=99;config.targets[0].weight=88;config.txt[0]='changed';
   const q=query(a,1);assert.deepEqual([...decode(dns.answer(q),q).records[0].data],ips[0].split('.').map(Number));
-  for(const change of [c=>c.targets[0].addresses[0]='127.0.0.1',c=>c.targets[0].addresses[0]=ips[1],
+  const srvQ=query(srv,33);assert.equal(decode(dns.answer(srvQ),srvQ).records[0].data.readUInt16BE(0),7);assert.equal(decode(dns.answer(srvQ),srvQ).records[0].data.readUInt16BE(2),11);
+  for(const change of [c=>delete c.targets[0].priority,c=>delete c.targets[0].weight,c=>c.targets[0].priority=-1,c=>c.targets[0].weight=65536,c=>c.targets[0].priority=1.5,c=>c.targets[0].weight='1',c=>c.targets[0].addresses[0]='127.0.0.1',c=>c.targets[0].addresses[0]=ips[1],
     c=>c.targets[0].addresses[0]='13.23.33.44',c=>c.targets[1].name=a,c=>c.targets.push(c.targets[0]),
     c=>c.endpointApproval.approvedResolverIPv4='13.2.3.4',c=>c.expiresAt=c.issuedAt+86400001,
     c=>c.ttl=301,c=>c.txt=['x','y'],c=>c.srvName='arbitrary.invalid']){
     const c=approval();change(c);assert.throws(()=>compileFixedDns(enable,c));
   }
   assert.throws(()=>compileFixedDns(enable,undefined));
+  const bounds=approval();bounds.targets[0].priority=0;bounds.targets[0].weight=65535;
+  const r=decode(compileFixedDns(enable,bounds).answer(srvQ),srvQ).records[0].data;assert.equal(r.readUInt16BE(0),0);assert.equal(r.readUInt16BE(2),65535);
 });
 test('expiry clamps TTL and permanently denies expired/rollback instance',()=>{
   const original=Date.now;let now=original();

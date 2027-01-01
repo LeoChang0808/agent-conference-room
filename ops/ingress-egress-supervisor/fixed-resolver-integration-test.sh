@@ -77,10 +77,10 @@ try{
  const srv="_v2-origintunneld._tcp.synthetic.invalid",a="region1.synthetic.invalid",b="region2.synthetic.invalid",txt="features.synthetic.invalid";
  // Fictional public-shaped answer literals only; never connected to or resolved externally.
  const ips=["11.22.33.44","12.23.34.45"],now=Date.now();
- const approval={issuedAt:now-1000,expiresAt:now+60000,ttl:30,srvName:srv,targets:[{name:a,addresses:[ips[0]]},{name:b,addresses:[ips[1]]}],txtName:txt,txt:["synthetic-feature"],endpointApproval:{approvedQuicEndpoints:ips,approvedResolverIPv4:null,hostIPv4:["192.168.1.2"],gatewayIPv4:["192.168.1.1"],lanCIDRs:["192.168.1.0/24"],localCIDRs:["172.20.0.0/16"]}};
+ const approval={issuedAt:now-1000,expiresAt:now+60000,ttl:30,srvName:srv,targets:[{name:a,priority:7,weight:11,addresses:[ips[0]]},{name:b,priority:13,weight:17,addresses:[ips[1]]}],txtName:txt,txt:["synthetic-feature"],endpointApproval:{approvedQuicEndpoints:ips,approvedResolverIPv4:null,hostIPv4:["192.168.1.2"],gatewayIPv4:["192.168.1.1"],lanCIDRs:["192.168.1.0/24"],localCIDRs:["172.20.0.0/16"]}};
  server=await startFixedDns({enabled:true},approval);assert.equal(server.enabled,true);
  let q=query(srv,33),r=decode(q,await ask(q,"127.0.0.1"));assert.equal(r.rcode,0);assert.equal(r.records.length,2);
- assert.deepEqual(r.records.map(x=>{assert.equal(x.type,33);assert.equal(x.data.readUInt16BE(4),7844);return readName(x.data,6)}),[a,b]);console.log("real UDP SRV exact two targets/7844");
+ assert.deepEqual(r.records.map((x,i)=>{assert.equal(x.type,33);assert.equal(x.data.readUInt16BE(0),[7,13][i]);assert.equal(x.data.readUInt16BE(2),[11,17][i]);assert.equal(x.data.readUInt16BE(4),7844);return readName(x.data,6)}),[a,b]);console.log("real UDP SRV exact two targets/priority/weight/7844");
  for(const [target,ip] of [[a,ips[0]],[b,ips[1]]]){q=query(target,1);r=decode(q,await ask(q,"127.0.0.1"));assert.equal(r.rcode,0);assert.equal(r.records.length,1);assert.equal(r.records[0].type,1);assert.equal([...r.records[0].data].join("."),ip);}console.log("real UDP A exact approved fictional records");
  q=query(a,28);r=decode(q,await ask(q,"127.0.0.1"));assert.deepEqual(r,{rcode:0,records:[]});console.log("real UDP AAAA NODATA");
  q=query(txt,16);r=decode(q,await ask(q,"127.0.0.1"));assert.equal(r.rcode,0);assert.equal(r.records.length,1);assert.equal(r.records[0].type,16);assert.equal(r.records[0].data.subarray(1).toString(),"synthetic-feature");console.log("real UDP TXT exact record");
