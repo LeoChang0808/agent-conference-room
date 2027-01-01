@@ -20,6 +20,7 @@ COPY --from=dependencies /runner/node_modules ./node_modules
 COPY cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
 COPY cloudflare-room/schema/office-account-task-request-postgres.sql cloudflare-room/schema/office-account-task-request-postgres.sql
+COPY cloudflare-room/schema/office-account-task-request-triage-postgres.sql cloudflare-room/schema/office-account-task-request-triage-postgres.sql
 COPY cloudflare-room/schema/office-account-test-seat-board-postgres.sql cloudflare-room/schema/office-account-test-seat-board-postgres.sql
 COPY cloudflare-room/schema/office-mcp-events-postgres.sql cloudflare-room/schema/office-mcp-events-postgres.sql
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
@@ -64,6 +65,7 @@ COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/off
 COPY cloudflare-room/src/office-room-seat-operator-cli.mjs cloudflare-room/src/office-room-seat-operator-cli.mjs
 COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs
 COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs
+COPY cloudflare-room/src/office-room-task-request-triage.mjs cloudflare-room/src/office-room-task-request-triage.mjs
 COPY cloudflare-room/src/office-room-task-service.mjs cloudflare-room/src/office-room-task-service.mjs
 COPY cloudflare-room/src/office-task-model.mjs cloudflare-room/src/office-task-model.mjs
 COPY cloudflare-room/src/portable-account-server.mjs cloudflare-room/src/portable-account-server.mjs
@@ -86,6 +88,7 @@ COPY ops/seat-test-runtime/pg-cluster.mjs ops/seat-test-runtime/pg-cluster.mjs
 COPY ops/seat-test-runtime/probe.mjs ops/seat-test-runtime/probe.mjs
 COPY ops/seat-test-runtime/role.mjs ops/seat-test-runtime/role.mjs
 COPY ops/seat-test-runtime/roles.mjs ops/seat-test-runtime/roles.mjs
+COPY ops/seat-test-runtime/task-triage.mjs ops/seat-test-runtime/task-triage.mjs
 ENV HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "/runner/ops/seat-test-runtime/role.mjs"]

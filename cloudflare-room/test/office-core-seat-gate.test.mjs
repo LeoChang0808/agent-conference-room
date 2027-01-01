@@ -119,3 +119,44 @@ test("the node listener refuses chunked bodies, oversized bodies and repeated he
     assert.equal(await send({ "content-length": "2" }, "{}"), 200);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test("N3 triage operations reach core only when the server passes a triage for its own room", async t => {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const identity = createEphemeralServiceIdentity();
+  const calls = [];
+  const triage = { scope: { ...ROOM }, list: async bearer => { calls.push(["list", bearer]); return { requests: [], truncated: false }; },
+    decide: async (bearer, input) => { calls.push(["decide", input]); if (input.decision === "decline") return { status: "declined" };
+      throw Object.assign(new Error("E_DECISION_CONFLICT"), { code: "E_DECISION_CONFLICT", status: 409 }); } };
+  const store = await driver.fresh();
+  const sleep = (ms, signal) => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+  const options = { ...base(identity), enabled: true, now: Date.now, sleep, openStore: store.openStore, checkpoint: { read: async () => ({}) },
+    gateLimits: { limits: { maxIdLength: 64, maxTextLength: 400, maxListItems: 8, maxRequestLength: 6000, maxPageSize: 50, maxAuditEntries: 500 },
+      requestsPerMinute: 60, cursorTtlMs: 1000 } };
+  assert.throws(() => createCoreSeatGateHandler({ ...options, triage: { ...triage, scope: { ...ROOM, roomId: "room-test-b" } } }), TypeError);
+  const serve = async handler => {
+    const path = join(mkdtempSync(join(tmpdir(), "core-triage-")), "core.sock");
+    const server = createServer(createCoreSeatGateNodeListener(handler, { maxBodyBytes: 65536, bodyTimeoutMs: 2000 }));
+    await new Promise(resolve => server.listen(path, resolve));
+    const client = createCoreSeatGateClient({ enabled: true, baseUrl: "http://core:8788", identity,
+      limits: { ...CLIENT_LIMIT_BOUNDS, timeoutMs: 5000 }, now: Date.now,
+      transport: (opts, callback) => { const { hostname, port, ...rest } = opts; return httpRequest({ ...rest, socketPath: path, agent: false, setHost: false }, callback); } });
+    return { client, close: () => new Promise(resolve => server.close(resolve)) };
+  };
+  const bearer = "aot_" + "d".repeat(43);
+  const without = await serve(createCoreSeatGateHandler(options));
+  try {
+    await assert.rejects(without.client.triageList(bearer, {}), error => error.code === "E_OUTCOME_UNKNOWN", "no triage: refused as an unknown operation");
+  } finally { await without.close(); }
+  const withTriage = await serve(createCoreSeatGateHandler({ ...options, triage }));
+  t.after(() => withTriage.close());
+  assert.deepEqual(await withTriage.client.triageList(bearer, {}), { requests: [], truncated: false });
+  assert.deepEqual(await withTriage.client.triageDecide(bearer, { requestId: "r", decision: "decline", reason: "x" }), { status: "declined" });
+  await assert.rejects(withTriage.client.triageDecide(bearer, { requestId: "r", decision: "accept" }), { code: "E_DECISION_CONFLICT", status: 409 });
+  await assert.rejects(withTriage.client.triageList(bearer, { extra: 1 }), error => error.code === "E_OUTCOME_UNKNOWN", "list takes no input");
+  assert.deepEqual(calls.map(([name]) => name), ["list", "decide", "decide"]);
+});

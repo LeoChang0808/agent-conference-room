@@ -25,6 +25,9 @@ import { createSeatCredentialTaskGate } from "./office-room-seat-credential.mjs"
 
 export const CORE_SEAT_GATE_PATH = "/internal/seat-gate/v1";
 export const CORE_OPERATIONS = Object.freeze(["inspect", "write", "readTask", "readEvent", "readInbox", "ackInbox"]);
+// N3, default off: Dot's triage of owner task requests (office-room-task-request-triage.mjs). Accepted only when
+// the server passes a triage; the triage itself decides Dot, room and request inside its own transaction.
+export const TRIAGE_OPERATIONS = Object.freeze(["triageList", "triageDecide"]);
 export const CORE_LIMIT_BOUNDS = Object.freeze({ maxBodyBytes: 65536, maxInFlight: 64, callTimeoutMs: 30000,
   clockSkewMs: 5000, maxNonces: 10000 });
 const HEADERS = Object.freeze({ "cache-control": "no-store", "x-content-type-options": "nosniff", "content-type": "application/json" });
@@ -56,7 +59,7 @@ function refusal(error) {
 }
 
 export function createCoreSeatGateHandler({ enabled = false, killSwitch, openStore, checkpoint, now, sleep, environment, officeId,
-  roomId, gateLimits, identity, allowedHost, limits, log = () => {} } = {}) {
+  roomId, gateLimits, identity, allowedHost, limits, log = () => {}, triage } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" || typeof log !== "function" ||
     typeof identity?.verify !== "function" || typeof identity.keyId !== "string") {
     throw new TypeError("A kill switch, clock, sleep, log and service identity are required");
@@ -69,6 +72,11 @@ export function createCoreSeatGateHandler({ enabled = false, killSwitch, openSto
     throw new TypeError("Undecided limit: provide every core adapter limit explicitly, within its bound");
   }
   limits = Object.freeze({ ...limits });
+  if (triage !== undefined && (typeof triage?.list !== "function" || typeof triage.decide !== "function" ||
+      triage.scope?.environment !== environment || triage.scope.officeId !== officeId || triage.scope.roomId !== roomId)) {
+    throw new TypeError("A triage for this server's own room is required");
+  }
+  const operations = triage !== undefined ? [...CORE_OPERATIONS, ...TRIAGE_OPERATIONS] : CORE_OPERATIONS;
   // Built only when enabled: the real-seat Test profile, the server's room and checkpoint, nothing from a request.
   const gate = enabled === true ? createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now,
     limits: gateLimits?.limits, requestsPerMinute: gateLimits?.requestsPerMinute, cursorTtlMs: gateLimits?.cursorTtlMs,
@@ -100,17 +108,20 @@ export function createCoreSeatGateHandler({ enabled = false, killSwitch, openSto
     let value;
     try { value = JSON.parse(decoder.decode(body)); } catch { refuse(400, "json"); }
     const { operation } = value ?? {};
-    if (!CORE_OPERATIONS.includes(operation)) refuse(400, "operation");
+    if (!operations.includes(operation)) refuse(400, "operation");
     if (!exactKeys(value, operation === "inspect" ? ["operation", "bearer"] : ["operation", "bearer", "input"]) ||
       typeof value.bearer !== "string" || !BEARER.test(value.bearer) ||
-      (operation !== "inspect" && !object(value.input))) refuse(400, "shape");
+      (operation !== "inspect" && !object(value.input)) ||
+      (operation === "triageList" && Object.keys(value.input).length !== 0)) refuse(400, "shape");
     return value;
   }
   /** Stops waiting at the deadline or when the caller leaves; the gate call itself keeps its slot until it settles. */
   async function call({ operation, bearer, input }, signal) {
     if (inFlight >= limits.maxInFlight) refuse(503, "busy");
     inFlight++;
-    const work = Promise.resolve().then(() => operation === "inspect" ? gate.inspect(bearer) : gate[operation](bearer, input));
+    const work = Promise.resolve().then(() => operation === "inspect" ? gate.inspect(bearer)
+      : operation === "triageList" ? triage.list(bearer) : operation === "triageDecide" ? triage.decide(bearer, input)
+        : gate[operation](bearer, input));
     work.then(() => {}, () => {}).finally(() => { inFlight--; });
     const stop = new AbortController();
     const gone = signal ? new Promise(resolve => {

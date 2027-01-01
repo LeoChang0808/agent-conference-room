@@ -104,6 +104,9 @@
         "postgres": {
           "condition": "service_healthy"
         }
+      },
+      "environment": {
+        "AI_OFFICE_TASK_TRIAGE": "false"
       }
     },
     "mcp-gateway": {
@@ -145,7 +148,8 @@
         "gateway"
       ],
       "environment": {
-        "AI_OFFICE_GATEWAY_ENABLED": "false"
+        "AI_OFFICE_GATEWAY_ENABLED": "false",
+        "AI_OFFICE_TASK_TRIAGE": "false"
       },
       "healthcheck": {
         "test": [
@@ -263,7 +267,8 @@
         "AI_OFFICE_ACCOUNT_ENABLED": "false",
         "AI_OFFICE_ACCOUNT_CLAIM": "false",
         "AI_OFFICE_ACCOUNT_TASK_REQUESTS": "false",
-        "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED": "false"
+        "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED": "false",
+        "AI_OFFICE_TASK_TRIAGE": "false"
       },
       "networks": [
         "db"

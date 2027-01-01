@@ -1,0 +1,19 @@
+{
+  "services": {
+    "core": {
+      "environment": {
+        "AI_OFFICE_TASK_TRIAGE": "true"
+      }
+    },
+    "mcp-gateway": {
+      "environment": {
+        "AI_OFFICE_TASK_TRIAGE": "true"
+      }
+    },
+    "account": {
+      "environment": {
+        "AI_OFFICE_TASK_TRIAGE": "true"
+      }
+    }
+  }
+}

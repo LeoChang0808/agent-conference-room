@@ -19,6 +19,10 @@
 //       The owner's task-request table and its two reviewed functions (N1,
 //       office-account-task-request.mjs); run account roles after it to grant them.
 //       The service still keeps them off unless AI_OFFICE_ACCOUNT_TASK_REQUESTS is "true".
+//   account triage migrate
+//       Dot's decisions table and its three reviewed functions (N3, office-room-task-request-triage.mjs),
+//       after account requests migrate; run roles migrate and account roles after it to grant them.
+//       Core and gateway still keep Dot's triage off unless AI_OFFICE_TASK_TRIAGE is "true".
 //   owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
 //   owner claim issue <hours 1-8> | owner session revoke
 //       The owner bootstrap (cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md), run as the
@@ -63,7 +67,7 @@ async function rolePassword(path) {
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
   "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-  "account requests migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
+  "account requests migrate | account triage migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
   "owner session revoke | events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
@@ -143,7 +147,8 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
           const hba = updateHba(paths.pgData);
           const client = await pool.connect();
           try { await client.query("SELECT pg_catalog.pg_reload_conf()"); } finally { client.release(); }
-          out(`core role ${core.status}; pg_hba ${hba}; password file written once, not shown`);
+          out(`core role ${core.status}${core.functions ? "; functions " + core.functions.join(" ") : ""}; pg_hba ${hba}; ` +
+            "password file written once, not shown");
         } else {
           const account = await migrateRole({ pool, role: ACCOUNT_ROLE, password: await rolePassword(paths.dbAccountSecret) });
           const functions = account.functions === "none" ? "none" : account.functions.join(" ");
@@ -203,14 +208,20 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
       const migrate = rest.length === 1 && rest[0] === "migrate";
       const bind = rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room";
       const requests = rest.length === 2 && rest[0] === "requests" && rest[1] === "migrate";
-      if (!migrate && !bind && !requests) return usage();
+      const triage = rest.length === 2 && rest[0] === "triage" && rest[1] === "migrate";
+      if (!migrate && !bind && !requests && !triage) return usage();
       const room = await readConfig(paths.config);
       Pool ??= (await import("pg")).default.Pool;
       const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
       pool.on?.("error", () => {});
       try {
         const { bindAccount, migrateAccount } = await import("./account.mjs");
-        if (requests) {
+        if (triage) {
+          // N3: Dot's decisions table and its three reviewed functions (default off in core, gateway and Account).
+          const { migrateTaskRequestTriage } = await import("../../cloudflare-room/src/office-room-task-request-triage.mjs");
+          const result = await migrateTaskRequestTriage({ pool });
+          out(`task request triage ${result.status}; nothing started, no seat or grant`);
+        } else if (requests) {
           // N1: the owner's task-request table and its two reviewed functions (default off in the service).
           const { migrateTaskRequests } = await import("../../cloudflare-room/src/office-account-task-request.mjs");
           const result = await migrateTaskRequests({ pool });

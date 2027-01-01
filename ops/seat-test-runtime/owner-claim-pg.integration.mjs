@@ -19,7 +19,8 @@ import { runOperator } from "./operator.mjs";
 import { buildGateway, runPostgres, startCore } from "./roles.mjs";
 import { probe } from "./probe.mjs";
 import { startAccount } from "./account.mjs";
-import { readConfig } from "./files.mjs";
+import { readConfig, readOwnerFile } from "./files.mjs";
+import { CORE_ROLE, migrateRole } from "./db-roles.mjs";
 import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 // Test only: the minimal client has no SCRAM, so the two roles get socket trust here (ACCOUNT-DB-ROLES.md).
 const trustRolesOnSocket = pgData => appendFile(join(pgData, "pg_hba.conf"), "local office_seat_test seat_core,seat_account trust\n");
@@ -307,6 +308,80 @@ test("operational runtime: the owner's local claim, login, refresh, logout and r
     await tampered.close?.();
     assert.equal(tampered.code, "E_TASK_REQUESTS_UNAVAILABLE");
     await sql(`ALTER FUNCTION ${SUBMIT} SET search_path = pg_catalog, pg_temp`);
+  });
+
+  await t.test("N3 Dot triage: off by default, refused until migrated, then Dot accepts through the gateway and the owner sees it", async () => {
+    const TRIAGE = { AI_OFFICE_TASK_TRIAGE: "true" };
+    // Core with the flag but before the migration: refused, and nothing else changes.
+    await core.close();
+    core = null;
+    const early = await startCore({ paths, Pool, db, env: TRIAGE }).catch(error => error);
+    await early.close?.();
+    assert.equal(early.code, "E_TASK_TRIAGE_UNAVAILABLE");
+    assert.deepEqual(await operator("account", "triage", "migrate"),
+      { code: 0, out: "task request triage created; nothing started, no seat or grant\n", err: "" });
+    // The operator's "roles migrate" also rewrites pg_hba, which this socket-trust test setup has changed on purpose;
+    // the same migrateRole runs here directly with core's own password file.
+    const coreRole = await migrateRole({ pool: superuser ??= open("seat_test"), role: CORE_ROLE, password: readOwnerFile(paths.dbCoreSecret) });
+    assert.deepEqual(coreRole.functions, ["account_synthetic.triage_list_task_requests(text,text,text)",
+      "account_synthetic.triage_decide_task_request(text,text,text,text,text,text,text[],text)"]);
+    assert.match((await operator("account", "roles")).out, /account_synthetic\.read_task_request_decisions\(text,text,text,text,text\)/);
+    core = await startCore({ paths, Pool, db, env: TRIAGE });
+    // Dot and Claude, through the runtime's own gateway handler and core socket.
+    const dot = /^bearer (aot_[A-Za-z0-9_-]{43})$/m.exec((await operator("seat", "issue", "dot", "2")).out)[1];
+    const claude = /^bearer (aot_[A-Za-z0-9_-]{43})$/m.exec((await operator("seat", "issue", "claude", "2")).out)[1];
+    const gateway = buildGateway({ paths, enabled: true, triage: true });
+    const mcp = async bearer => {
+      const post = async (message, session, version) => gateway.handle({ method: "POST", path: "/mcp", headers: {
+        host: `${GATEWAY.alias}:${GATEWAY.port}`, authorization: "Bearer " + bearer, "content-type": "application/json",
+        accept: "application/json, text/event-stream", ...(session ? { "mcp-session-id": session, "mcp-protocol-version": version } : {}) },
+        body: Buffer.from(JSON.stringify(message)) });
+      const init = await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {},
+        clientInfo: { name: "test", version: "1" } } });
+      const session = init.headers["mcp-session-id"], version = JSON.parse(init.body).result.protocolVersion;
+      await post({ jsonrpc: "2.0", method: "notifications/initialized" }, session, version);
+      let id = 1;
+      return {
+        tools: async () => JSON.parse((await post({ jsonrpc: "2.0", id: ++id, method: "tools/list" }, session, version)).body).result.tools.map(t => t.name),
+        call: async (name, args) => JSON.parse(JSON.parse((await post({ jsonrpc: "2.0", id: ++id, method: "tools/call",
+          params: { name, arguments: args } }, session, version)).body).result.content[0].text),
+      };
+    };
+    const lead = await mcp(claude);
+    assert.equal((await lead.tools()).includes("office_task_requests_pending"), false, "a lead never sees the triage tools");
+    const leader = await mcp(dot);
+    const pending = await leader.call("office_task_requests_pending", {});
+    assert.deepEqual(pending.requests.map(entry => entry.title), ["Plan the week"]);
+    const requestId = pending.requests[0].requestId;
+    const decision = { requestId, decision: "accept", tasks: [{ assignee: "claude", title: "Draft the weekly plan",
+      acceptance: [{ id: "c1", check: "Three items listed", evidence: "The plan text" }] }] };
+    const accepted = await leader.call("office_task_request_decide", decision);
+    assert.deepEqual([accepted.status, accepted.taskIds, accepted.replayed], ["accepted", [`tr-${requestId}-1`], false]);
+    assert.equal((await leader.call("office_task_request_decide", decision)).replayed, true);
+    assert.deepEqual((await leader.call("office_task_request_decide", { requestId, decision: "decline", reason: "No" })).code, "E_DECISION_CONFLICT");
+    assert.deepEqual((await leader.call("office_task_requests_pending", {})).requests, []);
+    // The owner sees the decision and the task on the real-seat board.
+    account = await startAccount({ paths, room, Pool, db, env: { ...ON, AI_OFFICE_ACCOUNT_TASK_REQUESTS: "true", ...TRIAGE }, listenPort: 0 });
+    const origin = account.origin;
+    const body = JSON.stringify({ code: await issue(1) });
+    const claimed = await call(origin, "/auth/local-claim", { method: "POST", body, headers: { origin, ...FETCH, "x-account-claim": "1",
+      "content-type": "application/json", "content-length": Buffer.byteLength(body) } });
+    const token = /^__Host-office-account-test=([A-Za-z0-9_-]{43});/.exec(claimed.cookies[0])[1];
+    const listed = await call(origin, "/api/task-requests", { headers: { ...FETCH, cookie: `__Host-office-account-test=${token}` } });
+    assert.deepEqual([listed.body.requests[0].status, listed.body.requests[0].decision.taskIds], ["accepted", [`tr-${requestId}-1`]]);
+    const board = await call(origin, "/test-seat/board", { headers: { ...FETCH, cookie: `__Host-office-account-test=${token}` } });
+    const linked = board.body.board.tasks.find(entry => entry.taskId === `tr-${requestId}-1`);
+    assert.deepEqual([linked.state, linked.assignee], ["assigned", "claude"]);
+    // seat_core still cannot touch the Account tables directly.
+    const asCore = open("seat_core");
+    try {
+      for (const sql of ["SELECT 1 FROM account_synthetic.account_task_requests", "SELECT 1 FROM account_synthetic.account_task_request_decisions",
+        "SELECT 1 FROM account_synthetic.account_sessions"]) {
+        assert.equal(await query(asCore, sql).then(() => "ok", error => error.code), "42501", sql);
+      }
+    } finally { await asCore.end(); }
+    await account.close();
+    account = null;
   });
 
   await t.test("no claim code reached any operator output line", () => {

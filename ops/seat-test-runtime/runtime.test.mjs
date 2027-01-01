@@ -143,6 +143,9 @@ test("the host operator maps each command to one fixed docker argv and nothing e
     [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "account", "roles"]]);
   assert.deepEqual(composeArgs(["account", "requests", "migrate"], { composeFile: file }),
     [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "account", "requests", "migrate"]]);
+  assert.deepEqual(composeArgs(["account", "triage", "migrate"], { composeFile: file }),
+    [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "account", "triage", "migrate"]]);
+  assert.equal(composeArgs(["account", "triage", "enable"], { composeFile: file }), null);
   for (const bad of [["account", "requests"], ["account", "requests", "migrate", "x"], ["account", "requests", "enable"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
   }
@@ -200,9 +203,10 @@ test("compose: no host ports, internal networks, gateway off by default, explici
     assert.equal(service.restart, "no", name);
     assert.ok(Array.isArray(service.profiles) && service.profiles.length === 1, name);
     const env = service.environment ?? {};
-    assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED"]
+    assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED", "AI_OFFICE_TASK_TRIAGE"]
+      : name === "core" ? ["AI_OFFICE_TASK_TRIAGE"]
       : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED", "AI_OFFICE_ACCOUNT_CLAIM", "AI_OFFICE_ACCOUNT_TASK_REQUESTS",
-        "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED"]
+        "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED", "AI_OFFICE_TASK_TRIAGE"]
       : name === "account-preview" ? ["AI_OFFICE_ACCOUNT_PREVIEW_ENABLED"] : [], name);
   }
   assert.equal(services["mcp-gateway"].environment.AI_OFFICE_GATEWAY_ENABLED, "false");
@@ -210,6 +214,9 @@ test("compose: no host ports, internal networks, gateway off by default, explici
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_CLAIM, "false", "The owner's local claim route is off by default");
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false", "The preview relay is off by default");
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_TASK_REQUESTS, "false", "The owner's task requests are off by default");
+  for (const name of ["core", "mcp-gateway", "account"]) assert.equal(services[name].environment.AI_OFFICE_TASK_TRIAGE, "false", name);
+  assert.deepEqual(JSON.parse(readFileSync(join(here, "compose.task-triage.json"), "utf8")), { services: Object.fromEntries(
+    ["core", "mcp-gateway", "account"].map(name => [name, { environment: { AI_OFFICE_TASK_TRIAGE: "true" } }])) });
   assert.deepEqual(JSON.parse(readFileSync(join(here, "compose.account-task-requests.json"), "utf8")),
     { services: { account: { environment: { AI_OFFICE_ACCOUNT_TASK_REQUESTS: "true" } } } });
   assert.equal(services["account-preview"].environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false", "The preview is off by default");

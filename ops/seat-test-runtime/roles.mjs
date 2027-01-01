@@ -67,9 +67,13 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
   try {
     const checkpoint = createSeatCheckpoint({ path: paths.checkpoint, ...room });
     const identity = identityFrom(paths);
+    // N3, default off: Dot's triage of owner task requests, only when AI_OFFICE_TASK_TRIAGE is exactly "true" and both
+    // reviewed core functions are in their exact shape (office-room-task-request-triage.mjs).
+    const triage = env.AI_OFFICE_TASK_TRIAGE === "true" ? await (await import("./task-triage.mjs")).startTriage({ pool, room, checkpoint, now })
+      : undefined;
     const seatGate = createCoreSeatGateHandler({ enabled: true, killSwitch: killSwitchAt(paths.control),
       openStore: scope => createPgRoomStoragePort({ pool, ...scope }), checkpoint,
-      now, sleep, ...room, gateLimits: GATE_LIMITS, identity, allowedHost: LINK_HOST, limits: CORE_LIMITS, log });
+      now, sleep, ...room, gateLimits: GATE_LIMITS, identity, allowedHost: LINK_HOST, limits: CORE_LIMITS, log, ...(triage ? { triage } : {}) });
     const events = eventsEnabled(env) ? startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now, sleep, log }) : null;
     const handler = events ? events.handler : seatGate;
     const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
@@ -95,7 +99,7 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
 }
 
 /** Gateway: the MCP gateway, asking core over the link socket. Off unless enabled is exactly true. */
-export function buildGateway({ paths, enabled, events = false, now = Date.now, log = () => {} }) {
+export function buildGateway({ paths, enabled, events = false, triage = false, now = Date.now, log = () => {} }) {
   const identity = identityFrom(paths), transport = socketTransport(paths.socket);
   const gate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + LINK_HOST, identity,
     limits: CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
@@ -103,7 +107,7 @@ export function buildGateway({ paths, enabled, events = false, now = Date.now, l
   const extra = events === true ? { events: buildEventsClient({ identity, transport, now }) } : {};
   return createOfficeMcpGateway({ enabled, killSwitch: killSwitchAt(paths.control), gate,
     allowedHost: `${GATEWAY.alias}:${GATEWAY.port}`, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/, limits: GATEWAY_LIMITS, now,
-    sleep, log, ...extra });
+    sleep, log, ...extra, triageTools: triage === true });
 }
 
 export async function runCore({ signal, say, paths, env = process.env }) {
@@ -119,7 +123,7 @@ export async function runCore({ signal, say, paths, env = process.env }) {
 
 export async function runGateway({ signal, say, paths, env = process.env }) {
   const enabled = env.AI_OFFICE_GATEWAY_ENABLED === "true";
-  const gateway = buildGateway({ paths, enabled, events: eventsEnabled(env) });
+  const gateway = buildGateway({ paths, enabled, events: eventsEnabled(env), triage: env.AI_OFFICE_TASK_TRIAGE === "true" });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createGatewayNodeListener(gateway, { maxBodyBytes: GATEWAY_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000, maxHeaderCount: 32 }));
   // The alias exists on the edge network only; the gateway listens nowhere else.

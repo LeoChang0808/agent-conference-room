@@ -12,7 +12,7 @@
 
 import { request as httpRequest } from "node:http";
 import { randomBytes } from "node:crypto";
-import { CORE_OPERATIONS, CORE_SEAT_GATE_PATH } from "./office-core-seat-gate.mjs";
+import { CORE_OPERATIONS, CORE_SEAT_GATE_PATH, TRIAGE_OPERATIONS } from "./office-core-seat-gate.mjs";
 
 export const CLIENT_LIMIT_BOUNDS = Object.freeze({ timeoutMs: 30000, maxOutstanding: 64, maxResponseBytes: 1048576 });
 const count = (value, min) => Number.isSafeInteger(value) && value >= min;
@@ -124,7 +124,7 @@ export function createCoreSeatGateClient({ enabled = false, baseUrl, identity, l
     };
   }
   return Object.freeze({
-    ...Object.fromEntries(CORE_OPERATIONS.map(name => [name, operation(name)])),
+    ...Object.fromEntries([...CORE_OPERATIONS, ...TRIAGE_OPERATIONS].map(name => [name, operation(name)])),
     stats: () => Object.freeze({ outstanding }),
   });
 }

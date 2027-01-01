@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS }
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS, TRIAGE_TOOLS }
   from "../src/office-mcp-gateway.mjs";
 
 const HOST = "mcp.test.invalid";
@@ -674,4 +674,38 @@ test("the per-credential rate map stays bounded even for many valid credentials"
   w.clock.advance(MINUTE);
   assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: valid.at(-1) }))).status, 400);
   assert.equal(w.gateway.stats().windows, 1);
+});
+
+test("N3 triage tools: absent by default, listed only to Dot with triageTools on, input shape-checked before core", async () => {
+  const build = triageTools => {
+    const clock = fakeClock(), fake = fakeGate();
+    for (const op of ["triageList", "triageDecide"]) {
+      fake.gate[op] = async (bearer, input) => { fake.calls.push([op, input]); return { op }; };
+    }
+    const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fake.gate, allowedHost: HOST, bearerPattern: PATTERN,
+      limits: LIMITS, now: clock.now, sleep: clock.sleep, ...(triageTools === undefined ? {} : { triageTools }) });
+    return { gateway, fake };
+  };
+  const names = async (gateway, bearer) => json(await (await open(gateway, bearer)).call(rpc(9, "tools/list"))).result.tools.map(t => t.name);
+  const off = build(undefined);
+  assert.deepEqual(await names(off.gateway, BEARERS.dot), GATEWAY_TOOLS.map(t => t.name), "default off");
+  const on = build(true);
+  assert.deepEqual(await names(on.gateway, BEARERS.dot), [...GATEWAY_TOOLS, ...TRIAGE_TOOLS].map(t => t.name));
+  assert.deepEqual(await names(on.gateway, BEARERS.claude), GATEWAY_TOOLS.map(t => t.name), "a lead never sees them");
+  const lead = await open(on.gateway, BEARERS.grok);
+  assert.equal(json(await lead.call(tool(3, "office_task_requests_pending", {}))).error.message, "Unknown tool");
+  const dot = await open(on.gateway, BEARERS.dot);
+  const id = "0b6e2f7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+  assert.equal(json(await dot.call(tool(4, "office_task_requests_pending", {}))).result.isError, undefined);
+  const decide = args => dot.call(tool(5, "office_task_request_decide", args)).then(json);
+  assert.equal((await decide({ requestId: id, decision: "decline", reason: "Not now" })).result.isError, undefined);
+  for (const bad of [{ requestId: "x", decision: "decline", reason: "r" }, { requestId: id, decision: "assign" },
+    { requestId: id, decision: "accept", tasks: [], owner: "o" }, { requestId: id, decision: "decline" }]) {
+    assert.equal((await decide(bad)).result.isError, true, JSON.stringify(bad));
+  }
+  assert.deepEqual(on.fake.calls.filter(([name]) => name.startsWith("triage")).map(([name]) => name), ["triageList", "triageDecide"],
+    "refused inputs never reach core");
+  assert.throws(() => createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fakeGate().gate, allowedHost: HOST,
+    bearerPattern: PATTERN, limits: LIMITS, now: Date.now, sleep: async () => {}, triageTools: true }), TypeError, "a gate without triage ops");
+  assert.throws(() => build("yes"), TypeError);
 });

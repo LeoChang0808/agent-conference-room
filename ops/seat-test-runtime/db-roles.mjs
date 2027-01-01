@@ -59,6 +59,28 @@ export const ACCOUNT_FUNCTIONS = Object.freeze([Object.freeze({
   signature: "account_synthetic.list_task_requests(text,text,text,text,text)",
   module: "../../cloudflare-room/src/office-account-task-request.mjs",
   check: "listFunctionState",
+}), Object.freeze({
+  // N3: the owner's read of Dot's decisions on their own requests.
+  name: "account_synthetic.read_task_request_decisions",
+  signature: "account_synthetic.read_task_request_decisions(text,text,text,text,text)",
+  module: "../../cloudflare-room/src/office-room-task-request-triage.mjs",
+  check: "ownerDecisionsFunctionState",
+})]);
+/**
+ * N3: the functions seat_core may EXECUTE once they exist and pass their reviewed check: Dot's triage list and
+ * decide. Only with at least one of them does seat_core also get USAGE on schema account_synthetic, which alone
+ * reaches no table; the effective-privilege check still requires exactly this list.
+ */
+export const CORE_FUNCTIONS = Object.freeze([Object.freeze({
+  name: "account_synthetic.triage_list_task_requests",
+  signature: "account_synthetic.triage_list_task_requests(text,text,text)",
+  module: "../../cloudflare-room/src/office-room-task-request-triage.mjs",
+  check: "triageListFunctionState",
+}), Object.freeze({
+  name: "account_synthetic.triage_decide_task_request",
+  signature: "account_synthetic.triage_decide_task_request(text,text,text,text,text,text,text[],text)",
+  module: "../../cloudflare-room/src/office-room-task-request-triage.mjs",
+  check: "triageDecideFunctionState",
 })]);
 
 /** E's reviewed check, consumeFunctionState(client), or null when its module or export is not in this tree. */
@@ -270,7 +292,7 @@ const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
  */
 async function hookFunctions(client, role, functions, loadCheck) {
   const present = [];
-  for (const hook of role === ACCOUNT_ROLE ? functions : []) {
+  for (const hook of functions) {
     const [schema, name] = hook.name.split(".");
     const { rows } = await client.query(`SELECT p.oid::regprocedure::text AS sig, p.prosecdef::text AS definer,
         pg_catalog.array_to_string(p.proconfig, '|') AS config,
@@ -320,7 +342,7 @@ async function checkPolicies(client) {
  * Account board table (account migrate) first. Returns { role, status, functions? }.
  */
 export async function migrateRole({ pool, role, password, database = DATABASE, functions = ACCOUNT_FUNCTIONS,
-  loadCheck = loadFunctionCheck }) {
+  coreFunctions = CORE_FUNCTIONS, loadCheck = loadFunctionCheck }) {
   if (![CORE_ROLE, ACCOUNT_ROLE].includes(role)) throw new TypeError("Unknown role");
   const verifier = scramVerifier(password);
   if (!VERIFIER.test(verifier)) throw coded("E_VERIFIER");
@@ -360,7 +382,10 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
             WHEN (current_user = '${ACCOUNT_ROLE}') EXECUTE FUNCTION ${fn}()`);
         }
       }
-      const hooks = await hookFunctions(client, role, functions, loadCheck);
+      const hooks = await hookFunctions(client, role, role === ACCOUNT_ROLE ? functions : coreFunctions, loadCheck);
+      // seat_core reaches a function in account_synthetic only with USAGE on that schema, and only when it has one.
+      const schemas = role === CORE_ROLE && hooks.length ? [...usageOf(role, events), "account_synthetic"] : usageOf(role, events);
+      if (role === CORE_ROLE && hooks.length) await client.query(`GRANT USAGE ON SCHEMA account_synthetic TO ${role}`);
       for (const signature of hooks) await client.query(`GRANT EXECUTE ON FUNCTION ${signature} TO ${role}`);
       // Row-level security on room_records; the superuser owner bypasses it, the roles do not.
       // Once any policy exists, row-level security switched off by someone is refused, not switched back on.
@@ -379,11 +404,12 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
       if (owned) throw coded("E_OWNERSHIP");
       if (options) throw coded("E_GRANT_OPTION");
       const actual = await effectivePrivileges(client, role);
-      const want = { tables: expected.tables, columns: expected.columns, sequences: [], schemas: usageOf(role, events), schemaCreate: [],
+      const want = { tables: expected.tables, columns: expected.columns, sequences: [], schemas, schemaCreate: [],
         functions: hooks, connect: [database], databaseWrite: [] };
       if (!same(actual, want)) throw coded("E_EFFECTIVE_PRIVILEGE");
       await client.query("COMMIT");
       return { role, status: before ? "present" : "created", ...(role === ACCOUNT_ROLE ? { functions: hooks.length ? hooks : "none" } : {}),
+        ...(role === CORE_ROLE && hooks.length ? { functions: hooks } : {}),
         ...(events ? { events: "granted" } : {}) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});

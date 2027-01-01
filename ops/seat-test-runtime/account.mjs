@@ -37,6 +37,7 @@ import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-ac
 import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
 import { checkConsumeFunction, consumeOwnerClaim } from "../../cloudflare-room/src/office-account-owner-bootstrap.mjs";
 import { checkTaskRequestFunctions, createPgTaskRequestService } from "../../cloudflare-room/src/office-account-task-request.mjs";
+import { checkTriageFunctions, createPgTaskRequestDecisionReader } from "../../cloudflare-room/src/office-room-task-request-triage.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { startAccountRelay } from "./account-preview.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
@@ -176,6 +177,13 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
       taskRequests = createPgTaskRequestService({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
         officeId: room.officeId, roomId: room.roomId, enabled: true });
     }
+    // N3: Dot's decisions on the owner's requests, shown only beside the requests and only when AI_OFFICE_TASK_TRIAGE is "true".
+    let taskRequestDecisions;
+    if (taskRequests && env.AI_OFFICE_TASK_TRIAGE === "true") {
+      if ((await checkTriageFunctions({ pool })).state !== "current") throw coded("E_TASK_TRIAGE_UNAVAILABLE");
+      taskRequestDecisions = createPgTaskRequestDecisionReader({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
+        officeId: room.officeId, roomId: room.roomId, enabled: true });
+    }
     const common = { environment: "test", now, enabled: true };
     const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: sceneSvg !== undefined, sceneSvg,
       scope: { officeId: account.accountOfficeId, roomId: account.accountRoomId }, listenPort,
@@ -183,7 +191,8 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
       reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
       refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
       logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),
-      ...(ownerClaim ? { ownerClaim } : {}), ...(taskRequests ? { taskRequests } : {}) });
+      ...(ownerClaim ? { ownerClaim } : {}), ...(taskRequests ? { taskRequests } : {}),
+      ...(taskRequestDecisions ? { taskRequestDecisions } : {}) });
     const origin = await server.start();
     return { origin, officePage: sceneSvg !== undefined, claimRoute: ownerClaim !== undefined,
       taskRequests: taskRequests !== undefined, close: async () => { await server.close(); await pool.end(); } };

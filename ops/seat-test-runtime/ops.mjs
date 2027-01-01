@@ -8,7 +8,7 @@
 //     build | init --office office-test-<n> --room room-test-<n> | start | stop | restart | status
 //     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
 //     roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles
-//     account requests migrate
+//     account requests migrate | account triage migrate
 //     account start | account stop | account preview start | account preview stop
 //     owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
 //     owner claim issue <hours 1-8> --out <new file> | owner session revoke
@@ -98,6 +98,7 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
       if (rest.length === 1 && rest[0] === "migrate") return operator(["account", "migrate"]);
       if (rest.length === 1 && rest[0] === "roles") return operator(["account", "roles"]);
       if (rest.length === 2 && rest[0] === "requests" && rest[1] === "migrate") return operator(["account", "requests", "migrate"]);
+      if (rest.length === 2 && rest[0] === "triage" && rest[1] === "migrate") return operator(["account", "triage", "migrate"]);
       if (rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
         ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4])) return operator(["account", ...rest]);
       if (rest.length === 1 && rest[0] === "start") return [[...base, "--profile", "account", "up", "-d", "--wait", "account"]];
@@ -334,7 +335,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
       "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
       "reconcile | reset-all | roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-      "account requests migrate | " +
+      "account requests migrate | account triage migrate | " +
       "account start | account stop | account preview start | account preview stop | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | " +
       "owner claim issue <hours 1-8> --out <new file> | owner session revoke\n");
     process.exitCode = 2;

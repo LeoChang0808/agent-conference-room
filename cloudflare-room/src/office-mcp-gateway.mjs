@@ -87,6 +87,28 @@ export const GATEWAY_TOOLS = Object.freeze([
     strict({ ackCursor: { type: "string", minLength: 1, maxLength: 64 } }, v => cursor(v.ackCursor))],
 ].map(([name, operation, scope, description, input]) => Object.freeze({ name, operation, scope, description, input })));
 
+// N3, default off: Dot's two triage tools (office-room-task-request-triage.mjs), listed only with triageTools: true and
+// only to Dot's seat. The input is only shape-checked here; core decides everything again in one transaction.
+const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+export const TRIAGE_TOOLS = Object.freeze([
+  ["office_task_requests_pending", "triageList", "office.task:read",
+    "List the owner's pending task requests for this room (Dot only), oldest first.", strict({}, () => true)],
+  ["office_task_request_decide", "triageDecide", "office.task:write",
+    "Decide one owner task request (Dot only): accept it with 1 to 3 lead tasks, created now as Dot, or decline it with a reason.", {
+      schema: { type: "object", required: ["requestId", "decision"], additionalProperties: false, properties: {
+        requestId: { type: "string", pattern: UUID_PATTERN }, decision: { enum: ["accept", "decline"] },
+        tasks: { type: "array", minItems: 1, maxItems: 3, items: { type: "object", required: ["assignee", "title", "acceptance"],
+          additionalProperties: false, properties: { assignee: { enum: ["claude", "grok"] }, title: { type: "string", minLength: 1 },
+            acceptance: { type: "array", minItems: 1, maxItems: 8, items: { type: "object", required: ["id", "check", "evidence"],
+              additionalProperties: false, properties: { id: idSchema, check: { type: "string", minLength: 1 },
+                evidence: { type: "string", minLength: 1 } } } } } } },
+        reason: { type: "string", minLength: 1, maxLength: 400 } } },
+      check: value => object(value) && typeof value.requestId === "string" && new RegExp(UUID_PATTERN).test(value.requestId) &&
+        (value.decision === "accept" ? exactKeys(value, ["requestId", "decision", "tasks"]) && Array.isArray(value.tasks)
+          : value.decision === "decline" && exactKeys(value, ["requestId", "decision", "reason"]) && typeof value.reason === "string"),
+    }],
+].map(([name, operation, scope, description, input]) => Object.freeze({ name, operation, scope, description, input, dotOnly: true })));
+
 /** Only a fixed code, its status and a current version ever leave a tool as an error. */
 function toolError(error) {
   const known = typeof error?.code === "string" && /^E_[A-Z_]+$/.test(error.code) &&
@@ -114,7 +136,7 @@ const stopped = code => Object.assign(new Error(code), { code });
  * Each gate call also gets `{ signal }`, aborted when the gateway stops waiting; it undoes nothing.
  */
 export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allowedHost, bearerPattern, limits, now, sleep,
-  log = () => {}, random = size => randomBytes(size), events } = {}) {
+  log = () => {}, random = size => randomBytes(size), events, triageTools = false } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" ||
     typeof log !== "function" || typeof random !== "function") {
     throw new TypeError("A kill switch, clock, sleep, log and randomness are required");
@@ -122,6 +144,10 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
   if (typeof gate?.inspect !== "function" || !GATEWAY_TOOLS.every(tool => typeof gate[tool.operation] === "function")) {
     throw new TypeError("A seat gate with inspect and the five task operations is required");
   }
+  if (triageTools !== false && (triageTools !== true || !TRIAGE_TOOLS.every(tool => typeof gate[tool.operation] === "function"))) {
+    throw new TypeError("triageTools must be false, or true with a gate that has the triage operations");
+  }
+  const allTools = triageTools === true ? [...GATEWAY_TOOLS, ...TRIAGE_TOOLS] : GATEWAY_TOOLS;
   // Optional MCP Events (office-mcp-events-route.mjs). Absent: this gateway behaves exactly as without it.
   if (events !== undefined && (typeof events?.capability !== "function" || typeof events?.handle !== "function")) {
     throw new TypeError("events must be an MCP Events route with capability and handle");
@@ -332,7 +358,7 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (!session.initialized) return [rpcError(message, -32600, "Not initialized"), "not_initialized"];
     // This request's own inspection decides the scopes; a session never keeps a scope the credential lost.
     const scopes = SCOPES.filter(scope => seen.scopes.includes(scope));
-    const tools = GATEWAY_TOOLS.filter(tool => scopes.includes(tool.scope));
+    const tools = allTools.filter(tool => scopes.includes(tool.scope) && (!tool.dotOnly || seen.seat === "dot"));
     if (method === "tools/list") {
       if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) return [rpcError(message, -32602, "Invalid params"), "list_params"];
       return [result(message, { tools: tools.map(({ name, description, input }) =>
