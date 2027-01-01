@@ -302,18 +302,20 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
   const on = () => { if (enabled !== true) return false; try { return killSwitch() === false; } catch { return false; } };
 
   // Why a subscription can no longer take this delivery, or null.
-  const unfit = (value, subscription, event, at) => {
+  const unfit = (value, subscription, event, at, binding) => {
     if (value.owner !== owner || !event || event.owner !== owner || (subscription && subscription.owner !== owner)) return "owner_mismatch";
     if (!subscription) return "unsubscribed";
     if (subscription.epoch !== value.epoch) return "stale_epoch";
     if (subscription.state !== "active") return "suspended";
     if (!(at < subscription.expiresAt)) return "expired";
+    // Dot's credential was reissued or its grant replaced since this subscription was made.
+    if (binding !== undefined && subscription.seatBinding !== binding) return "seat_changed";
     if (subscription.name !== event.name || !argumentsMatch(subscription.arguments, event.data)) return "unmatched";
     return null;
   };
 
   /** Writes the outcome only under this worker's lease; touches the subscription only for the generation it checked. */
-  async function finish(claim, change, { suspend = false, generation } = {}) {
+  async function finish(claim, change, { suspend = false, invalidate = false, generation } = {}) {
     return backend.transaction(async tx => {
       const current = await tx.get(claim.key);
       if (!current || current.state !== "leased" || current.leaseToken !== claim.leaseToken) { stats.fenced++; return false; }
@@ -329,6 +331,8 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
         subscription.ackSeq = open.length ? Math.min(...open) - 1
           : Math.max(subscription.ackSeq ?? 0, ...values.map(value => value.seq ?? 0));
         if (suspend && subscription.generation === generation) subscription.state = "suspended";
+        // A subscription made under an older seat binding gets nothing more; a refresh under the new one starts a new epoch.
+        if (invalidate && subscription.generation === generation) subscription.state = "invalidated";
         await tx.put(subscriptionKey(current.subscriptionId), subscription);
       }
       return true;
@@ -348,23 +352,29 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
       await tx.get("evt:" + value.eventId)]);
     const early = unfit(value, subscription, event, now());
     if (early) return finish(claim, drop(early));
-    if (!(await liveAuthority(authority, owner, now()))) return finish(claim, drop("revoked"));
+    const first = await liveAuthority(authority, owner, now());
+    if (!first) return finish(claim, drop("revoked"));
+    if (subscription.seatBinding !== first.binding) {
+      return finish(claim, drop("seat_changed"), { invalidate: true, generation: subscription.generation });
+    }
     if (!on()) return finish(claim, release(claim));
 
     const body = Buffer.from(JSON.stringify({ eventId: event.eventId, name: event.name, timestamp: event.timestamp,
       data: { taskId: event.data.taskId, officeEventId: event.data.officeEventId }, cursor: encodeCursor(value.epoch, event.seq) }));
     if (body.length > MAX_EVENT_BODY_BYTES) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", lastReason: "local_size", finishedAt: now() }); }
 
-    let sentGeneration = null;
+    let sentGeneration = null, changedGeneration = null;
     // Immediately before the POST: the authority, then one transaction over the lease and the subscription, then the kill switch.
     const prepare = async () => {
-      if (!(await liveAuthority(authority, owner, now()))) return { withdraw: "revoked" };
+      const live = await liveAuthority(authority, owner, now());
+      if (!live) return { withdraw: "revoked" };
       const checked = await backend.transaction(async tx => {
         const lease = await tx.get(claim.key);
         if (!lease || lease.state !== "leased" || lease.leaseToken !== claim.leaseToken) return { withdraw: "lease_lost" };
         const current = await tx.get(subscriptionKey(value.subscriptionId));
         const at = now();
-        const reason = unfit(value, current, event, at);
+        const reason = unfit(value, current, event, at, live.binding);
+        if (reason === "seat_changed") changedGeneration = current.generation;
         if (reason) return { withdraw: reason };
         let keys;
         try {
@@ -387,6 +397,9 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
       stats.withdrawn++;
       if (answer.withdrawn === "off") return finish(claim, release(claim));
       if (answer.withdrawn === "lease_lost") { stats.fenced++; return false; }
+      if (answer.withdrawn === "seat_changed") {
+        return finish(claim, drop("seat_changed"), { invalidate: true, generation: changedGeneration });
+      }
       return finish(claim, drop(answer.withdrawn));
     }
     if (answer.reason) return finish(claim, retry(claim, answer.reason));

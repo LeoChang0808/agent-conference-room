@@ -12,6 +12,7 @@ export const LIMITS = Object.freeze({ defaultTtlMs: 3600000, maxTtlMs: 86400000,
 export const ROOM = Object.freeze({ tenant: "tenant-company-a", environment: "test", officeId: "office-test-g1", roomId: "room-test-g1" });
 export const ROOM_B = Object.freeze({ tenant: "tenant-personal-b", environment: "test", officeId: "office-test-g1", roomId: "room-test-g1" });
 const START = 1_800_000_000_000;
+export const BINDING = "sb_" + "A".repeat(32);
 /** The server-built principal: the seat gate's inspect result plus the server's own tenant and room binding. */
 export const DOT = Object.freeze({ ...ROOM, seat: "dot", scopes: ["office.task:read", "office.inbox:read", "office.inbox:ack"],
   expiresAt: START + 30 * 86400000 });
@@ -24,7 +25,11 @@ export function harness(backend, overrides = {}) {
   const calls = [];
   const authorityCalls = [];
   let outcome = { ok: true };
-  let authorityAnswer = () => ({ active: true, expiresAt: START + 20 * 86400000 });
+  let authorityAnswer = () => ({ active: true, expiresAt: START + 20 * 86400000, binding: BINDING });
+  // The gateway's per-request recheck of the exact credential: the seat gate's fresh inspect result.
+  let revalidateAnswer = () => ({ seat: "dot", scopes: DOT.scopes, expiresAt: START + 25 * 86400000 });
+  const revalidations = [];
+  const revalidate = async () => { revalidations.push(1); return revalidateAnswer(revalidations.length); };
   const dot = Object.freeze({ ...DOT, tenant: overrides.tenant ?? ROOM.tenant });
   const sealKey = randomBytes(32);
   const events = createOfficeMcpEvents({
@@ -33,11 +38,12 @@ export function harness(backend, overrides = {}) {
     authority: { async current(input) { authorityCalls.push(input); return authorityAnswer(authorityCalls.length); } },
     ...overrides,
   });
-  const sub = (params, principal = dot) => events.handle({ principal, method: "events/subscribe", params });
-  const unsub = (params, principal = dot) => events.handle({ principal, method: "events/unsubscribe", params });
+  const sub = (params, principal = dot) => events.handle({ principal, method: "events/subscribe", params, revalidate });
+  const unsub = (params, principal = dot) => events.handle({ principal, method: "events/unsubscribe", params, revalidate });
   const params = (extra = {}) => ({ name: COMPLETION_EVENT, arguments: {}, delivery: { mode: "webhook", url: URL_A, secret: extra.secret ?? SECRET }, cursor: null, ...extra.params });
   return {
-    events, calls, sub, unsub, params, sealKey, dot, authorityCalls,
+    events, calls, sub, unsub, params, sealKey, dot, authorityCalls, revalidations, revalidate,
+    setRevalidate: fn => { revalidateAnswer = fn; },
     advance: ms => { time += ms; }, now: () => time,
     setKill: value => { kill = value; }, setOutcome: value => { outcome = value; }, setAuthority: fn => { authorityAnswer = fn; },
     records: prefix => backend.transaction(tx => tx.list(prefix, 100)),
@@ -173,7 +179,7 @@ export const CASES = [
   ["unsubscribe is idempotent and only by the original identity", async ({ backend }) => {
     const h = harness(backend());
     const id = (await h.sub(h.params())).result.id;
-    const unsub = params => h.events.handle({ principal: h.dot, method: "events/unsubscribe", params });
+    const unsub = params => h.unsub(params);
     assert.equal((await unsub({ name: COMPLETION_EVENT, arguments: { taskId: "task-a1" }, delivery: { url: URL_A } })).result !== undefined, true);
     assert.ok(await h.get(subscriptionKey(id)), "other arguments leave it alone");
     assert.deepEqual(await unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } }), { result: {} });
@@ -234,7 +240,7 @@ export const CASES = [
     assert.equal(a.events.capability(b.dot), undefined);
     assert.deepEqual(a.events.capability({ ...a.dot }), {});
     // Unsubscribing in B leaves A's subscription alone.
-    await b.events.handle({ principal: b.dot, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
+    await b.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } });
     assert.equal(await a.get(subscriptionKey(idB)), null);
     assert.ok(await a.get(subscriptionKey(idA)));
     // Quotas are per tenant: B fills its own without touching A's.
@@ -245,7 +251,7 @@ export const CASES = [
     const planted = await a.get(subscriptionKey(idA));
     await a.put(subscriptionKey(idA), { ...planted, owner: b.events.owner });
     assert.equal((await a.sub(a.params())).error.code, -32603);
-    await a.events.handle({ principal: a.dot, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
+    await a.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } });
     assert.ok(await a.get(subscriptionKey(idA)), "A cannot delete a record it does not own");
   }],
   ["a principal without the exact server binding is refused before anything happens", async ({ backend }) => {
@@ -262,11 +268,13 @@ export const CASES = [
     assert.equal(h.authorityCalls.length, 0);
   }],
   ["the live grant is checked before the challenge, after it and under the owner lock", async ({ backend }) => {
-    for (const failAt of [1, 2, 3]) {
+    // Calls: 1 before the challenge; 2 and 3 around the exact-credential recheck after it; 4 and 5 around it again
+    // under the owner lock.
+    for (const failAt of [1, 2, 3, 4, 5]) {
       for (const answer of [{ active: false, expiresAt: START + 86400000 }, { active: true, expiresAt: START }, "throw", { active: "yes", expiresAt: START + 86400000 }]) {
         const h = harness(backend());
         h.setAuthority(n => {
-          if (n !== failAt) return { active: true, expiresAt: START + 86400000 };
+          if (n !== failAt) return { active: true, expiresAt: START + 86400000, binding: BINDING };
           if (answer === "throw") throw new Error("core unavailable");
           return answer;
         });
@@ -280,17 +288,19 @@ export const CASES = [
     }
     const h = harness(backend());
     const id = (await h.sub(h.params())).result.id;
-    h.setAuthority(() => ({ active: false, expiresAt: START + 86400000 }));
+    h.setAuthority(() => ({ active: false, expiresAt: START + 86400000, binding: BINDING }));
     assert.equal((await h.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } })).error.code, -32601);
     assert.ok(await h.get(subscriptionKey(id)), "a revoked seat cannot unsubscribe either");
   }],
   ["a subscription never outlives the live grant or the principal", async ({ backend }) => {
     const h = harness(backend());
-    h.setAuthority(() => ({ active: true, expiresAt: START + 600000 }));
+    h.setAuthority(() => ({ active: true, expiresAt: START + 600000, binding: BINDING }));
     assert.equal((await h.sub(h.params())).result.refreshBefore, new Date(START + 600000).toISOString());
-    h.setAuthority(() => ({ active: true, expiresAt: START + 86400000 }));
+    h.setAuthority(() => ({ active: true, expiresAt: START + 86400000, binding: BINDING }));
     const short = { ...h.dot, expiresAt: START + 300000 };
     assert.equal((await h.sub(h.params(), short)).result.refreshBefore, new Date(START + 300000).toISOString());
+    h.setRevalidate(() => ({ seat: "dot", scopes: DOT.scopes, expiresAt: START + 200000 }));
+    assert.equal((await h.sub(h.params())).result.refreshBefore, new Date(START + 200000).toISOString(), "nor the rechecked credential");
   }],
   ["the verification cache is bound to the exact secret", async ({ backend }) => {
     const h = harness(backend());
@@ -338,5 +348,40 @@ export const CASES = [
     await h.put(subscriptionKey(first.id), { ...record, state: "suspended" });
     const revived = (await h.sub(h.params())).result;
     assert.notEqual(decodeCursor(revived.cursor).epoch, decodeCursor(again.cursor).epoch, "reactivation after a 410 is a new epoch");
+  }],
+  ["the exact request credential is rechecked: a newer active credential never reauthorizes an old one", async ({ backend }) => {
+    const h = harness(backend());
+    // The old credential was revoked and a replacement issued: the owner-level authority is still active,
+    // but the seat gate refuses this request's own bearer.
+    h.setRevalidate(() => { throw Object.assign(new Error("E_UNAUTHENTICATED"), { code: "E_UNAUTHENTICATED" }); });
+    assert.equal((await h.sub(h.params())).error.code, -32601);
+    assert.equal(h.calls.length, 1, "the challenge went out before the recheck, but nothing was stored");
+    assert.equal((await h.records("sub:")).length, 0);
+    h.setRevalidate(() => ({ seat: "dot", scopes: ["office.task:read"], expiresAt: START + 86400000 }));
+    assert.equal((await h.sub(h.params())).error.code, -32601, "scopes are rechecked too");
+    h.setRevalidate(() => ({ seat: "dot", scopes: DOT.scopes, expiresAt: START }));
+    assert.equal((await h.sub(h.params())).error.code, -32601, "an expired credential is refused");
+    const missing = await h.events.handle({ principal: h.dot, method: "events/subscribe", params: h.params() });
+    assert.equal(missing.error.code, -32601, "without a per-request recheck nothing is subscribed");
+    h.setRevalidate(() => ({ seat: "dot", scopes: DOT.scopes, expiresAt: START + 86400000 }));
+    const id = (await h.sub(h.params())).result.id;
+    h.setRevalidate(() => { throw new Error("revoked"); });
+    assert.equal((await h.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } })).error.code, -32601);
+    assert.ok(await h.get(subscriptionKey(id)), "an old credential cannot unsubscribe");
+  }],
+  ["a binding that changes around the recheck is refused; a refresh under a new binding starts a new epoch", async ({ backend }) => {
+    const h = harness(backend());
+    const other = "sb_" + "B".repeat(32);
+    h.setAuthority(n => ({ active: true, expiresAt: START + 86400000, binding: n >= 5 ? other : BINDING }));
+    assert.equal((await h.sub(h.params())).error.code, -32601, "rotated between the two reads under the lock");
+    assert.equal((await h.records("sub:")).length, 0);
+    h.setAuthority(() => ({ active: true, expiresAt: START + 86400000, binding: BINDING }));
+    const first = (await h.sub(h.params())).result;
+    assert.equal((await h.get(subscriptionKey(first.id))).seatBinding, BINDING);
+    h.setAuthority(() => ({ active: true, expiresAt: START + 86400000, binding: other }));
+    const rotated = (await h.sub(h.params())).result;
+    assert.equal(rotated.id, first.id);
+    assert.notEqual(decodeCursor(rotated.cursor).epoch, decodeCursor(first.cursor).epoch);
+    assert.equal((await h.get(subscriptionKey(first.id))).seatBinding, other);
   }],
 ];

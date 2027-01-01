@@ -9,7 +9,7 @@ createDestinationGuard({ resolve })                        → { check(url) }   
 createCallbackVerifier({ transport, guard, limits, now, sleep })            → { verify() }   // G1 的 verifier
 createCompletionEmitter({ enabled, killSwitch, backend, confirmCommitted, tenant, environment, officeId, roomId, now })
 createReplay({ now })                                                        // G1 的 replay hook
-createDeliveryWorker({ enabled, killSwitch, backend, secretBox, transport, guard, authority, tenant, …room, limits, now, sleep })   // authority.current({ owner }) → { active, expiresAt }
+createDeliveryWorker({ enabled, killSwitch, backend, secretBox, transport, guard, authority, tenant, …room, limits, now, sleep })   // authority.current({ owner }) → { active, expiresAt, binding }
   → { runOnce(), stats() }
 ```
 
@@ -35,7 +35,7 @@ transport 介面（mock 以外尚未實作，G3 照此實作，這次沒有改�
 - **post-commit：** emitter 只在 `confirmCommitted({ taskId, officeEventId })` 恰好回 `true` 才產生事件；第一次 emit 決定不透明的 128-bit `evt_…` 與時間，之後同一來源的 emit 都回同一個事件（`duplicate`），不重新排入。沒有符合的訂閱時照樣記錄事件（`unmatched`），日後帶 cursor refresh 可以補送。
 - **durable retry：** 每筆投遞 `dlv:<owner digest>:<subscription>:<epoch>:<event>`；claim 在 transaction 內用 `FOR UPDATE SKIP LOCKED` 取得 lease（attempt 先加一），網路呼叫在 transaction 外，結果只有 lease token 還相符才寫回（過期 lease 的舊 worker 被擋下）。lease 至少是 timeout 的 3 倍。重啟後同一 eventId 再送；接收端用 `webhook-id` 去重。
 - **送之前兩次檢查：** DNS 查詢前先看一次（省掉明顯無效的查詢）；**DNS 之後、POST 之前**（`postSigned` 的 `prepare`）依序：
-  1. `authority.current({ owner })` 必須恰好 active 且 expiresAt 未到；
+  1. `authority.current({ owner })` 必須恰好 active 且 expiresAt 未到，binding 必須等於訂閱的 `seatBinding`（不同就 `seat_changed`，並把同一 generation 的訂閱設為 `invalidated`；DNS 前的第一次檢查也一樣）；
   2. 一個交易內重讀投遞的 lease 與訂閱的擁有者、`state`、期限、`epoch`、`generation`、secrets（簽章用這裡讀到的 secrets，所以輪替中途一定用新 key）；
   3. 讀 kill switch；
   之後不再 await，直接呼叫 transport。任何一項不過就不送：`dropped`（`unsubscribed`、`stale_epoch`、`suspended`、`expired`、`unmatched`、`revoked`、`owner_mismatch`、`secret_unavailable`），kill switch 則把 attempt 還回去，lease 已被接手就什麼都不寫。
@@ -52,7 +52,7 @@ transport 介面（mock 以外尚未實作，G3 照此實作，這次沒有改�
    - 第 301 行的方法白名單加上 `events/list`、`events/subscribe`、`events/unsubscribe`：同樣要求 session 已 initialized，交給 `events.handle({ principal: seen, method, params })`，把 `{ result }`／`{ error }` 原樣包成 JSON-RPC 回應；principal 就是這次請求 `gate.inspect` 的結果，不另外驗證。
    - `events/subscribe` 會同步等 callback 驗證（≤ 10 秒），要確認 gateway 的 `callTimeoutMs` 足夠，並把這段算進每個憑證進行中的請求上限。
    - 日誌原因加 `events:list`、`events:subscribe`、`events:unsubscribe`、`events:callback_error`。
-2. **P1 seat gate／core adapter（A 的檔案）**：`authority.current({ owner })` 接到 core 內部呼叫，讀該租戶 Test 房 Dot 席位的 active 憑證與 grant（同 `inspect` 的判斷，但不需要 bearer），回 `{ active, expiresAt }`（expiresAt 同 C 的 P1 patch：憑證與 grant 較早者）。G1 與 G2 共用。需要新增一個 core operation，A 的 wire format 要改。gateway 組 principal 時把 server 自己的 `tenant`、`environment`、`officeId`、`roomId` 加到 `inspect` 結果上，不從請求取。
+2. **core authority（package I 已做，新檔）**：`src/office-mcp-events-seat-authority.mjs` 在 core 端直接讀 P1 記錄（`testSeatRecords`）與 checkpoint，回 `{ active, expiresAt, binding }`；G1 與 G2 共用，跑在 core 程序內，不需要改 A 的 wire format。gateway 端的 principal 與確切憑證重查見 [OFFICE-MCP-EVENTS-INTEGRATION.md](OFFICE-MCP-EVENTS-INTEGRATION.md)。
 3. **outbox（`office-room-worker.mjs` hint 模式）**：Lead 報告 commit 後的 post-commit kick 旁邊多呼叫 `emitter.emit({ taskId, officeEventId })`；`confirmCommitted` 讀 task model 確認該事件已提交。失敗只記錄，不影響 outbox 與 Dot 的輪詢。
 4. **runtime（C 的 connector edge 或 portable runtime）**：建立 PG backend、secret box 金鑰（每租戶一把，tmpfs 檔案唯讀掛載，不進 env、不進 log）、真 transport（`https.request({ host: address, servername, lookup 不用, agent: false, maxRedirects: 0 })`，限制 response 大小）、`dns.promises.lookup(host, { all: true })` resolver、定時 `runOnce()`。
 5. **wake 驗證（`tests/wake-verification/`）**：把「MCP Events webhook」加入支援機制清單是另一個要審查的變更；判定仍然是 Dot 用自己憑證拉取才算叫醒，webhook 2xx 只算 hint 已送達。

@@ -16,6 +16,7 @@
 //   sub:<id>           subscription, owned by G1; G2 reads it and may set state "suspended" and ackSeq,
 //                      only while its generation and epoch are the ones it checked
 //   gen:<id>           { generation } the last generation of a subscription id, kept after unsubscribe
+//                      (sub:<id> also holds seatBinding: G2 drops and invalidates on a different live binding)
 //   own:<owner>        the owner's subscription ids, owned by G1
 //   vfy:<digest>       verification cache by owner and callback URL, owned by G1
 //   seq:<owner>        { seq } the owner's last event sequence, owned by G2; G1 only reads it
@@ -150,15 +151,17 @@ export const sequenceKey = owner => "seq:" + owner;
 export const verificationKey = (owner, url, secret) => "vfy:" + sha(["office-mcp-events.verify.v2", owner, url, secret].join("\u0000"));
 
 /**
- * The live authority answer, as G1 and G2 both require it: exactly { active: true, expiresAt } with expiresAt
- * (milliseconds, the earlier of the Dot credential's and grant's expiry) still in the future. Anything else,
- * including a throw, is "not active".
+ * The live authority answer, as G1 and G2 both require it: exactly { active: true, expiresAt, binding } with
+ * expiresAt (milliseconds, the earlier of the Dot credential's and grant's expiry) still in the future, and
+ * binding the opaque seat binding (sb_...) that changes when Dot's credential is reissued or its grant replaced
+ * (office-mcp-events-seat-authority.mjs). Anything else, including a throw, is "not active".
  */
 export async function liveAuthority(authority, owner, at) {
   let answer;
   try { answer = await authority.current({ owner }); } catch { return null; }
-  if (!object(answer) || answer.active !== true || !count(answer.expiresAt, 0) || !(at < answer.expiresAt)) return null;
-  return { expiresAt: answer.expiresAt };
+  if (!object(answer) || answer.active !== true || !count(answer.expiresAt, 0) || !(at < answer.expiresAt) ||
+    typeof answer.binding !== "string" || !/^sb_[A-Za-z0-9_-]{16,64}$/.test(answer.binding)) return null;
+  return { expiresAt: answer.expiresAt, binding: answer.binding };
 }
 
 const rpcError = (code, message, data) => ({ error: { code, message, ...(data === undefined ? {} : { data }) } });
@@ -181,6 +184,12 @@ class Withdrawn extends Error {}
  * request ({ seat, scopes, expiresAt }) plus the server's own binding ({ tenant, environment, officeId, roomId }).
  * Every field must be present and equal this instance's; a missing or different field is "Method not found".
  * Only seat "dot" with scope "office.inbox:read" passes.
+ *
+ * `revalidate()`, passed per request by the gateway, asks the seat gate again about the exact credential that
+ * authenticated this request (the same bearer) and resolves its fresh inspect result, or throws. Under the owner
+ * lock, the authority is asked before and after it: equal bindings on both sides mean that this exact credential
+ * was Dot's current one with that binding, so an old credential is never reauthorized by a newer active one.
+ * The subscription stores that binding; a new binding (rotation, reissue, new grant) starts a new epoch.
  *
  * `authority.current({ owner })` is the live, bearer-free answer for this tenant's Dot seat (see liveAuthority).
  * It is asked before the callback challenge, after it, and again inside the owner transaction that writes;
@@ -226,6 +235,18 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     if (!answer) throw new Withdrawn("revoked");
     return answer;
   };
+  /** The exact request credential, still valid and still the seat's current one, with the binding it holds. */
+  const exactCredential = async (revalidate, principal) => {
+    if (typeof revalidate !== "function") throw new Withdrawn("no_revalidation");
+    const before = await live();
+    let fresh;
+    try { fresh = await revalidate(); } catch { throw new Withdrawn("revoked"); }
+    const after = await live();
+    if (!object(fresh) || fresh.seat !== "dot" || !Array.isArray(fresh.scopes) || !fresh.scopes.includes("office.inbox:read") ||
+      !count(fresh.expiresAt, 0) || !(clock() < fresh.expiresAt) || before.binding !== after.binding) throw new Withdrawn("rebound");
+    if (!bound(principal)) throw new Withdrawn("principal");
+    return { binding: after.binding, expiresAt: Math.min(before.expiresAt, after.expiresAt, fresh.expiresAt) };
+  };
 
   function capability(principal) {
     return on() && bound(principal) ? {} : undefined;
@@ -256,7 +277,7 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     return { ids: kept };
   }
 
-  async function subscribe(params, principal) {
+  async function subscribe(params, principal, revalidate) {
     if (!keysWithin(params, ["name", "arguments", "delivery", "cursor", "ttlMs", "_meta"]) || typeof params.name !== "string") return invalid();
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!argumentsValid(params.name, args)) return invalid();
@@ -294,13 +315,12 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       await backend.transaction(tx => tx.put(cacheKey, { until: clock() + limits.verificationCacheMs }));
     }
     if (!on()) return unavailable();
-    await live(); // After the challenge.
+    await exactCredential(revalidate, principal); // After the challenge: the exact request credential.
 
     return backend.transaction(async tx => {
       await tx.lock("owner." + owner);
-      const grant = await live(); // Under the owner lock, before the write.
+      const grant = await exactCredential(revalidate, principal); // Under the owner lock, before the write.
       const stamp = clock();
-      if (!bound(principal)) throw new Withdrawn("principal");
       const existing = await tx.get(subscriptionKey(id));
       if (existing && existing.owner !== owner) throw new Error("E_EVENTS_OWNER"); // Never reuse another owner's record.
       let index = (await tx.get(ownerIndexKey(owner))) ?? { ids: [] };
@@ -318,7 +338,7 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       const generation = ((await tx.get(generationKey(id)))?.generation ?? 0) + 1;
       // A live, active, unexpired subscription keeps its epoch (and its queued deliveries) across a refresh.
       // Anything else starts a new epoch at the head: nothing queued before it is ever delivered.
-      const continues = current && current.state === "active" && stamp < current.expiresAt;
+      const continues = current && current.state === "active" && stamp < current.expiresAt && current.seatBinding === grant.binding;
       const epoch = continues ? current.epoch : generation;
       const sealed = secretBox.seal(delivery.secret, id);
       let secrets;
@@ -332,7 +352,7 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       const expiresAt = Math.min(stamp + grantTtl(params.ttlMs), grant.expiresAt, principal.expiresAt);
       const record = {
         id, owner, name: params.name, arguments: JSON.parse(canonicalJson(args)), url, secrets, state: "active",
-        generation, epoch, createdAt: continues ? current.createdAt : stamp, refreshedAt: stamp, expiresAt,
+        generation, epoch, seatBinding: grant.binding, createdAt: continues ? current.createdAt : stamp, refreshedAt: stamp, expiresAt,
         ackSeq: continues ? current.ackSeq : head,
       };
       let truncated = false;
@@ -355,7 +375,7 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     });
   }
 
-  async function unsubscribe(params, principal) {
+  async function unsubscribe(params, principal, revalidate) {
     if (!keysWithin(params, ["name", "arguments", "delivery", "_meta"]) || typeof params.name !== "string") return invalid();
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!argumentsValid(params.name, args) || !keysWithin(params.delivery, ["url", "mode"]) ||
@@ -365,8 +385,7 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     const id = subscriptionId(owner, url, params.name, args);
     await backend.transaction(async tx => {
       await tx.lock("owner." + owner);
-      await live();
-      if (!bound(principal)) throw new Withdrawn("principal");
+      await exactCredential(revalidate, principal);
       const found = await tx.get(subscriptionKey(id));
       if (found && found.owner === owner) {
         await tx.delete(subscriptionKey(id)); // gen:<id> stays, so a later subscription starts a new epoch.
@@ -379,11 +398,11 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
   }
 
   const METHODS = { "events/list": list, "events/subscribe": subscribe, "events/unsubscribe": unsubscribe };
-  async function handle({ principal, method, params } = {}) {
+  async function handle({ principal, method, params, revalidate } = {}) {
     if (!on() || !bound(principal) || !Object.hasOwn(METHODS, method)) return unavailable();
     if (params !== undefined && !object(params)) return invalid();
     try {
-      return await METHODS[method](params, principal);
+      return await METHODS[method](params, principal, revalidate);
     } catch (error) {
       if (error instanceof Withdrawn) { stats.refused++; return unavailable(); } // Revoked, expired or rebound mid-request.
       return rpcError(-32603, "Internal error"); // No detail leaves: a corrupt record or a backend failure.

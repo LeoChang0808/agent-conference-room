@@ -19,6 +19,7 @@ export const DELIVERY_LIMITS = Object.freeze({ timeoutMs: 5000, maxResponseBytes
 const EVENT_LIMITS = Object.freeze({ defaultTtlMs: 3600000, maxTtlMs: 86400000, minTtlMs: 60000, verificationCacheMs: 600000,
   maxSubscriptionsPerOwner: 4, rotationMs: 300000, maxReplayEvents: 5 });
 const START = 1_800_000_000_000;
+export const SEAT_BINDING = "sb_" + "A".repeat(32);
 const principalFor = tenant => Object.freeze({ ...tenant, seat: "dot", scopes: ["office.task:read", "office.inbox:read"], expiresAt: START + 30 * 86400000 });
 export const CALLBACK = "https://receiver.example.net/mcp-events/cbG2";
 const HOSTS = { "receiver.example.net": [{ address: "203.0.114.10", family: 4 }], "rebind.example.net": [{ address: "8.8.4.4", family: 4 }, { address: "10.0.0.7", family: 4 }],
@@ -79,7 +80,9 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
     return HOSTS[host];
   } });
   const dot = principalFor(tenant);
-  const live = active => ({ active: active === true, expiresAt: time.now + 20 * 86400000 });
+  const live = active => ({ active: active === true, expiresAt: time.now + 20 * 86400000, binding: time.binding ?? SEAT_BINDING });
+  // The gateway's per-request recheck of the exact credential that authenticated the call.
+  const revalidate = async () => ({ seat: "dot", scopes: ["office.task:read", "office.inbox:read"], expiresAt: time.now + 25 * 86400000 });
   const verifier = createCallbackVerifier({ transport, guard, limits: { timeoutMs: DELIVERY_LIMITS.timeoutMs, maxResponseBytes: DELIVERY_LIMITS.maxResponseBytes }, now, sleep });
   const killSwitch = () => kill;
   const events = createOfficeMcpEvents({ enabled: true, killSwitch, backend, secretBox, verifier, replay: createReplay({ now }), ...tenant,
@@ -92,13 +95,13 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
     authority: { current: async input => { authorityCalls.push(input); return live(await authorityActive(authorityCalls.length)); } },
     limits: DELIVERY_LIMITS, now, sleep, ...extra });
   const secret = newSecret();
-  const subscribe = (extra = {}) => events.handle({ principal: dot, method: "events/subscribe", params: {
+  const subscribe = (extra = {}) => events.handle({ principal: dot, method: "events/subscribe", revalidate, params: {
     name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { mode: "webhook", url: extra.url ?? CALLBACK, secret: extra.secret ?? secret },
     cursor: extra.cursor ?? null } });
   const commit = (taskId, officeEventId) => { committed.add(taskId + "/" + officeEventId); return emitter.emit({ taskId, officeEventId }); };
   return {
     time, transport, guard, verifier, events, emitter, worker, secret, subscribe, commit, committed, authorityCalls, sealKey, secretBox, dot,
-    lookups, unsubscribe: (extra = {}) => events.handle({ principal: dot, method: "events/unsubscribe",
+    lookups, unsubscribe: (extra = {}) => events.handle({ principal: dot, method: "events/unsubscribe", revalidate,
       params: { name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { url: extra.url ?? CALLBACK } } }),
     setKill: value => { kill = value; },
     get: key => backend.transaction(tx => tx.get(key)),
@@ -602,5 +605,39 @@ export const CASES = [
     assert.deepEqual(await slow, { claimed: 1, written: 0 });
     assert.equal(posts(h.transport).length, 1, "only the worker holding the lease sends");
     assert.equal((await h.deliveries())[0].state, "acknowledged");
+  }],
+  ["a reissued Dot credential ends the old subscription; a refresh under the new binding starts a new epoch", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
+    const first = (await h.subscribe()).result;
+    await h.commit("task-b1", "evt-office-1");
+    h.time.binding = "sb_" + "B".repeat(32); // The operator reissued Dot's credential.
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 0);
+    assert.equal((await h.deliveries())[0].lastReason, "seat_changed");
+    assert.equal((await h.get(subscriptionKey(first.id))).state, "invalidated");
+    assert.equal((await h.commit("task-b1", "evt-office-2")).matched, 0, "an invalidated subscription gets nothing new");
+    const renewed = (await h.subscribe()).result;
+    assert.notEqual(decodeCursor(renewed.cursor).epoch, decodeCursor(first.cursor).epoch);
+    await h.commit("task-b1", "evt-office-3");
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 1);
+    assert.equal(JSON.parse(posts(h.transport)[0].body).data.officeEventId, "evt-office-3");
+  }],
+  ["a reissue during the DNS lookup stops the send and invalidates the subscription", async ({ backend, transport }) => {
+    let hold = null;
+    const h = harness(backend(), { transport: transport?.(), resolveHook: () => hold?.wait() });
+    const sub = (await h.subscribe()).result;
+    await h.commit("task-b2", "evt-office-1");
+    hold = gate();
+    const run = h.worker().runOnce();
+    await hold.arrived;
+    const armed = hold;
+    hold = null;
+    h.time.binding = "sb_" + "C".repeat(32);
+    armed.open();
+    await run;
+    assert.equal(posts(h.transport).length, 0);
+    assert.equal((await h.deliveries())[0].lastReason, "seat_changed");
+    assert.equal((await h.get(subscriptionKey(sub.id))).state, "invalidated");
   }],
 ];
