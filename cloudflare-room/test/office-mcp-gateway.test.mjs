@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS, TRIAGE_TOOLS }
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS, MEETING_GATEWAY_TOOLS, TRIAGE_TOOLS }
   from "../src/office-mcp-gateway.mjs";
 
 const HOST = "mcp.test.invalid";
@@ -707,5 +707,48 @@ test("N3 triage tools: absent by default, listed only to Dot with triageTools on
     "refused inputs never reach core");
   assert.throws(() => createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fakeGate().gate, allowedHost: HOST,
     bearerPattern: PATTERN, limits: LIMITS, now: Date.now, sleep: async () => {}, triageTools: true }), TypeError, "a gate without triage ops");
+  assert.throws(() => build("yes"), TypeError);
+});
+
+test("N7 meeting tools: absent by default, open and decide listed only to Dot, shape-checked, an unknown write outcome is 504", async () => {
+  const build = (meetingTools, { triageTools } = {}) => {
+    const clock = fakeClock(), fake = fakeGate();
+    for (const op of ["meetingOpen", "meetingRead", "meetingContribute", "meetingDecide"]) {
+      fake.gate[op] = async (bearer, input) => {
+        fake.calls.push([op, input]);
+        if (fake.unknown === op) throw Object.assign(new Error("E_GATE_TIMEOUT"), { code: "E_GATE_TIMEOUT", status: 504 });
+        return { op, authorityStatus: "stale" };
+      };
+    }
+    for (const op of ["triageList", "triageDecide"]) fake.gate[op] = async () => ({ op });
+    const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fake.gate, allowedHost: HOST, bearerPattern: PATTERN,
+      limits: LIMITS, now: clock.now, sleep: clock.sleep, ...(meetingTools === undefined ? {} : { meetingTools }),
+      ...(triageTools === undefined ? {} : { triageTools }) });
+    return { gateway, fake };
+  };
+  const names = async (gateway, bearer) => json(await (await open(gateway, bearer)).call(rpc(9, "tools/list"))).result.tools.map(t => t.name);
+  assert.deepEqual(await names(build(undefined).gateway, BEARERS.dot), GATEWAY_TOOLS.map(t => t.name), "default off");
+  assert.deepEqual(await names(build(false).gateway, BEARERS.dot), GATEWAY_TOOLS.map(t => t.name));
+  const on = build(true);
+  assert.deepEqual(await names(on.gateway, BEARERS.dot), [...GATEWAY_TOOLS, ...MEETING_GATEWAY_TOOLS].map(t => t.name));
+  assert.deepEqual(await names(on.gateway, BEARERS.claude), [...GATEWAY_TOOLS.map(t => t.name), "office_meeting_read", "office_meeting_contribute"]);
+  assert.deepEqual(await names(build(true, { triageTools: true }).gateway, BEARERS.dot),
+    [...GATEWAY_TOOLS, ...TRIAGE_TOOLS, ...MEETING_GATEWAY_TOOLS].map(t => t.name));
+  for (const item of MEETING_GATEWAY_TOOLS) assert.ok(ALL.includes(item.scope), "an existing scope");
+  const id = "0b6e2f7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+  const lead = await open(on.gateway, BEARERS.grok);
+  assert.equal(json(await lead.call(tool(3, "office_meeting_decide", { requestId: id, summary: "s", evidence: [], workstreams: [] }))).error.message,
+    "Unknown tool", "a lead cannot call a Dot-only tool");
+  const read = json(await lead.call(tool(4, "office_meeting_read", { requestId: id })));
+  assert.deepEqual(JSON.parse(read.result.content[0].text), { op: "meetingRead", authorityStatus: "stale" }, "passed through as core gave it");
+  for (const bad of [{ requestId: id, seat: "dot" }, { requestId: "x" }, {}]) {
+    assert.equal(json(await lead.call(tool(5, "office_meeting_read", bad))).result.isError, true, JSON.stringify(bad));
+  }
+  assert.equal(on.fake.calls.filter(([name]) => name.startsWith("meeting")).length, 1, "refused inputs never reach core");
+  on.fake.unknown = "meetingContribute";
+  const unknown = await lead.call(tool(6, "office_meeting_contribute", { requestId: id, phase: "proposal", content: {} }));
+  assert.equal(unknown.status, 504);
+  assert.throws(() => createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate: fakeGate().gate, allowedHost: HOST,
+    bearerPattern: PATTERN, limits: LIMITS, now: Date.now, sleep: async () => {}, meetingTools: true }), TypeError, "a gate without meeting ops");
   assert.throws(() => build("yes"), TypeError);
 });

@@ -28,6 +28,7 @@
 // and recovers by sending the same request again (the same eventId), which the
 // task model answers idempotently. The gateway never retries on its own.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { MEETING_TOOLS } from "./office-meeting-mcp.mjs";
 
 export const GATEWAY_PATH = "/mcp";
 export const GATEWAY_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2025-11-25"]);
@@ -109,6 +110,12 @@ export const TRIAGE_TOOLS = Object.freeze([
     }],
 ].map(([name, operation, scope, description, input]) => Object.freeze({ name, operation, scope, description, input, dotOnly: true })));
 
+// N7-A2, default off: the three seats' four meeting tools (office-meeting-mcp.mjs), listed only with meetingTools: true,
+// with the existing scopes only; open and decide only to Dot's seat. The gate's meeting operations forward to core's
+// meeting link (office-meeting-link-client.mjs), where the room, seat, authority and phase are decided again.
+export const MEETING_GATEWAY_TOOLS = Object.freeze(MEETING_TOOLS.map(({ name, operation, scope, description, schema, check, dotOnly }) =>
+  Object.freeze({ name, operation, scope, description, input: Object.freeze({ schema, check }), dotOnly })));
+
 /** Only a fixed code, its status and a current version ever leave a tool as an error. */
 function toolError(error) {
   const known = typeof error?.code === "string" && /^E_[A-Z_]+$/.test(error.code) &&
@@ -136,7 +143,7 @@ const stopped = code => Object.assign(new Error(code), { code });
  * Each gate call also gets `{ signal }`, aborted when the gateway stops waiting; it undoes nothing.
  */
 export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allowedHost, bearerPattern, limits, now, sleep,
-  log = () => {}, random = size => randomBytes(size), events, triageTools = false } = {}) {
+  log = () => {}, random = size => randomBytes(size), events, triageTools = false, meetingTools = false } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" ||
     typeof log !== "function" || typeof random !== "function") {
     throw new TypeError("A kill switch, clock, sleep, log and randomness are required");
@@ -147,7 +154,10 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
   if (triageTools !== false && (triageTools !== true || !TRIAGE_TOOLS.every(tool => typeof gate[tool.operation] === "function"))) {
     throw new TypeError("triageTools must be false, or true with a gate that has the triage operations");
   }
-  const allTools = triageTools === true ? [...GATEWAY_TOOLS, ...TRIAGE_TOOLS] : GATEWAY_TOOLS;
+  if (meetingTools !== false && (meetingTools !== true || !MEETING_GATEWAY_TOOLS.every(tool => typeof gate[tool.operation] === "function"))) {
+    throw new TypeError("meetingTools must be false, or true with a gate that has the meeting operations");
+  }
+  const allTools = [...GATEWAY_TOOLS, ...(triageTools === true ? TRIAGE_TOOLS : []), ...(meetingTools === true ? MEETING_GATEWAY_TOOLS : [])];
   // Optional MCP Events (office-mcp-events-route.mjs). Absent: this gateway behaves exactly as without it.
   if (events !== undefined && (typeof events?.capability !== "function" || typeof events?.handle !== "function")) {
     throw new TypeError("events must be an MCP Events route with capability and handle");

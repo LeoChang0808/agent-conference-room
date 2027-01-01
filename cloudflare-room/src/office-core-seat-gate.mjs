@@ -59,7 +59,7 @@ function refusal(error) {
 }
 
 export function createCoreSeatGateHandler({ enabled = false, killSwitch, openStore, checkpoint, now, sleep, environment, officeId,
-  roomId, gateLimits, identity, allowedHost, limits, log = () => {}, triage } = {}) {
+  roomId, gateLimits, identity, allowedHost, limits, log = () => {}, triage, meetingTasks = false, meetingOnlyCreation = false } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" || typeof log !== "function" ||
     typeof identity?.verify !== "function" || typeof identity.keyId !== "string") {
     throw new TypeError("A kill switch, clock, sleep, log and service identity are required");
@@ -77,10 +77,13 @@ export function createCoreSeatGateHandler({ enabled = false, killSwitch, openSto
     throw new TypeError("A triage for this server's own room is required");
   }
   const operations = triage !== undefined ? [...CORE_OPERATIONS, ...TRIAGE_OPERATIONS] : CORE_OPERATIONS;
+  // N7-A2, default off: the real-seat gate's linked lifecycle for meeting-created tasks (ai-office.task.v2), and Dot's
+  // strict meeting-only creation. Neither adds an operation: internal meeting task creation is never built here.
+  if (typeof meetingTasks !== "boolean" || typeof meetingOnlyCreation !== "boolean") throw new TypeError("Meeting gate options must be true or false");
   // Built only when enabled: the real-seat Test profile, the server's room and checkpoint, nothing from a request.
   const gate = enabled === true ? createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now,
     limits: gateLimits?.limits, requestsPerMinute: gateLimits?.requestsPerMinute, cursorTtlMs: gateLimits?.cursorTtlMs,
-    enabled: true, profile: "test-seat", checkpoint }) : null;
+    enabled: true, profile: "test-seat", checkpoint, meetingTasks, meetingOnlyCreation }) : null;
 
   const nonces = new Map();
   let inFlight = 0, requests = 0;
