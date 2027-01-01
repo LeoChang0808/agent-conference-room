@@ -17,7 +17,10 @@ COPY ops/connector-edge/egress-policy.proposal.nft /guard/policy.nft
 COPY ops/connector-edge/egress-policy.local-dns.proposal.nft /guard/policy.local-dns.nft
 COPY ops/ingress-egress-guard/guard.mjs /guard/guard.mjs
 COPY ops/ingress-egress-supervisor/policy-digest.mjs /guard/policy-digest.mjs
-ENV AI_OFFICE_EGRESS_GUARD_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_LOCAL_DNS_SYNTHETIC=false
+COPY ops/connector-egress-policy/policy.mjs /connector-egress-policy/policy.mjs
+COPY ops/connector-egress-policy/render.mjs /connector-egress-policy/render.mjs
+COPY ops/connector-egress-policy/reviewed-synthetic-fixture.mjs /connector-egress-policy/reviewed-synthetic-fixture.mjs
+ENV AI_OFFICE_EGRESS_GUARD_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_LOCAL_DNS_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_RENDERED_FIXTURE_SYNTHETIC=false
 # Only an explicitly approved disposable internal-only namespace may run as root+NET_ADMIN.
 # Default user and entrypoint refuse an unenabled guard; no host ports or privileges declared.
 USER 65532:65532

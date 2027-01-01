@@ -10,3 +10,7 @@
 !ops/ingress-egress-guard/guard.mjs
 !ops/ingress-egress-supervisor/
 !ops/ingress-egress-supervisor/policy-digest.mjs
+!ops/connector-egress-policy/
+!ops/connector-egress-policy/policy.mjs
+!ops/connector-egress-policy/render.mjs
+!ops/connector-egress-policy/reviewed-synthetic-fixture.mjs
