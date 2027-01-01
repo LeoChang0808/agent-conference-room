@@ -144,3 +144,22 @@ test("if the pairing cannot be written, the code file is removed again", async (
     await cleanup();
   }
 });
+
+
+test("nested and alias code directories are refused before either output exists", async () => {
+  const { root, dirs, args, cleanup } = await fixture();
+  const quiet = { write: () => assert.fail("must not print") };
+  const nested = join(dirs.pair, "nested");
+  const alias = join(root, "alias");
+  try {
+    await mkdir(nested, { mode: 0o700 });
+    await symlink(root, alias);
+    const codeDir = dir => args("claude", "nested").map(a => a === join(dirs.codes, "nested.json") ? join(dir, "nested.json") : a);
+    await assert.rejects(runPairingCli(codeDir(nested), quiet), /E_USAGE/);
+    await assert.rejects(runPairingCli(codeDir(join(alias, "pair")), quiet), /E_USAGE/);
+    await assert.rejects(runPairingCli(codeDir(root), quiet), /E_USAGE/);
+    assert.deepEqual(await readdir(nested), []);
+    assert.deepEqual(await readdir(dirs.codes), []);
+    assert.deepEqual(await readdir(dirs.pair), ["nested"]);
+  } finally { await cleanup(); }
+});

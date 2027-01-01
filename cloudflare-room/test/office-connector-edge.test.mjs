@@ -613,10 +613,11 @@ test("operator pairing command writes one private record and the code only to a 
   const root = await mkdtemp(join(tmpdir(), "edgecliB2"));
   try {
     await chmod(root, 0o700);
-    const codes = join(root, "codes");
+    const codes = join(root, "codes"), pair = join(root, "pair");
+    await mkdir(pair, { mode: 0o700 });
     await mkdir(codes, { mode: 0o700 });
     await chmod(codes, 0o700);
-    const bearerFile = join(root, "bearer"), out = join(root, "pairing.json"), codeOut = join(codes, "code.json");
+    const bearerFile = join(root, "bearer"), out = join(pair, "pairing.json"), codeOut = join(codes, "code.json");
     await writeFile(bearerFile, BEARERS.claude + "\n", { mode: 0o600 });
     const printed = [];
     const args = ["seal", "--client-id", CLIENT, "--bearer-file", bearerFile, "--bearer-expires-at", "2030-01-01T02:00:00Z",
@@ -638,7 +639,7 @@ test("operator pairing command writes one private record and the code only to a 
     assert.equal(openPairing(record, code, { clientId: CLIENT, now: () => NOW }).bearer, BEARERS.claude);
     const quiet = { now: () => NOW, write: () => {} };
     await assert.rejects(runPairingCli(args.map(a => a === codeOut ? join(codes, "other.json") : a), quiet), { code: "EEXIST" });
-    const second = args.map(a => a === out ? join(root, "second.json") : a === codeOut ? join(codes, "second.json") : a);
+    const second = args.map(a => a === out ? join(pair, "second.json") : a === codeOut ? join(codes, "second.json") : a);
     for (const mode of [0o640, 0o400, 0o700]) {
       await chmod(bearerFile, mode);
       await assert.rejects(runPairingCli(second, quiet), /E_BEARER_FILE/, mode.toString(8));
@@ -651,13 +652,13 @@ test("operator pairing command writes one private record and the code only to a 
     const open = join(root, "open");
     await mkdir(open, { mode: 0o755 });
     await chmod(open, 0o755);
-    await assert.rejects(runPairingCli(second.map(a => a === join(root, "second.json") ? join(open, "p.json") : a), quiet), /E_OUT_DIR/);
+    await assert.rejects(runPairingCli(second.map(a => a === join(pair, "second.json") ? join(open, "p.json") : a), quiet), /E_OUT_DIR/);
     await assert.rejects(runPairingCli(second.map(a => a === join(codes, "second.json") ? join(open, "c.json") : a), quiet), /E_CODE_DIR/);
     for (const bad of [["seal"], [...second, "--extra", "1"], ["issue", ...second.slice(1)], [...second, "--seat", "claude"],
       second.map(a => a === "10" ? "16" : a), second.map(a => a === bearerFile ? "bearer" : a),
       second.filter((a, i) => a !== "--code-out" && second[i - 1] !== "--code-out"),
       second.map(a => a === join(codes, "second.json") ? "code.json" : a),
-      second.map(a => a === join(codes, "second.json") ? join(root, "code.json") : a)]) {
+      second.map(a => a === join(codes, "second.json") ? join(pair, "code.json") : a)]) {
       await assert.rejects(runPairingCli(bad, quiet), /E_USAGE/, JSON.stringify(bad));
     }
   } finally {

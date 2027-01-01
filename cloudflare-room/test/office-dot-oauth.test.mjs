@@ -258,29 +258,30 @@ test("operator command seals Dot pairings that only the Dot client opens; the Cl
   const root = await mkdtemp(join(tmpdir(), "jdotcliA1"));
   try {
     await chmod(root, 0o700);
-    const bearerFile = join(root, "bearer"), codes = join(root, "codes");
+    const bearerFile = join(root, "bearer"), codes = join(root, "codes"), pair = join(root, "pair");
+    await mkdir(pair, { mode: 0o700 });
     await mkdir(codes, { mode: 0o700 });
     await chmod(codes, 0o700);
     await writeFile(bearerFile, BEARERS.dot + "\n", { mode: 0o600 });
     const args = (out, codeOut = join(codes, "code-" + out.split("/").pop())) => ["seal", "--client-id", DOT_CLIENT, "--bearer-file", bearerFile,
       "--bearer-expires-at", "2030-01-01T02:00:00Z", "--out", out, "--code-out", codeOut, "--ttl-minutes", "10"];
     const printed = [];
-    await runDotPairingCli(args(join(root, "dot.json")), { now: () => NOW, write: text => printed.push(text) });
+    await runDotPairingCli(args(join(pair, "dot.json")), { now: () => NOW, write: text => printed.push(text) });
     assert.match(printed[0], /Dot seat only/);
     assert.doesNotMatch(printed[0], /aop_/);
     const dotCode = JSON.parse(await readFile(join(codes, "code-dot.json"), "utf8"));
     assert.equal(dotCode.seat, "dot");
     const code = dotCode.code;
-    const record = JSON.parse(await readFile(join(root, "dot.json"), "utf8"));
+    const record = JSON.parse(await readFile(join(pair, "dot.json"), "utf8"));
     assert.equal(record.seat, "dot");
     assert.equal(openPairing(record, code, { clientId: DOT_CLIENT, now: () => NOW, seat: "dot" }).bearer, BEARERS.dot);
     assert.throws(() => openPairing(record, code, { clientId: DOT_CLIENT, now: () => NOW }), /E_PAIRING/);
     const claudePrinted = [];
-    await runPairingCli(args(join(root, "claude.json")), { now: () => NOW, write: text => claudePrinted.push(text) });
+    await runPairingCli(args(join(pair, "claude.json")), { now: () => NOW, write: text => claudePrinted.push(text) });
     assert.match(claudePrinted[0], /Claude seat only/);
-    assert.equal(JSON.parse(await readFile(join(root, "claude.json"), "utf8")).seat, "claude");
+    assert.equal(JSON.parse(await readFile(join(pair, "claude.json"), "utf8")).seat, "claude");
     assert.equal(JSON.parse(await readFile(join(codes, "code-claude.json"), "utf8")).seat, "claude");
-    await assert.rejects(runDotPairingCli([...args(join(root, "x.json")), "--seat", "claude"], { now: () => NOW, write: () => {} }), /E_USAGE/);
+    await assert.rejects(runDotPairingCli([...args(join(pair, "x.json")), "--seat", "claude"], { now: () => NOW, write: () => {} }), /E_USAGE/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -34,6 +34,7 @@ import { connect } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnectorEdge, createFilePairingStore, OPENAI_REDIRECT_DOMAINS } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { overlapDirs } from "../../cloudflare-room/src/office-connector-pairing-cli.mjs";
 import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-seat-gate-client.mjs";
 import { createServiceIdentity } from "../../cloudflare-room/src/office-core-service-identity.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
@@ -86,7 +87,7 @@ export function loadEdgeConfig(env) {
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
   for (const settings of [oauth, dot].filter(Boolean)) {
     if (edgeDirs.includes(dirname(settings.pairingPath))) throw usage("pairing_dir_shared");
-    if (settings.codePath && edgeDirs.includes(dirname(settings.codePath))) throw usage("code_dir_shared");
+    if (settings.codePath && edgeDirs.some(dir => overlapDirs(dir, dirname(settings.codePath)))) throw usage("code_dir_shared");
   }
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreUrl: env.CONNECTOR_EDGE_CORE_URL, serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
@@ -122,10 +123,10 @@ export function oauthSettings(env) {
       if (dirname(oauth.pairingPath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_pairing_shared");
     }
     const codePath = codePathOf(env.CONNECTOR_EDGE_DOT_PAIRING_CODE, env.CONNECTOR_EDGE_DOT_PAIRING);
-    if (oauth && codePath && [oauth.pairingPath, oauth.codePath].filter(Boolean).some(path => dirname(path) === dirname(codePath))) {
+    if (oauth && codePath && [oauth.pairingPath, oauth.codePath].filter(Boolean).some(path => overlapDirs(dirname(path), dirname(codePath)))) {
       throw usage("code_dir_shared");
     }
-    if (oauth?.codePath && dirname(oauth.codePath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("code_dir_shared");
+    if (oauth?.codePath && overlapDirs(dirname(oauth.codePath), dirname(env.CONNECTOR_EDGE_DOT_PAIRING))) throw usage("code_dir_shared");
     dot = Object.freeze({ clientId: env.CONNECTOR_EDGE_DOT_CLIENT_ID, redirectUri: env.CONNECTOR_EDGE_DOT_REDIRECT_URI,
       pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING, codePath, room: Object.freeze(room) });
   } else if (DOT_NAMES.some(name => env[name] !== undefined)) {
@@ -137,7 +138,7 @@ export function oauthSettings(env) {
 /** The operator-only code file path: absolute, in a directory other than the pairing file's; absent is allowed here. */
 function codePathOf(value, pairingPath) {
   if (value === undefined) return null;
-  if (!absolute(value) || dirname(value) === dirname(pairingPath)) throw usage("code_path");
+  if (!absolute(value) || overlapDirs(dirname(value), dirname(pairingPath))) throw usage("code_path");
   return value;
 }
 
