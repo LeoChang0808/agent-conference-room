@@ -1,0 +1,22 @@
+# Fail-closed build-context allowlist. Never include .env, credentials, Git or unrelated app files.
+**
+!ops/
+!ops/connector-edge/
+!ops/connector-edge/Dockerfile
+!ops/connector-edge/Dockerfile.dockerignore
+!ops/connector-edge/edge.mjs
+!cloudflare-room/
+!cloudflare-room/src/
+!cloudflare-room/src/office-auth-fixture.mjs
+!cloudflare-room/src/office-connector-edge.mjs
+!cloudflare-room/src/office-connector-pairing-cli.mjs
+!cloudflare-room/src/office-core-seat-gate-client.mjs
+!cloudflare-room/src/office-core-seat-gate.mjs
+!cloudflare-room/src/office-core-service-identity.mjs
+!cloudflare-room/src/office-edge-link-key.mjs
+!cloudflare-room/src/office-mcp-events-core-client.mjs
+!cloudflare-room/src/office-mcp-events-core.mjs
+!cloudflare-room/src/office-mcp-gateway.mjs
+!cloudflare-room/src/office-room-seat-credential.mjs
+!cloudflare-room/src/office-room-task-service.mjs
+!cloudflare-room/src/office-task-model.mjs
