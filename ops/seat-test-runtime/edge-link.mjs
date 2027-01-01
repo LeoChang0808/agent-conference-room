@@ -8,6 +8,9 @@
 //     not list or write. The socket is 0660 in that group. Anything else at the path, or any other mode, stops core.
 //   - its own signing key (office-edge-link-key.mjs): never the core link key, bound to core's tenant and room, with
 //     the HMAC key derived from that binding, so a request signed for another tenant or room does not verify here.
+//     Core's tenant is its own setting, AI_OFFICE_EDGE_LINK_TENANT, required whether or not core events run; with
+//     events it must also be the events tenant. A key for any other tenant stops core; a request signed for another
+//     tenant is refused at the signature check, before any gate call, so it writes nothing.
 //   - its own Host (core.edge-link), nonce caches, in-flight bounds and handler instances.
 //   - a route allowlist: the seat gate path, and the events path only when core runs MCP Events. Any other path is
 //     a fixed 404. On the events path core inspects the bearer itself and accepts only the Dot seat, on the first
@@ -26,6 +29,7 @@ import { GATE_LIMITS } from "./layout.mjs";
 
 export const EDGE_LINK_FLAG = "AI_OFFICE_EDGE_LINK_ENABLED";
 export const EDGE_LINK_GID = "AI_OFFICE_EDGE_LINK_GID";
+export const EDGE_LINK_TENANT = "AI_OFFICE_EDGE_LINK_TENANT";
 // Values for this Test runtime, not approved production limits; smaller than the gateway's link.
 export const EDGE_LINK_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 8, callTimeoutMs: 10000, clockSkewMs: 5000,
   maxNonces: 4096 });
@@ -44,16 +48,21 @@ export function edgeLinkPaths(root = "/") {
   });
 }
 
-/** null when off; { gid } when AI_OFFICE_EDGE_LINK_ENABLED is exactly "true". Any other value of the flag is refused. */
+/**
+ * null when off; { gid, tenant } when AI_OFFICE_EDGE_LINK_ENABLED is exactly "true". Any other value of the flag,
+ * or a gid or tenant without it, is refused; so is a missing or malformed gid or tenant.
+ */
 export function edgeLinkSettings(env = {}) {
   if (env[EDGE_LINK_FLAG] === undefined) {
-    if (env[EDGE_LINK_GID] !== undefined) throw coded("E_EDGE_LINK_SETTINGS");
+    if (env[EDGE_LINK_GID] !== undefined || env[EDGE_LINK_TENANT] !== undefined) throw coded("E_EDGE_LINK_SETTINGS");
     return null;
   }
   if (env[EDGE_LINK_FLAG] !== "true") throw coded("E_EDGE_LINK_SETTINGS");
   const text = env[EDGE_LINK_GID];
   if (typeof text !== "string" || !/^[1-9][0-9]{0,9}$/.test(text) || Number(text) > 2147483646) throw coded("E_EDGE_LINK_GID");
-  return Object.freeze({ gid: Number(text) });
+  const tenant = env[EDGE_LINK_TENANT];
+  if (typeof tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(tenant)) throw coded("E_EDGE_LINK_TENANT");
+  return Object.freeze({ gid: Number(text), tenant });
 }
 
 /**
@@ -122,13 +131,15 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
 }
 
 /**
- * Core side: reads core's copy of the edge link key (refused if it is the core link key), checks its binding
- * against core's own room and, with events, core's tenant, and listens on the edge socket.
- * `tenant` is the events tenant when events run, else null (the key's tenant is then taken; the room still binds).
+ * Core side: reads core's copy of the edge link key (refused if it is the core link key), checks its binding against
+ * core's own tenant (settings.tenant) and room, and listens on the edge socket. `eventsTenant` is the events tenant
+ * when core events run (it must equal settings.tenant), else null.
  */
-export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, tenant = null, openStore,
+export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, eventsTenant = null, openStore,
   checkpoint, eventsRoute = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds() }) {
   if (!settings) throw coded("E_EDGE_LINK_OFF");
+  if (typeof settings.tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(settings.tenant)) throw coded("E_EDGE_LINK_TENANT");
+  if (eventsTenant !== null && eventsTenant !== settings.tenant) throw coded("E_EDGE_LINK_TENANT");
   if (dirname(paths.socket) === dirname(linkSocket) || paths.dir !== dirname(paths.socket)) throw coded("E_EDGE_LINK_SHARED");
   const key = await readEdgeLinkKeyFile(paths.key, { owner: ids.uid });
   // Never the core link key: not its key ID, not its secret.
@@ -142,7 +153,7 @@ export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSoc
     key.secret.fill(0);
     throw error.code === "E_EDGE_LINK_KEY_SHARED" ? error : coded("E_EDGE_LINK_KEY_UNSAFE");
   }
-  const expected = { tenant: tenant ?? key.binding.tenant, officeId: room.officeId, roomId: room.roomId };
+  const expected = { tenant: settings.tenant, officeId: room.officeId, roomId: room.roomId };
   const identity = edgeLinkIdentity(key, expected);
   const handler = createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },

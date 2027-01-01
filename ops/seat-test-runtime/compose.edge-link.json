@@ -3,7 +3,8 @@
     "core": {
       "environment": {
         "AI_OFFICE_EDGE_LINK_ENABLED": "true",
-        "AI_OFFICE_EDGE_LINK_GID": "${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID (not 999, not 0)}"
+        "AI_OFFICE_EDGE_LINK_GID": "${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID (not 999, not 0)}",
+        "AI_OFFICE_EDGE_LINK_TENANT": "${AI_OFFICE_EDGE_LINK_TENANT:?set core's tenant (the edge link key's tenant)}"
       },
       "volumes": [
         "ai-office-edge-link:/edge-link",

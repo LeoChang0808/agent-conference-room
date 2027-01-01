@@ -79,7 +79,7 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
     if (edgeSettings) {
       try {
         edge = await startEdgeLink({ settings: edgeSettings, paths: edgeLinkPaths(dirname(paths.state)), linkSocket: paths.socket,
-          linkSecret: paths.linkSecret, room, tenant: events?.tenant ?? null, openStore: scope => createPgRoomStoragePort({ pool, ...scope }),
+          linkSecret: paths.linkSecret, room, eventsTenant: events?.tenant ?? null, openStore: scope => createPgRoomStoragePort({ pool, ...scope }),
           checkpoint, eventsRoute: events?.runtime.route ?? null, killSwitch: killSwitchAt(paths.control), now, sleep, log });
       } catch (error) {
         await closeServer(server);

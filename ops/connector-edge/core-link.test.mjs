@@ -63,8 +63,8 @@ async function world() {
   const runtime = createOfficeMcpEventsRuntime({ enabled: true, killSwitch: () => false, tenant: TENANT, ...ROOM, openStore: room.openStore,
     checkpoint: room.checkpoint, eventsBackend: createMemoryEventsBackend(), sealingKey: randomBytes(32), transport: callback.transport,
     resolve: callback.resolve, limits: { events: EVENT_LIMITS, delivery: DELIVERY_LIMITS, batchSize: 10, intervalMs: 60000 }, now, sleep });
-  const startCore = () => startEdgeLink({ settings: { gid: EDGE_GID }, paths, linkSocket: join(root, "core/link/core.sock"), linkSecret,
-    room: ROOM, tenant: TENANT, openStore: room.openStore, checkpoint: room.checkpoint, eventsRoute: runtime.route,
+  const startCore = () => startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths, linkSocket: join(root, "core/link/core.sock"), linkSecret,
+    room: ROOM, eventsTenant: TENANT, openStore: room.openStore, checkpoint: room.checkpoint, eventsRoute: runtime.route,
     killSwitch: () => false, now, sleep: realSleep, ids: IDS });
   return { room, now, root, paths, dirs, env, startCore, cleanup: async () => { await room.cleanup(); await rm(root, { recursive: true, force: true }); } };
 }

@@ -65,8 +65,8 @@ async function world({ events = true, routeWrap = route => route, keyText } = {}
     transport: callback.transport, resolve: callback.resolve,
     limits: { events: EVENT_LIMITS, delivery: DELIVERY_LIMITS, batchSize: 10, intervalMs: 60000 }, now, sleep }) : null;
   const log = [];
-  const core = await startEdgeLink({ settings: { gid: EDGE_GID }, paths: f.paths, linkSocket: f.linkSocket, linkSecret: f.linkKeyPath,
-    room: ROOM, tenant: events ? TENANT : null, openStore: room.openStore, checkpoint: room.checkpoint,
+  const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths: f.paths, linkSocket: f.linkSocket,
+    linkSecret: f.linkKeyPath, room: ROOM, eventsTenant: events ? TENANT : null, openStore: room.openStore, checkpoint: room.checkpoint,
     eventsRoute: runtime ? routeWrap(runtime.route) : null, killSwitch: () => switches.core, now, sleep: realSleep,
     log: entry => log.push(entry), ids: IDS });
   // The edge side: the key's own identity, two signed clients, a transport that only ever dials the socket.
@@ -106,14 +106,22 @@ function raw(w, payload, { identity = w.identity, path = CORE_SEAT_GATE_PATH, ho
 }
 const subscribe = key => ({ name: "office.completion.ready", arguments: {}, delivery: { mode: "webhook", url: CALLBACK, secret: key }, cursor: null });
 
-test("off unless AI_OFFICE_EDGE_LINK_ENABLED is exactly true, with an explicit edge group", () => {
+test("off unless AI_OFFICE_EDGE_LINK_ENABLED is exactly true, with an explicit edge group and core tenant", () => {
+  const on = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532", AI_OFFICE_EDGE_LINK_TENANT: TENANT };
   assert.equal(edgeLinkSettings({}), null);
   assert.equal(edgeLinkSettings({ AI_OFFICE_EVENTS_ENABLED: "true" }), null);
-  assert.deepEqual(edgeLinkSettings({ AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532" }), { gid: 64532 });
-  for (const env of [{ AI_OFFICE_EDGE_LINK_ENABLED: "1", AI_OFFICE_EDGE_LINK_GID: "64532" }, { AI_OFFICE_EDGE_LINK_ENABLED: "TRUE" },
-    { AI_OFFICE_EDGE_LINK_GID: "64532" }]) assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_SETTINGS" }, JSON.stringify(env));
+  assert.deepEqual(edgeLinkSettings(on), { gid: 64532, tenant: TENANT });
+  for (const env of [{ ...on, AI_OFFICE_EDGE_LINK_ENABLED: "1" }, { AI_OFFICE_EDGE_LINK_ENABLED: "TRUE" },
+    { AI_OFFICE_EDGE_LINK_GID: "64532" }, { AI_OFFICE_EDGE_LINK_TENANT: TENANT }]) {
+    assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_SETTINGS" }, JSON.stringify(env));
+  }
   for (const gid of [undefined, "0", "-1", "x", "064532", "99999999999"]) {
-    assert.throws(() => edgeLinkSettings({ AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: gid }), { code: "E_EDGE_LINK_GID" }, String(gid));
+    assert.throws(() => edgeLinkSettings({ ...on, AI_OFFICE_EDGE_LINK_GID: gid }), { code: "E_EDGE_LINK_GID" }, String(gid));
+  }
+  for (const tenant of [undefined, "", "company-a", "tenant-", "Tenant-company-a", "tenant-company a"]) {
+    const env = { ...on, AI_OFFICE_EDGE_LINK_TENANT: tenant };
+    if (tenant === undefined) delete env.AI_OFFICE_EDGE_LINK_TENANT;
+    assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_TENANT" }, String(tenant));
   }
 });
 
@@ -167,6 +175,35 @@ test("only the edge key for this tenant and room, once, on an allowlisted path a
   } finally { await w.close(); }
 });
 
+for (const events of [false, true]) {
+  test(`a request signed for another tenant is refused before the gate and writes nothing (events ${events ? "on" : "off"})`, async () => {
+    const w = await world({ events });
+    try {
+      const bearer = await seats(w.room);
+      const other = key => { const k = parseEdgeLinkKey(w.f.keyText); k.binding = { ...k.binding, ...key }; return edgeLinkIdentity(k, { ...BINDING, ...key }); };
+      const createTask = { operation: "write", bearer: bearer.dot, input: { schema: "ai-office.write.v1", synthetic: true, taskId: "t-cross",
+        attempt: 1, eventId: "c0", expectedVersion: 0, type: "task.created", payload: { title: "Fictional Test task", assignee: "claude",
+          acceptance: [{ id: "ok", check: "Check", evidence: "Inline" }], dependsOn: [] } } };
+      const before = await w.room.records();
+      for (const [options, status, why] of [
+        [{ identity: other({ tenant: "tenant-company-b" }) }, 401, "signed for another tenant"],
+        [{ identity: other({ tenant: "tenant-company-b", officeId: "office-test-b", roomId: "room-test-b" }) }, 401, "another tenant's room"],
+        [{ body: Buffer.from(JSON.stringify({ ...createTask, tenant: "tenant-company-b" })) }, 400, "naming a tenant"],
+      ]) assert.equal((await raw(w, createTask, options)).status, status, why);
+      if (events) {
+        assert.equal((await raw(w, { method: "events/subscribe", bearer: bearer.dot, params: subscribe(secret()) },
+          { path: CORE_EVENTS_PATH, identity: other({ tenant: "tenant-company-b" }) })).status, 401);
+      }
+      assert.deepEqual(await w.room.records(), before, "nothing was written");
+      assert.equal(w.callback.stats().verifications, 0, "no subscription challenge either");
+      // The same write with this tenant's key goes through, so the refusals above were not a broken write path.
+      const done = JSON.parse((await raw(w, createTask)).body);
+      assert.ok(done.result, JSON.stringify(done));
+      assert.notDeepEqual(await w.room.records(), before);
+    } finally { await w.close(); }
+  });
+}
+
 test("without core events the events path does not exist on the edge link", async () => {
   const w = await world({ events: false });
   try {
@@ -209,10 +246,12 @@ test("a missing socket refuses each call; nothing falls back to anything else", 
   } finally { await w.room.cleanup(); await w.f.cleanup(); }
 });
 
-test("core refuses to start on an unsafe directory, group, key or path", async () => {
+const replaceKey = binding => async f => { await rm(f.paths.key); await writeFile(f.paths.key, newEdgeLinkKeyText(binding), { mode: 0o600 }); };
+
+test("core refuses to start on an unsafe directory, group, key, tenant or path", async () => {
   const room = await setup(driver);
-  const start = (f, overrides = {}) => startEdgeLink({ settings: { gid: EDGE_GID }, paths: f.paths, linkSocket: f.linkSocket,
-    linkSecret: f.linkKeyPath, room: ROOM, tenant: TENANT, openStore: room.openStore, checkpoint: room.checkpoint, eventsRoute: null,
+  const start = (f, overrides = {}) => startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths: f.paths, linkSocket: f.linkSocket,
+    linkSecret: f.linkKeyPath, room: ROOM, eventsTenant: null, openStore: room.openStore, checkpoint: room.checkpoint, eventsRoute: null,
     killSwitch: () => false, sleep: realSleep, ids: IDS, ...overrides });
   const cases = [
     ["a group that can list", async f => chmod(f.paths.dir, 0o2750), "E_EDGE_LINK_UNSAFE"],
@@ -220,18 +259,27 @@ test("core refuses to start on an unsafe directory, group, key or path", async (
     ["others can pass", async f => chmod(f.paths.dir, 0o2711), "E_EDGE_LINK_UNSAFE"],
     ["sticky", async f => chmod(f.paths.dir, 0o3710), "E_EDGE_LINK_UNSAFE"],
     ...(ROOT ? [["a directory of another owner", async f => chown(f.paths.dir, 1234, EDGE_GID), "E_EDGE_LINK_UNSAFE"]] : []),
-    ["another group", async () => {}, "E_EDGE_LINK_UNSAFE", { settings: { gid: EDGE_GID + 1 } }],
+    ["another group", async () => {}, "E_EDGE_LINK_UNSAFE", { settings: { gid: EDGE_GID + 1, tenant: TENANT } }],
     ["core's own group", async () => {}, "E_EDGE_LINK_GID", { ids: { ...IDS, gid: EDGE_GID } }],
-    ["root's group", async () => {}, "E_EDGE_LINK_GID", { settings: { gid: 0 }, ids: { ...IDS, gid: 12345 } }],
+    ["root's group", async () => {}, "E_EDGE_LINK_GID", { settings: { gid: 0, tenant: TENANT }, ids: { ...IDS, gid: 12345 } }],
     ["no directory", async f => rm(f.paths.dir, { recursive: true }), "E_EDGE_LINK_UNSAFE"],
     ["the core link's directory", async () => {}, "E_EDGE_LINK_SHARED", f => ({ linkSocket: join(f.paths.dir, "other.sock") })],
     ["off", async () => {}, "E_EDGE_LINK_OFF", { settings: null }],
     ["no key", async f => rm(f.paths.key), "E_EDGE_LINK_KEY_MISSING"],
     ["a key others can read", async f => chmod(f.paths.key, 0o640), "E_EDGE_LINK_KEY_UNSAFE"],
     ["a key of another owner", async () => {}, "E_EDGE_LINK_KEY_UNSAFE", { ids: { ...IDS, uid: IDS.uid + 1 } }],
-    ["a key for another room", async f => rm(f.paths.key).then(() => writeFile(f.paths.key,
-      newEdgeLinkKeyText({ ...BINDING, roomId: "room-test-b" }), { mode: 0o600 })), "E_EDGE_LINK_BINDING"],
-    ["a key for another tenant than core's events", async () => {}, "E_EDGE_LINK_BINDING", { tenant: "tenant-company-b" }],
+    ["a key for another room", replaceKey({ ...BINDING, roomId: "room-test-b" }), "E_EDGE_LINK_BINDING"],
+    // Tenant, events off and on: core's own tenant setting decides, the key must carry exactly that tenant.
+    ["no core tenant", async () => {}, "E_EDGE_LINK_TENANT", { settings: { gid: EDGE_GID } }],
+    ["a malformed core tenant", async () => {}, "E_EDGE_LINK_TENANT", { settings: { gid: EDGE_GID, tenant: "company-a" } }],
+    ["events off: a valid key for another tenant", replaceKey({ ...BINDING, tenant: "tenant-company-b" }), "E_EDGE_LINK_BINDING"],
+    ["events off: core configured for another tenant", async () => {}, "E_EDGE_LINK_BINDING",
+      { settings: { gid: EDGE_GID, tenant: "tenant-company-b" } }],
+    ["events on: a valid key for another tenant", replaceKey({ ...BINDING, tenant: "tenant-company-b" }), "E_EDGE_LINK_BINDING",
+      { eventsTenant: TENANT }],
+    ["events on: core's tenant is not the events tenant", async () => {}, "E_EDGE_LINK_TENANT", { eventsTenant: "tenant-company-b" }],
+    ["events on: a key for another office", replaceKey({ ...BINDING, officeId: "office-test-b" }),
+      "E_EDGE_LINK_BINDING", { eventsTenant: TENANT }],
     ["the core link key's secret", async f => {
       const secretBytes = randomBytes(32);
       await writeFile(f.linkKeyPath, JSON.stringify({ keyId: "svc-seat-test-0a0b0c0d", secret: secretBytes.toString("base64url") }), { mode: 0o600 });
@@ -265,6 +313,7 @@ test("compose: default off; the override gives only core the edge socket volume 
   const core = override.services.core;
   assert.equal(core.environment.AI_OFFICE_EDGE_LINK_ENABLED, "true");
   assert.match(core.environment.AI_OFFICE_EDGE_LINK_GID, /^\$\{AI_OFFICE_EDGE_LINK_GID:\?/);
+  assert.match(core.environment.AI_OFFICE_EDGE_LINK_TENANT, /^\$\{AI_OFFICE_EDGE_LINK_TENANT:\?[^}]*\}$/);
   assert.deepEqual(core.volumes, ["ai-office-edge-link:/edge-link",
     "${AI_OFFICE_EDGE_LINK_KEY_DIR:?set core's owner-only edge link key directory}:/secrets/edge-link:ro"]);
   const volume = override.volumes["ai-office-edge-link"];
