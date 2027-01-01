@@ -13,7 +13,7 @@ import { createSeatCheckpoint } from "../src/office-room-seat-authority.mjs";
 import { createSeatCredentialTaskGate } from "../src/office-room-seat-credential.mjs";
 import { createPgRoomStoragePort } from "../src/office-room-storage-pg.mjs";
 import { createRoomTaskService } from "../src/office-room-task-service.mjs";
-import { openSyntheticTaskRecord } from "../src/office-room-storage-port.mjs";
+import { isLiveMeetingRoomTransaction, openSyntheticTaskRecord } from "../src/office-room-storage-port.mjs";
 import { createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
 import { inRoomTransaction, migrateTaskRequestTriage } from "../src/office-room-task-request-triage.mjs";
 import { createPgRoomMeetingThreads, migrateMeetingRequests } from "../src/office-room-meeting-thread-pg.mjs";
@@ -77,6 +77,10 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
   const openStore = scope => createPgRoomStoragePort({ pool, ...scope });
   const lifecycle = createSeatCredentialTaskGate({ openStore, ...ROOM, now, ...gateOpts, enabled: true, profile: "test-seat", meetingTasks: true });
   const legacy = createSeatCredentialTaskGate({ openStore, ...ROOM, now, ...gateOpts, enabled: true, profile: "test-seat" });
+  const strict = createSeatCredentialTaskGate({ openStore, ...ROOM, now, ...gateOpts, enabled: true, profile: "test-seat",
+    meetingTasks: true, meetingOnlyCreation: true });
+  const strictInternal = createSeatCredentialTaskGate({ openStore, ...ROOM, now, ...gateOpts, enabled: true, profile: "test-seat",
+    meetingTasks: true, meetingOnlyCreation: true, internalMeetingTaskCreate: true });
   let n = 0;
   const ask = async () => {
     const received = await owner.submit({ tokenHash: hashOf("owner-work"), csrfHash: hash("csrf-owner-work"),
@@ -95,9 +99,9 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
       evidence: SEATS.map(seat => ({ seat, phase: "revision" })), workstreams });
     assert.equal(result.authorityStatus, "current");
   };
-  const joined = async (work, clock = now) => inRoomTransaction(pool, ROOM, async ({ openStore: joinedStore }) => {
+  const joined = async (work, clock = now, selectedPool = pool) => inRoomTransaction(selectedPool, ROOM, async ({ openStore: joinedStore }) => {
     const gate = createSeatCredentialTaskGate({ openStore: joinedStore, ...ROOM, now: clock, ...gateOpts, enabled: true, profile: "test-seat",
-      meetingTasks: true, internalMeetingTaskCreate: true, internalMeetingAuthority: true });
+      meetingTasks: true, meetingOnlyCreation: true, internalMeetingTaskCreate: true, internalMeetingAuthority: true });
     const port = joinedStore({ ...ROOM, enabled: true, meetingTaskRecords: true,
       meetingRecordCheck: (value, scope, id) => readMeetingThread(value, scope, id) === value });
     return port.transaction(tx => work(gate, tx));
@@ -125,6 +129,84 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
     assert.equal(replay.task.taskId, id);
     assert.equal(await count("task:"), before + 1);
     assert.equal((await state(id)).schema, "ai-office.task.v1", "historical v1 record unchanged");
+  });
+  await t.test("strict meeting-only rejects every fresh ordinary creation, preserving legacy replay and audit-only denial", async () => {
+    assert.equal(strict.createMeetingTask, undefined, "no public creation operation");
+    assert.throws(() => createSeatCredentialTaskGate({ openStore, ...ROOM, now, ...gateOpts, enabled: true, profile: "test-seat",
+      meetingOnlyCreation: true }), TypeError);
+    assert.throws(() => createRoomTaskService({ openStore, ...ROOM, now, limits: LIMITS, enabled: true, namespace: "test-seat",
+      meetingOnlyCreation: true }), TypeError);
+    const ordinary = { title: "Ordinary legacy", assignee: "claude", acceptance, dependsOn: [] };
+    const old = requestOf("arbitrary-legacy", 1, "create", 0, "task.created", ordinary);
+    const made = await lifecycle.write(bearer.dot, old); // meetingTasks alone remains permissive
+    assert.equal(made.task.taskId, old.taskId);
+    const stateBefore = await rawTask(old.taskId);
+    const counters = async () => Promise.all(["task:", "event:", "inbox:", "outbox:", "idem:"].map(count));
+    const before = await counters();
+    const auditBefore = await count("audit:");
+    const rate = async () => {
+      const r = (await query(pool, "SELECT value::text AS v FROM office_synthetic.room_records WHERE office_id=$1 AND room_id=$2 AND record='seat-rate:dot'",
+        [ROOM.officeId, ROOM.roomId])).rows[0]; return r ? JSON.parse(r.v) : null;
+    };
+    const at = now(), window = Math.floor(at/60000)*60000;
+    const fixed = createSeatCredentialTaskGate({ openStore, ...ROOM, now: () => at, ...gateOpts, enabled: true, profile: "test-seat",
+      meetingTasks: true, meetingOnlyCreation: true });
+    assert.equal((await strict.readTask(bearer.dot, { taskId: old.taskId })).schema, "ai-office.task.v1");
+    const firstRate = await rate();
+    assert.deepEqual(await fixed.write(bearer.dot, old), made, "exact v1 replay retains initial result");
+    const changed = { ...old, payload: { ...ordinary, title: "Divergent" } };
+    assert.equal(await code(fixed.write(bearer.dot, changed)), "E_IDEMPOTENCY_MISMATCH");
+    for (const denied of [
+      requestOf("arbitrary-fresh", 1, "create", 0, "task.created", ordinary),
+      requestOf("tr-not-a-canonical-request", 1, "create", 0, "task.created", ordinary),
+      requestOf(taskId(await ask(), 1), 1, "tr-created", 0, "task.created", ordinary),
+      // Even a new creation event on an existing v1 ID is not a replay.
+      { ...old, eventId: "another-create" },
+    ]) assert.equal(await code(fixed.write(bearer.dot, denied)), "E_MEETING_ONLY_CREATION");
+    assert.deepEqual(await counters(), before, "no task, event, inbox, outbox or idem writes");
+    assert.deepEqual(await rawTask(old.taskId), stateBefore, "historical task unchanged");
+    assert.equal(await count("audit:"), auditBefore + 5, "five denied requests audit, exact replay does not");
+    const lastRate = await rate();
+    assert.equal(lastRate.window, window);
+    assert.equal(lastRate.count, (firstRate?.window===window ? firstRate.count : 0) + 6,
+      "the existing P1 window counts admitted replay/denied model attempts");
+  });
+
+  await t.test("internal create accepts only original active same-room meeting port handle, never a fake or ended handle", async () => {
+    const id = await ask(); await discuss(id); await decide(id);
+    const counts = async () => Promise.all(["task:", "event:", "inbox:", "outbox:", "seat-rate:"].map(count));
+    const before = await counts();
+    let touched = 0;
+    const fake = Object.defineProperty({}, "get", { get() { touched++; throw new Error("getter must not execute"); } });
+    assert.equal(await code(strictInternal.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, fake)), "E_FORBIDDEN");
+    assert.equal(touched, 0);
+    let oldHandle;
+    await joined(async (gate, tx) => {
+      oldHandle = tx;
+      assert.equal(isLiveMeetingRoomTransaction(tx, ROOM), true);
+      assert.equal(isLiveMeetingRoomTransaction(tx, OTHER), false);
+      const wrapper = { get: tx.get, put: tx.put };
+      assert.equal(await code(gate.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, wrapper)), "E_FORBIDDEN");
+    });
+    assert.equal(isLiveMeetingRoomTransaction(oldHandle, ROOM), false);
+    assert.equal(await code(strictInternal.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, oldHandle)), "E_FORBIDDEN");
+    // Valid room port with neither or only one required codec opt-in is not the creation capability.
+    for (const flags of [{}, { meetingTaskRecords: true }, { meetingRecordCheck: readMeetingThread }]) {
+      await createPgRoomStoragePort({ pool, ...ROOM, enabled: true, ...flags }).transaction(async tx => {
+        assert.equal(isLiveMeetingRoomTransaction(tx, ROOM), false);
+        assert.equal(await code(strictInternal.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, tx)), "E_FORBIDDEN");
+      });
+    }
+    await inRoomTransaction(pool, OTHER, async ({ openStore: foreignStore }) =>
+      foreignStore({ ...OTHER, enabled: true, meetingTaskRecords: true,
+        meetingRecordCheck: (value, room, requestId) => readMeetingThread(value, room, requestId)===value }).transaction(async tx => {
+        assert.equal(isLiveMeetingRoomTransaction(tx, OTHER), true);
+        assert.equal(await code(strictInternal.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, tx)), "E_FORBIDDEN");
+      }));
+    assert.deepEqual(await counts(), before);
+    // An original live handle in the correct joined room still permits the authorized path.
+    const created = await create(id, 1);
+    assert.equal(created.task.taskId, taskId(id, 1));
   });
   await t.test("undecided/oversized/foreign proofs cannot create records; joined rollback erases all task effects", async () => {
     const undecided = await ask();
@@ -272,13 +354,21 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
     const request = await ask(); await discuss(request); await decide(request);
     const before = [await count("task:"), await count("event:"), await count("outbox:")];
     let shifted = false;
-    await assert.rejects(joined(async (gate, tx) => {
-      const wrapped = { get: tx.get, put: async (record, value) => {
-        await tx.put(record, value);
-        if (record==="task:"+taskId(request, 1)) shifted = true;
-      } };
-      await gate.createMeetingTask(bearer.dot, { requestId: request, ordinal: 1 }, wrapped);
-    }, () => now() + (shifted ? 2*DAY : 0)), { code: "E_UNAUTHENTICATED" });
+    // Instrument only the disposable PG client's query, never wrap/fake the room handle.
+    const observedPool = { async connect() {
+      const client = await pool.connect();
+      return {
+        on: (...args) => client.on?.(...args), off: (...args) => client.off?.(...args),
+        release: (...args) => client.release(...args),
+        async query(sql, values) {
+          const result = await client.query(sql, values);
+          if (sql.startsWith("INSERT INTO office_synthetic.room_records") && values?.[3] === "task:"+taskId(request, 1)) shifted = true;
+          return result;
+        },
+      };
+    } };
+    await assert.rejects(joined((gate, tx) => gate.createMeetingTask(bearer.dot, { requestId: request, ordinal: 1 }, tx),
+      () => now() + (shifted ? 2*DAY : 0), observedPool), { code: "E_UNAUTHENTICATED" });
     assert.equal(shifted, true, "task write reached the outer joined transaction");
     assert.deepEqual([await count("task:"), await count("event:"), await count("outbox:")], before);
   });

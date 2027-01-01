@@ -27,6 +27,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OfficeAuthError } from "./office-auth-fixture.mjs";
 import { AGENTS, MEETING_EXECUTION_LIMIT } from "./office-task-model.mjs";
 import { readCurrentMeetingDecisionForDispatch } from "./office-room-meeting-thread.mjs";
+import { isLiveMeetingRoomTransaction } from "./office-room-storage-port.mjs";
 import { createRoomTaskService } from "./office-room-task-service.mjs";
 
 export const SEAT_SCOPES = Object.freeze(["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"]);
@@ -302,15 +303,15 @@ const projections = {
  */
 export function createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now, limits, requestsPerMinute,
   cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint, internalMeetingAuthority = false,
-  meetingTasks = false, internalMeetingTaskCreate = false } = {}) {
+  meetingTasks = false, internalMeetingTaskCreate = false, meetingOnlyCreation = false } = {}) {
   checkScope({ environment, officeId, roomId, now, openStore });
   const profile = profileOf(profileName), fenced = profile.namespace === "test-seat";
   if (fenced !== (typeof checkpoint?.read === "function")) {
     throw new TypeError("A real-seat Test gate needs its external checkpoint; a synthetic gate takes none");
   }
   if (internalMeetingAuthority === true && !fenced) throw new TypeError("Meeting authority requires a real-seat Test gate");
-  if (typeof meetingTasks !== "boolean" || typeof internalMeetingTaskCreate !== "boolean" ||
-    meetingTasks && !fenced || internalMeetingTaskCreate && !meetingTasks) {
+  if (typeof meetingTasks !== "boolean" || typeof internalMeetingTaskCreate !== "boolean" || typeof meetingOnlyCreation !== "boolean" ||
+    meetingTasks && !fenced || internalMeetingTaskCreate && !meetingTasks || meetingOnlyCreation && !meetingTasks) {
     throw new TypeError("Meeting task creation needs an explicit real-seat Test gate");
   }
   if (!object(limits) || !integer(limits.maxAuditEntries, 1) || limits.maxAuditEntries > SEAT_LIMIT_BOUNDS.maxAuditEntries ||
@@ -474,7 +475,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       }) };
     };
     const model = createRoomTaskService({ openStore: guarded, environment, officeId, roomId, now, limits, enabled,
-      namespace: profile.namespace, meetingTasks });
+      namespace: profile.namespace, meetingTasks, meetingOnlyCreation });
     const result = await model[name]({ environment, officeId, roomId, grantRef, kind: "agent", seat }, request);
     return projections[name](result);
   };
@@ -543,13 +544,15 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
    */
   async function createMeetingTask(bearer, input, roomTx) {
     if (enabled !== true || !internalMeetingTaskCreate || !meetingTasks || !fenced) fail("E_FEATURE_DISABLED", 403);
-    if (typeof roomTx?.get !== "function" || typeof roomTx.put !== "function") throw new TypeError("An already-held joined room transaction is required");
+    if (!roomTx || typeof roomTx !== "object") throw new TypeError("An already-held joined room transaction is required");
+    const scope = { environment, officeId, roomId };
+    if (!isLiveMeetingRoomTransaction(roomTx, scope)) fail("E_FORBIDDEN", 403);
     const request = jsonOnly(input);
     if (!exact(request, ["requestId", "ordinal"]) || typeof request.requestId !== "string" ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request.requestId) ||
       !Number.isSafeInteger(request.ordinal) || request.ordinal < 1 || request.ordinal > MEETING_EXECUTION_LIMIT) invalid();
     if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
-    const digest = digestOf(bearer), scope = { environment, officeId, roomId };
+    const digest = digestOf(bearer);
     const proofTx = { get: roomTx.get, inspect: token => inspectInTx(roomTx, token), authority: token => authorityInTx(roomTx, token) };
     // The entire decided plan must fit the existing execution cap, and every
     // projected workstream is scanned before any task write (never truncate).
@@ -562,7 +565,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     const { seat, grantRef } = found.value;
     await admit(roomTx, digest, seat, grantRef, "office.task:write", request, [], null);
     const model = createRoomTaskService({
-      ...scope, now, limits, enabled: true, namespace: profile.namespace, meetingTasks: true,
+      ...scope, now, limits, enabled: true, namespace: profile.namespace, meetingTasks: true, meetingOnlyCreation,
       // Never call lookupStore/openStore here: this model's entire store is the
       // already-held transaction, including its audit/inbox/outbox writes.
       openStore: () => ({ transaction: work => work(roomTx) }),

@@ -166,6 +166,18 @@ export function openSyntheticTaskRecord(stored, { officeId, roomId, meetingTaskR
   return openRecord(stored, partition, record, checkFor(record, partition, undefined, meetingTaskRecords));
 }
 
+// Private provenance for live transaction handles only. No token or authority
+// counter is returned, and no caller can manufacture a registered wrapper.
+// This does not prove the orchestrator has also locked its Account request;
+// that remains the existing N3 joined-transaction contract.
+const liveRoomTransactions = new WeakMap();
+export function isLiveMeetingRoomTransaction(handle, scope) {
+  if (!handle || typeof handle !== "object") return false;
+  const state = liveRoomTransactions.get(handle);
+  return !!state && state.meetingTaskRecords === true && state.meetingCodec === true &&
+    state.environment === scope?.environment && state.officeId === scope?.officeId && state.roomId === scope?.roomId;
+}
+
 /**
  * `storage.transaction(work)` is the backend adapter. See ROOM-STORAGE-PORT.md
  * for what it must guarantee.
@@ -258,10 +270,13 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
             return tx.put(key, { ...partition, record, value: copy });
           }),
         });
+        liveRoomTransactions.set(handle, { environment, officeId, roomId, meetingTaskRecords,
+          meetingCodec: typeof meetingRecordCheck === "function" });
         let result;
         try {
           result = await work(handle);
         } finally {
+          liveRoomTransactions.delete(handle);
           ended = true;
           await Promise.allSettled(pending);
         }

@@ -193,7 +193,7 @@ function payloadValidators(limits){
  * is already bound to one server-chosen test room; it never reads or writes a v1 key.
  * observedHandoffs (room-v2 only, default false) adds the two host-only observed handoff types.
  */
-export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false,observedHandoffs=false,namespace="synthetic",meetingTasks=false,meetingDecisionReader}){
+export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false,observedHandoffs=false,namespace="synthetic",meetingTasks=false,meetingDecisionReader,meetingOnlyCreation=false}){
  if(!ENVIRONMENTS.includes(environment)||typeof officeId!=="string"||!SAFE_ID.test(officeId)||typeof now!=="function"||typeof store?.transaction!=="function")throw new TypeError("Explicit environment, office, clock and store required");
  if(!isObject(limits)||LIMIT_NAMES.some(name=>!integer(limits[name],1)))throw new TypeError("Undecided limit: provide every limit explicitly");
  if(rateGate!==null&&typeof rateGate!=="function")throw new TypeError("Undecided rate gate: provide a function or null");
@@ -204,7 +204,8 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
  const space=NAMESPACES[namespace];
  if(scoped&&!(environment==="test"&&synthetic(space.office,officeId)&&synthetic(space.room,roomId)))throw new TypeError("room-v2 requires an explicit test office and room of its namespace");
  if(observedHandoffs!==false&&!(observedHandoffs===true&&scoped))throw new TypeError("Observed handoffs need the explicit room-v2 test contract");
- if(typeof meetingTasks!=="boolean"||(meetingTasks&&!(scoped&&namespace==="test-seat"&&environment==="test"))||
+ if(typeof meetingTasks!=="boolean"||typeof meetingOnlyCreation!=="boolean"||meetingOnlyCreation&&!meetingTasks||
+   (meetingTasks&&!(scoped&&namespace==="test-seat"&&environment==="test"))||
    (meetingDecisionReader!==undefined&&!(meetingTasks&&typeof meetingDecisionReader==="function")))
   throw new TypeError("Meeting tasks require explicit real-seat Test storage and an internal decision reader");
  const rules=observedHandoffs?Object.freeze({...RULES,...OBSERVED_RULES}):RULES;
@@ -379,6 +380,10 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
    need(previous.contentHash===contentHash,"E_IDEMPOTENCY_MISMATCH",409);return previous.result;
   }
   if(observedHandoffs&&!observed)need(!RESERVED_EVENT_ID.test(eventId),"E_RESERVED_EVENT_ID");
+  // Exact historical replay above stays valid, regardless of its old ID. In
+  // meeting-only mode any NEW ordinary creation event is denied, not just a
+  // particular namespace or a Dot assignee. Domain rejection may be audited.
+  if(type==="task.created"&&meetingOnlyCreation&&!internalCreation)fail("E_MEETING_ONLY_CREATION",409);
   if(creating&&meetingTasks&&!internalCreation)need(!MEETING_TASK_ID.test(taskId),"E_MEETING_TASK_ID_RESERVED",409);
   if(internalCreation){
    need(meetingTasks&&actor.kind==="agent"&&actor.seat==="dot"&&type==="task.created"&&eventId===MEETING_CREATED_EVENT,"E_FORBIDDEN",403);
