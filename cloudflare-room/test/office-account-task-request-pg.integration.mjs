@@ -234,6 +234,36 @@ test("owner task requests on a real PostgreSQL", async t => {
     assert.equal((await post(leaving, valid(21))).status, 401, "logged out");
   });
 
+  await t.test("a session that expires while waiting on its row lock cannot write", async () => {
+    const expiring = await session("lock-expiring-session", "owner-a");
+    const before = await count();
+    const tokenHash = sha(expiring.cookie);
+    await query(pool, "UPDATE account_synthetic.account_sessions SET expires_at = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 900, idle_expires_at = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 900 WHERE token_hash = $1", [tokenHash]);
+    const holder = await pool.connect();
+    let pending;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT token_hash FROM account_synthetic.account_sessions WHERE token_hash = $1 FOR UPDATE", [tokenHash]);
+      pending = service.submit({ tokenHash, csrfHash: sha(expiring.csrf), ...valid(999) });
+      // Ensure submit is waiting in PostgreSQL before its deadline passes.
+      let waiting = false;
+      for (let i = 0; i < 40; i++) {
+        const { rows } = await query(pool, "SELECT count(*)::int AS n FROM pg_catalog.pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'SELECT account_synthetic.submit_task_request%'");
+        if (Number(rows[0].n) > 0) { waiting = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(waiting, true, "the request reached the locked session");
+      await holder.query("SELECT pg_sleep(1.05)");
+      await holder.query("COMMIT");
+      assert.deepEqual(await pending, { status: "unauthenticated" });
+      assert.equal(await count(), before);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+      await pending?.catch(() => {});
+    }
+  });
+
   await t.test("the browser checks come first: Origin, Fetch Metadata, CSRF header, body shape", async () => {
     const before = await count();
     for (const [label, headers, status] of [["no Origin", { origin: undefined }, 403], ["foreign Origin", { origin: "http://127.0.0.1:1" }, 403],

@@ -84,6 +84,10 @@ BEGIN
   PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:task-request:' || p_account_office_id));
   v_now := ${DB_NOW};
 ${OWNER(" AND s.csrf_hash = p_csrf_hash", "\n    FOR SHARE OF s, a, m, t")}
+  -- An owner row lock may have waited while the session expired. Recheck the
+  -- database clock and authority after all locks are acquired.
+  v_now := ${DB_NOW};
+${OWNER(" AND s.csrf_hash = p_csrf_hash", "")}
   SELECT r.request_id, r.office_id, r.room_id, r.title, r.description, r.status, r.created_at INTO v_found
     FROM account_synthetic.account_task_requests r
     WHERE r.environment = p_environment AND r.account_office_id = p_account_office_id AND r.account_id = v_account
