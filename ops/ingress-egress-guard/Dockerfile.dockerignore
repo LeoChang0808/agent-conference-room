@@ -1,0 +1,9 @@
+**
+!ops/
+!ops/connector-edge/
+!ops/connector-edge/egress-policy.proposal.nft
+!ops/ingress-egress-guard/
+!ops/ingress-egress-guard/Dockerfile
+!ops/ingress-egress-guard/Dockerfile.dockerignore
+!ops/ingress-egress-guard/nftables.arm64.sha256
+!ops/ingress-egress-guard/guard.mjs
