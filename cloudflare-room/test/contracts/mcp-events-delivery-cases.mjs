@@ -808,6 +808,16 @@ CASES.push(
     await h.put(subscriptionKey(id), legacy);
     assert.equal((await h.subscribe()).error.code, -32603, "a refresh over a legacy record fails closed");
     assert.deepEqual(await h.get(subscriptionKey(id)), legacy, "and leaves it as it was");
+    // After the verification cache expires, the refusal still comes first: no DNS lookup, no challenge, no cache write.
+    h.time.now += 600001; // Past the verification cache, within the subscription's lifetime.
+    const before = { lookups: h.lookups.length, challenges: posts(h.transport, "verify").length, cache: (await h.list("vfy:")).length };
+    await h.put(subscriptionKey(id), legacy);
+    for (const secret of [h.secret, "whsec_" + randomBytes(32).toString("base64")]) {
+      assert.equal((await h.subscribe({ secret })).error.code, -32603, "expired cache, old or new secret");
+    }
+    assert.deepEqual({ lookups: h.lookups.length, challenges: posts(h.transport, "verify").length, cache: (await h.list("vfy:")).length }, before,
+      "refused before any verification traffic or cache write");
+    assert.deepEqual(await h.get(subscriptionKey(id)), legacy);
     await h.commit("task-l1", "evt-office-l1");
     await h.worker().runOnce();
     assert.equal(eventsTo(h, "task-l1").length, 0);

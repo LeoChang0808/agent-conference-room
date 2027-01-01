@@ -332,6 +332,15 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     }
     const id = subscriptionId(owner, url, params.name, args);
 
+    // Before any DNS lookup, challenge or cache write: an existing record under this ID must be this owner's and open,
+    // in this URL mode, to exactly this URL. A legacy, foreign or tampered record is refused here, with nothing sent or
+    // stored; the same check runs again under the owner lock before the write.
+    const prior = await backend.transaction(tx => tx.get(subscriptionKey(id)));
+    if (prior !== null && prior !== undefined && (!object(prior) || prior.owner !== owner ||
+      openCallbackUrl(secretBox, callbackUrlMode, prior) !== url)) {
+      stats.refused++;
+      return rpcError(-32603, "Internal error");
+    }
     await live(); // Before anything is sent to the callback.
     // The cache key is a one-way hash that holds the exact secret (so the URL is never stored in it, in either mode):
     // a new or rotated secret is always verified before it is stored.
