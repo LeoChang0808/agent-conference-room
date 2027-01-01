@@ -133,10 +133,14 @@ test("the whole meeting through the gate operations and the signed link, strict 
     }
     const replay = await op(w, "grok", "meetingContribute", { requestId: REQUEST, phase: "revision", content: revision("grok") });
     assert.deepEqual([replay.replayed, replay.authorityStatus], [true, "current"], "an identical resend replays");
-    const decided = await op(w, "dot", "meetingDecide", DECISION);
+    // The signed link cannot make a fresh, undispatchable four-workstream decision immutable.
+    assert.equal(await code(op(w, "dot", "meetingDecide", DECISION)), "E_MEETING_PLAN_LIMIT");
+    assert.equal((await op(w, "dot", "meetingRead", { requestId: REQUEST })).phase, "awaiting_decision");
+    const corrected = { ...DECISION, workstreams: [DECISION.workstreams[0], ...DECISION.workstreams.slice(2)] };
+    const decided = await op(w, "dot", "meetingDecide", corrected);
     assert.equal(decided.authorityStatus, "current");
     assert.deepEqual(decided.decision.workstreams.map(item => [item.owner, item.verifier, item.delegate ?? null]),
-      [["claude", "grok", null], ["grok", "claude", null], ["dot", "claude", "codex"], ["dot", "grok", null]]);
+      [["claude", "grok", null], ["dot", "claude", "codex"], ["dot", "grok", null]]);
     assert.deepEqual(decided.decision.unresolved.find(item => item.seat === "grok").items, ["Grok still prefers option B"]);
     const read = await op(w, "grok", "meetingRead", { requestId: REQUEST });
     assert.equal(read.phase, "decided");

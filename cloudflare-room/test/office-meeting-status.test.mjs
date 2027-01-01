@@ -146,14 +146,27 @@ test("the decision is Dot's as chair, and v1 and v2 workstreams both show their 
   const r2 = room(), threads = r2.strict;
   await threads.open("b-dot", { requestId: OLD, agenda: "Plan the fictional launch" });
   for (const phase of ["proposal", "review", "revision"]) for (const seat of SEATS) await threads.contribute(BEARER[seat], { requestId: OLD, phase, content: CONTENT[phase](seat) });
-  await threads.decide("b-dot", { ...plan(OLD), workstreams: [ws("ws-1", "claude", "grok"), ws("ws-2", "dot", "claude", { delegate: "codex" }),
-    ws("ws-3", "dot", "grok", { delegate: "codex" }), ws("ws-4", "dot", "claude")] });
+  const historical = [ws("ws-1", "claude", "grok"), ws("ws-2", "dot", "claude", { delegate: "codex" }),
+    ws("ws-3", "dot", "grok", { delegate: "codex" }), ws("ws-4", "dot", "claude")];
+  await assert.rejects(threads.decide("b-dot", { ...plan(OLD), workstreams: historical }), { code: "E_MEETING_PLAN_LIMIT" });
+  assert.equal((await threads.read("b-dot", { requestId: OLD })).phase, "awaiting_decision");
+  await threads.decide("b-dot", { ...plan(OLD), workstreams: [historical[0], historical[1], historical[3]] });
+  const admitted = ownerMeetingStatus(await threads.read("b-dot", { requestId: OLD }));
+  assert.ok(checkOwnerMeetingStatus(admitted));
+  assert.equal(admitted.decision.workstreams.length, 3);
+  const shown = presentMeeting(admitted, { locale: "zh-TW" });
+  assert.deepEqual(shown.decision.workstreams.map(item => item.delegate), [undefined, "由 Dot 交給 Codex 實作（Codex 不是第四席，不投票）",
+    "Dot 自己的工作或協調，沒有交給 Codex 實作"]);
+  // The prior model could persist a four-workstream v2 decision. Seed that historical record explicitly,
+  // rather than admitting invalid new work, and verify the read-only UI still shows every workstream.
+  r2.data().get("meeting-thread:" + OLD).decision.workstreams = historical.map(({id,owner,title,acceptance,verifier,delegate}) =>
+    ({id,owner,title,acceptance,verifier,...(delegate === undefined ? {} : {delegate})}));
   const v2 = ownerMeetingStatus(await threads.read("b-dot", { requestId: OLD }));
   assert.ok(checkOwnerMeetingStatus(v2));
   assert.equal(v2.decision.workstreams.length, 4);
-  const shown = presentMeeting(v2, { locale: "zh-TW" });
-  assert.deepEqual(shown.decision.workstreams.map(item => item.delegate), [undefined, "由 Dot 交給 Codex 實作（Codex 不是第四席，不投票）",
-    "由 Dot 交給 Codex 實作（Codex 不是第四席，不投票）", "Dot 自己的工作或協調，沒有交給 Codex 實作"]);
+  assert.deepEqual(presentMeeting(v2, { locale: "zh-TW" }).decision.workstreams.map(item => item.delegate),
+    [undefined, "由 Dot 交給 Codex 實作（Codex 不是第四席，不投票）", "由 Dot 交給 Codex 實作（Codex 不是第四席，不投票）",
+      "Dot 自己的工作或協調，沒有交給 Codex 實作"]);
   for (const locale of ["en", "zh-TW"]) {
     const text = flat(presentMeeting(v2, { locale })).filter(line => !/online|在線/.test(line)).join("\n");
     assert.doesNotMatch(text, /\b(online|typing|agreed|consensus|unanimous)\b/i);
