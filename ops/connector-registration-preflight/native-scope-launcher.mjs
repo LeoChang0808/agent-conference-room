@@ -20,7 +20,7 @@ export const NATIVE_WRITER_IMAGE='sha256:85a9293a069756b5f8345349f8445e07c3e369c
 export const NATIVE_SCOPE_IMAGES=Object.freeze({
  holder:'sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298',
  connector:'sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa',
- relay:'sha256:ca37413ae73980943089ad627ca6f7868fb9a303fbfb2bba6223fb46926bca27',
+ relay:'sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759',
  writer:NATIVE_WRITER_IMAGE
 });
 const key='ai-office.synthetic',sha=x=>createHash('sha256').update(x).digest('hex');

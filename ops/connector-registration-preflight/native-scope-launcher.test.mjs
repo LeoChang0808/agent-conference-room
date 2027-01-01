@@ -11,7 +11,7 @@ function input(){
 }
 test('pure exact writer/connector assembly; watchdog plan has fixed scope and separate volumes',()=>{
  const i=input(),p=prepareNativeScope(i);
- assert.equal(p.native.name,i.label+'-lease');assert.equal(p.native.writerImage,NATIVE_WRITER_IMAGE);assert.equal(NATIVE_SCOPE_IMAGES.relay,'sha256:ca37413ae73980943089ad627ca6f7868fb9a303fbfb2bba6223fb46926bca27');assert.equal(NATIVE_SCOPE_IMAGES.connector,'sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa');
+ assert.equal(p.native.name,i.label+'-lease');assert.equal(p.native.writerImage,NATIVE_WRITER_IMAGE);assert.equal(NATIVE_SCOPE_IMAGES.relay,'sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759');assert.equal(NATIVE_SCOPE_IMAGES.connector,'sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa');
  assert.equal(p.native.createWriterArgs[p.native.createWriterArgs.indexOf('--network')+1],'none');
  assert.equal(p.native.createWriterArgs.filter(v=>v==='--mount').length,1);
  assert.ok(!p.native.createWriterArgs.join(' ').includes('fictional-marker'));
