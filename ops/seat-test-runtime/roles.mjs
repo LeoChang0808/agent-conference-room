@@ -3,7 +3,6 @@
 // operator's init has run on its volumes.
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createSeatCheckpoint } from "../../cloudflare-room/src/office-room-seat-authority.mjs";
@@ -11,7 +10,7 @@ import { createCoreSeatGateHandler, createCoreSeatGateNodeListener } from "../..
 import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-seat-gate-client.mjs";
 import { createServiceIdentity } from "../../cloudflare-room/src/office-core-service-identity.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { killSwitchAt, ownerDirectory, readConfig, readOwnerFile } from "./files.mjs";
+import { killSwitchAt, markReady, ownerDirectory, readConfig, readOwnerFile } from "./files.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
 import { startCluster } from "./pg-cluster.mjs";
 import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_HOST, DB_USER, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
@@ -39,7 +38,7 @@ export async function runPostgres({ signal, say, paths, bin = "/usr/lib/postgres
   Pool ??= (await import("pg")).default.Pool;
   await ownerDirectory(paths.run);
   const server = await startCluster({ bin, pgData: paths.pgData, socketDir: paths.run, listen, Pool, signal });
-  await writeFile(paths.ready("postgres"), "ready\n");
+  await markReady(paths.run, paths.ready("postgres"));
   say("seat_runtime_postgres_ready");
   await Promise.race([untilAborted(signal), server.exited]);
   return server.stop();
@@ -77,7 +76,7 @@ export function buildGateway({ paths, enabled, now = Date.now, log = () => {} })
 export async function runCore({ signal, say, paths }) {
   const core = await startCore({ paths });
   try {
-    await writeFile(paths.ready("core"), "ready\n");
+    await markReady(paths.run, paths.ready("core"));
     say("seat_runtime_core_ready");
     await untilAborted(signal);
   } finally {
@@ -93,7 +92,7 @@ export async function runGateway({ signal, say, paths, env = process.env }) {
   // The alias exists on the edge network only; the gateway listens nowhere else.
   const { address } = await lookup(GATEWAY.alias, { family: 4 });
   await new Promise((resolve, reject) => server.once("error", reject).listen(GATEWAY.port, address, resolve));
-  await writeFile(paths.ready("gateway"), "ready\n");
+  await markReady(paths.run, paths.ready("gateway"));
   say(enabled ? "seat_runtime_gateway_ready" : "seat_runtime_gateway_ready_disabled");
   try {
     await untilAborted(signal);

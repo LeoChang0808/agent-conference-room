@@ -9,8 +9,8 @@
 | `postgres` | `db` | PostgreSQL 17.12（固定 digest），資料在 `pgdata` volume。只有 `seat_test` 一個使用者；網路連線只接受 `db` 網段並要 scram 密碼。 |
 | `core` | `db` | 讀設定、資料庫密碼和 link 金鑰，在 `/link/core.sock`（Unix socket，0600）提供 package A 的內部 seat gate。不在任何 gateway 碰得到的網路上。 |
 | `mcp-gateway` | `edge`（別名 `mcp-edge`） | P2 gateway，只在 `edge` 網路的 `mcp-edge:8080` 聽；經 socket 問 core。`AI_OFFICE_GATEWAY_ENABLED` 預設 `"false"`，這時每個請求都 503。 |
-| `operator` | `db` | 只在 `operator` profile，`run --rm` 一次一個指令：init、kill switch、發／撤席位、reconcile、reset-all。 |
-| `probe` | `edge` | 只給測試用（`probe` profile），從 stdin 收 fixture bearer，經 gateway 跑固定檢查。 |
+| `operator` | `db` | 只在 `operator` profile，`run --rm` 一次一個指令：init、kill switch、發／撤席位、reconcile、reset-all。Docker logging 關閉（`driver: none`）。 |
+| `probe` | `edge` | 只給測試用（`probe` profile），從 stdin 收 fixture bearer，經 gateway 跑固定檢查。Docker logging 關閉。 |
 
 兩個網路都是 `internal: true`。core 和 gateway 沒有共用網路，之間只有 `link` 這個記憶體型 volume 裡的 Unix socket。所有容器以 UID 999、唯讀根檔案系統、`cap_drop: ALL`、`no-new-privileges`、`restart: "no"` 執行，沒有 `ports`、`expose`、`env_file`。
 
@@ -29,7 +29,11 @@
 | `control` | operator | core、gateway（唯讀） | kill switch：有 `kill` 檔就停，讀不到目錄也當作停。init 時就打開。 |
 | `link` | core | gateway | 記憶體型（`size=1m,uid=999,gid=999,mode=0700`），只放 socket。 |
 
-映像在 `USER 999` 前先建好 `/state`、`/secrets/db`、`/secrets/link`、`/control`、`/link`（999 擁有、0700），所以新的 named volume 一開始就是 owner-only。祕密檔只寫一次（`wx`、0600、fsync），讀的時候檢查是一般檔案、權限沒開給別人、擁有者是自己、只有一個連結。資料庫、checkpoint、設定和祕密檔裡都沒有原始 bearer，只有 digest。
+映像在 `USER 999` 前先建好 `/state`、`/secrets/db`、`/secrets/link`、`/control`、`/link`、`/backup/from`、`/backup/to`（999 擁有、0700），所以新的 named volume 一開始就是 owner-only。祕密檔只寫一次（`wx`、0600、fsync）；讀的時候用 `O_NOFOLLOW` 開檔，最後一段是連結就直接拒絕（同一個擁有者的連結也不跟），再檢查是一般檔案、權限沒開給別人、擁有者是自己、只有一個連結。
+
+`/tmp` 是 root 擁有的 1777 tmpfs，不能直接當工作目錄。各角色在裡面用自己的 UID 建 `/tmp/seat-run`（0700），PostgreSQL 的本機 socket、init 時的暫存密碼檔和 health check 的 ready 標記都在這裡；`ready <role>` 除了標記存在，也檢查這個目錄和標記是 owner-only、不是連結。
+
+資料目錄 `/var/lib/postgresql/data` 在映像裡是 999 擁有的 1777。init 只在它是空的時候，由擁有者自己改成 0700 再跑 initdb；之後每次啟動都要求它是自己擁有、不是連結、權限剛好 0700，不然 `E_STATE_UNSAFE`，不會啟動。資料庫、checkpoint、設定和祕密檔裡都沒有原始 bearer，只有 digest。
 
 ## 操作（在主機上）
 
@@ -41,19 +45,25 @@ node ops/seat-test-runtime/ops.mjs stop
 node ops/seat-test-runtime/ops.mjs restart
 node ops/seat-test-runtime/ops.mjs status
 node ops/seat-test-runtime/ops.mjs kill on|off|status
-node ops/seat-test-runtime/ops.mjs seat issue dot|claude|grok <1-24 小時>
+node ops/seat-test-runtime/ops.mjs seat issue dot|claude|grok <1-24 小時> --out <新檔案的絕對路徑>
 node ops/seat-test-runtime/ops.mjs seat revoke dot|claude|grok
 node ops/seat-test-runtime/ops.mjs reconcile
 node ops/seat-test-runtime/ops.mjs reset-all
 ```
 
-`--project <名>` 可以放在最前面換 compose 專案名（預設 `ai-office-seat-test`）。`ops.mjs` 每個指令只對應一個固定的 `docker compose` 參數組，不會 `down`、不會刪 volume、不會發布 port。`init` 印 `initialized <office> <room>; kill switch on; no seat issued`；第二次 init 回 `refused E_ALREADY_INITIALIZED`；房間名不是 `office-test-*`／`room-test-*` 回 `refused E_ROOM_INVALID`。`seat issue` 把 bearer 印一次到下指令那個人的終端機（`bearer aot_…`），`run --rm` 的容器結束就被移除。
+`--project <名>` 可以放在最前面換 compose 專案名（預設 `ai-office-seat-test`）。`ops.mjs` 每個指令只對應一個固定的 `docker compose` 參數組，不會 `down`、不會刪 volume、不會發布 port。`init` 印 `initialized <office> <room>; kill switch on; no seat issued`；第二次 init 回 `refused E_ALREADY_INITIALIZED`；房間名不是 `office-test-*`／`room-test-*` 回 `refused E_ROOM_INVALID`。`seat issue` 不把 bearer 印在任何地方：operator 容器的 Docker logging 關閉，`ops.mjs` 在記憶體裡讀它的輸出，把 bearer 只寫一次到 `--out` 指定的新檔（0600，用 `O_EXCL|O_NOFOLLOW` 建立）。檔案已存在、是連結，或所在目錄不是自己的、別人可寫，都在發席位之前就拒絕（`refused E_OUT_EXISTS`／`E_OUT_UNSAFE`）。終端機只看到到期時間和「bearer written once to …」。把 bearer 交給席位的 provider 之後，這個檔案由使用者自己處理。
 
 就算 `kill off`，gateway 也要另外把 `AI_OFFICE_GATEWAY_ENABLED` 設成 `"true"`（`compose.gateway-enabled.json` 這個 override）才會收請求；這一步留給之後使用者核准。gateway 只在內部 `edge` 網路，本包不做任何對外入口。
 
 ## 備份、還原與隔離
 
-- 備份：`stop` 之後複製 `pgdata`。checkpoint、祕密和 kill switch 不在備份裡。
+- 備份：`stop` 之後用映像的 `copy-data` 把 `pgdata` 複製到一個新的 volume（來源掛在 `/backup/from` 唯讀，目標掛在 `/backup/to`）。目標 volume 從映像的掛載點繼承 999 擁有、0700；它必須是空的。只複製自己擁有、owner-only 的目錄和一般檔案，遇到連結、FIFO 或權限開給別人的檔案就停（`E_STATE_UNSAFE`）；每個檔案和目錄都 fsync，結束時目標是 0700。沒有 root、沒有 chmod 別人的東西、沒有任意路徑參數。checkpoint、祕密和 kill switch 不在備份裡。
+
+```sh
+docker run --rm --network none --log-driver none --read-only --tmpfs /tmp:size=16m,mode=1777 --user 999:999 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  -v <專案>_pgdata:/backup/from:ro -v <新的備份 volume>:/backup/to ai-office-seat-test-runtime:local copy-data
+```
 - 還原比較舊的資料庫後，checkpoint 的 generation 比資料庫新，P1 gate 把每個席位擋下（全部 401，隔離）。
 - 解除隔離：`reset-all`，再重新 `seat issue` 三席。舊任務還讀得到，舊 bearer 仍然無效。
 
@@ -63,9 +73,9 @@ node ops/seat-test-runtime/ops.mjs reset-all
 node ops/seat-test-runtime/docker-recovery.mjs
 ```
 
-它用隨機專案名 `ai-office-ops-test-<8 hex>`，照順序 build、init、start、確認 gateway 關閉時全部 503、`kill off`、發三席、跑三席流程（各讀自己的、跨席 `E_FORBIDDEN`）、重開後還讀得到、停機備份 `pgdata` 到另一個測試 volume、撤 Grok、還原到第三個測試 volume、確認全部被擋、`reset-all`、重發、流程與舊任務都通過、kill on 時 503、off 後恢復。這個測試專案（也只有它）用 `compose.gateway-enabled.json` 開 gateway。bearer 只留在腳本記憶體，經 stdin 給 probe，不印出來。
+它用隨機專案名 `ai-office-ops-test-<8 hex>`，照順序 build、init、start、確認 gateway 關閉時全部 503、`kill off`、發三席、跑三席流程（各讀自己的、跨席 `E_FORBIDDEN`）、重開後還讀得到、停機備份 `pgdata` 到另一個測試 volume、撤 Grok、還原到第三個測試 volume、確認全部被擋、`reset-all`、重發、流程與舊任務都通過、kill on 時 503、off 後恢復。這個測試專案（也只有它）用 `compose.gateway-enabled.json` 開 gateway。它發的 bearer 只屬於這個用完即丟的 Test 房間：operator 和 probe 的 Docker logging 關閉，bearer 只留在腳本記憶體，經 stdin 給 probe，不印出來。任何一步失敗（或按 Ctrl-C）時，它會 `stop` 這個專案的服務（不是 `down`，不刪 volume），再 exit 1。
 
-預期 marker 依序是：`seat_runtime_test_project …`、`seat_runtime_init_ok`、`seat_runtime_three_seats_ok`、`seat_runtime_restart_ok`、`seat_runtime_restore_quarantined`、`seat_runtime_reset_reissue_ok`、`seat_runtime_kill_switch_ok`、`seat_runtime_docker_passed`。失敗時印 `seat_runtime_docker_failed …` 或 `seat_runtime_check_failed …`，exit 1。
+預期 marker 依序是：`seat_runtime_test_project …`、`seat_runtime_init_ok`、`seat_runtime_three_seats_ok`、`seat_runtime_restart_ok`、`seat_runtime_restore_quarantined`、`seat_runtime_reset_reissue_ok`、`seat_runtime_kill_switch_ok`、`seat_runtime_docker_passed`。失敗時印 `seat_runtime_docker_failed …` 或 `seat_runtime_check_failed …`，停掉服務，exit 1；備份步驟成功時會有 `copy-data` 自己的 `seat_runtime_copy_data_done`（被腳本讀取，不另外印）。
 
 腳本不刪任何東西，最後一行 `seat_runtime_test_volumes_kept` 列出它留下的測試 volume，清不清理由 Dot 決定。
 
@@ -76,7 +86,7 @@ node --test ops/seat-test-runtime/runtime.test.mjs
 ROOM_PG_BIN=/usr/lib/postgresql/<版本>/bin node --test ops/seat-test-runtime/runtime-pg.integration.mjs   # 非 root
 ```
 
-`runtime.test.mjs` 不需要 Docker：檢查 owner-only 檔案、kill switch 檔、socket 權限、`ops.mjs` 的參數組、compose 拓樸與 volume 掛載、Dockerfile 複製清單、恢復腳本不刪東西。`runtime-pg.integration.mjs` 在真的 PostgreSQL 上跑 init、發席、重開、備份還原隔離、reset-all、kill switch，但用 repo 的最小 PG client（socket trust），沒有走密碼 TCP 登入。
+`runtime.test.mjs` 不需要 Docker：檢查 owner-only 檔案（含同擁有者連結、FIFO）、kill switch 檔、socket 權限、`/tmp/seat-run` 與 ready 健康檢查、資料目錄權限、`copy-data`、`ops.mjs` 的參數組與 bearer 寫檔（只用假 bearer）、compose 拓樸、logging 關閉與 volume 掛載、Dockerfile 複製清單、恢復腳本失敗時 stop 而且不刪東西。`runtime-pg.integration.mjs` 在真的 PostgreSQL 上照映像的樣子（1777 的 `/tmp` 和資料掛載點）跑 init、發席、重開、用 `copy-data` 備份還原並隔離、reset-all、kill switch，但用 repo 的最小 PG client（socket trust），沒有走密碼 TCP 登入。
 
 ## 限制
 

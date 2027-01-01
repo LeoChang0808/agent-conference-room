@@ -15,8 +15,10 @@ export function layout(root = "/") {
     control: join(root, "control"),                  // volume control: the kill switch
     link: join(root, "link"),                        // volume link (memory): the core socket
     socket: join(root, "link/core.sock"),
-    run: join(root, "tmp"),
-    ready: role => join(root, "tmp", "ready-" + role),
+    run: join(root, "tmp/seat-run"),                 // owner-only, made by the runtime user inside the root-owned /tmp tmpfs
+    ready: role => join(root, "tmp/seat-run", "ready-" + role),
+    copyFrom: join(root, "backup/from"),             // copy-data: a stopped pgdata (or backup) volume, mounted read-only
+    copyTo: join(root, "backup/to"),                 // copy-data: a new volume; the image's 999-owned 0700 mount point seeds it
   });
 }
 

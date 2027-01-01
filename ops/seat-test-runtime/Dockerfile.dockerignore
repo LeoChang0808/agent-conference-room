@@ -15,6 +15,7 @@
 !cloudflare-room/src/office-room-storage-port.mjs
 !cloudflare-room/src/office-room-task-service.mjs
 !cloudflare-room/src/office-task-model.mjs
+!ops/seat-test-runtime/copy-data.mjs
 !ops/seat-test-runtime/files.mjs
 !ops/seat-test-runtime/layout.mjs
 !ops/seat-test-runtime/link.mjs

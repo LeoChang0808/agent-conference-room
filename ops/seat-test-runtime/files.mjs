@@ -3,7 +3,7 @@
 // running user. A secret is written once and read only when it is still a
 // small, regular, owner-only file owned by this user; nothing here prints one.
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, open, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -41,12 +41,17 @@ export async function writeOwnerFile(path, text) {
   }
 }
 
-/** Reads an owner-only regular file, without following a link, or throws E_SECRET_UNSAFE / E_SECRET_MISSING. */
+// O_NOFOLLOW makes the open itself refuse a link at the final path, atomically
+// (ELOOP), even one owned by this user; O_NONBLOCK keeps a planted FIFO from
+// blocking the open, and fstat then rejects anything that is not a regular file.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY;
+
+/** Reads an owner-only regular file, never following a link, or throws E_SECRET_UNSAFE / E_SECRET_MISSING. */
 export function readOwnerFile(path) {
   if (!absolute(path)) throw new TypeError("An absolute path is required");
   let fd;
   try {
-    fd = openSync(path, "r", 0o600);
+    fd = openSync(path, READ_FLAGS);
   } catch (error) {
     throw coded(error.code === "ENOENT" ? "E_SECRET_MISSING" : "E_SECRET_UNSAFE");
   }
@@ -59,11 +64,41 @@ export function readOwnerFile(path) {
     closeSync(fd);
   }
 }
-/** The same checks, and that the path itself is not a link. */
-export async function readOwnerFileStrict(path) {
-  const info = await lstat(path).catch(error => { throw coded(error.code === "ENOENT" ? "E_SECRET_MISSING" : "E_SECRET_UNSAFE"); });
-  if (info.isSymbolicLink()) throw coded("E_SECRET_UNSAFE");
-  return readOwnerFile(path);
+
+/**
+ * The PostgreSQL data directory: owned by this user, not a link, mode exactly
+ * 0700. A fresh volume (empty, for example the image's 1777 mount point) is
+ * made 0700 by its owner when `fresh` is set; anything else is E_STATE_UNSAFE.
+ */
+export async function dataDirectory(path, { fresh = false } = {}) {
+  if (!absolute(path)) throw new TypeError("An absolute data directory is required");
+  if (fresh) await mkdir(path, { recursive: true, mode: 0o700 });
+  const check = async () => {
+    const info = await lstat(path).catch(error => { throw coded(error.code === "ENOENT" ? "E_NOT_INITIALIZED" : "E_STATE_UNSAFE"); });
+    if (!info.isDirectory() || info.uid !== process.getuid()) throw coded("E_STATE_UNSAFE");
+    return info.mode & 0o7777;
+  };
+  if (fresh && await check() !== 0o700) await chmod(path, 0o700);
+  if (await check() !== 0o700) throw coded("E_STATE_UNSAFE");
+}
+
+/** Whether a role's run directory is owner-only and its ready marker is an owner-only regular file. */
+export function readyAt(runDir, readyPath) {
+  try {
+    const dir = lstatSync(runDir), file = lstatSync(readyPath);
+    return dir.isDirectory() && dir.uid === process.getuid() && (dir.mode & 0o077) === 0 &&
+      file.isFile() && file.uid === process.getuid() && (file.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Marks a role ready: the run directory is made or checked owner-only, the marker is 0600. */
+export async function markReady(runDir, readyPath) {
+  await ownerDirectory(runDir);
+  await rm(readyPath, { force: true });
+  const file = await open(readyPath, "wx", 0o600);
+  await file.close();
 }
 
 export const newPassword = () => randomBytes(24).toString("base64url");
@@ -80,7 +115,7 @@ export function checkRoom({ officeId, roomId }) {
 export async function readConfig(path) {
   let value;
   try {
-    value = JSON.parse(await readOwnerFileStrict(path));
+    value = JSON.parse(readOwnerFile(path));
   } catch (error) {
     throw coded(error.code === "E_SECRET_MISSING" ? "E_NOT_INITIALIZED" : "E_CONFIG_UNSAFE");
   }

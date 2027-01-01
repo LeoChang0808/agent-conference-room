@@ -1,7 +1,7 @@
 // Entry point of the operational Test runtime image. One role per container:
 // postgres, core, gateway, the one-off operator, the test-only probe, and
-// "ready <role>" for health checks. Nothing starts with no argument.
-import { existsSync } from "node:fs";
+// "ready <role>" for health checks, and "copy-data" for backups. Nothing starts with no argument.
+import { readyAt } from "./files.mjs";
 import { layout } from "./layout.mjs";
 
 const ROLES = ["postgres", "core", "gateway"];
@@ -10,7 +10,18 @@ const say = line => process.stdout.write(line + "\n");
 const [role, ...rest] = process.argv.slice(2);
 
 async function main() {
-  if (role === "ready" && rest.length === 1 && ROLES.includes(rest[0])) return existsSync(paths.ready(rest[0])) ? 0 : 1;
+  if (role === "ready" && rest.length === 1 && ROLES.includes(rest[0])) return readyAt(paths.run, paths.ready(rest[0])) ? 0 : 1;
+  if (role === "copy-data" && rest.length === 0) {
+    const { copyData } = await import("./copy-data.mjs");
+    try {
+      await copyData({ from: paths.copyFrom, to: paths.copyTo });
+      say("seat_runtime_copy_data_done");
+      return 0;
+    } catch (error) {
+      say(`seat_runtime_copy_data_failed ${typeof error?.code === "string" && /^E_[A-Z_]+$/.test(error.code) ? error.code : "E_COPY_FAILED"}`);
+      return 1;
+    }
+  }
   if (role === "operator") {
     const { runOperator } = await import("./operator.mjs");
     return runOperator(rest, { paths, stdout: process.stdout, stderr: process.stderr });
@@ -27,7 +38,7 @@ async function main() {
     }
   }
   if (!ROLES.includes(role) || rest.length) {
-    process.stderr.write("usage: postgres | core | gateway | operator <command> | probe <off|refused|flow|reads> [task] | ready <role>\n");
+    process.stderr.write("usage: postgres | core | gateway | operator <command> | probe <off|refused|flow|reads> [task] | ready <role> | copy-data\n");
     return 2;
   }
   const controller = new AbortController();

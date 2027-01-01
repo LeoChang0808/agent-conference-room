@@ -6,20 +6,18 @@
 // repository's minimal test client (local trust), so password logins over TCP
 // are not exercised; Docker and PostgreSQL 17 are Dot's run.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmod, lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import { layout, GATEWAY } from "./layout.mjs";
 import { runOperator } from "./operator.mjs";
 import { buildGateway, runPostgres, startCore } from "./roles.mjs";
 import { probe } from "./probe.mjs";
 import { socketQuery } from "./pg-cluster.mjs";
+import { copyData } from "./copy-data.mjs";
 import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 
-const run = promisify(execFile);
 const ROOM = ["--office", "office-test-ops", "--room", "room-test-ops"];
 const mode = async path => (await lstat(path)).mode & 0o777;
 
@@ -77,9 +75,16 @@ test("operational runtime: init, seats, restart, backup, restore quarantine, kil
   });
 
   await t.test("init makes owner-only state, engages the kill switch and issues no seat", async () => {
+    // As in the image: /tmp is a shared 1777 directory and the data mount point starts 1777.
+    await mkdir(join(root, "tmp"), { mode: 0o755 });
+    await chmod(join(root, "tmp"), 0o1777);
+    await mkdir(paths.pgData, { recursive: true });
+    await chmod(paths.pgData, 0o1777);
     assert.deepEqual(await operator("init", ...ROOM), { code: 0, out: "initialized office-test-ops room-test-ops; kill switch on; no seat issued\n", err: "" });
     for (const dir of [paths.state, join(root, "secrets/db"), join(root, "secrets/link"), paths.control]) assert.equal(await mode(dir), 0o700, dir);
     for (const file of [paths.config, paths.dbSecret, paths.linkSecret]) assert.equal(await mode(file), 0o600, file);
+    assert.equal(await mode(paths.pgData), 0o700);
+    assert.equal(await mode(paths.run), 0o700);
     await stat(paths.checkpoint);
     await stat(join(paths.control, "kill"));
     const again = await operator("init", ...ROOM);
@@ -117,12 +122,17 @@ test("operational runtime: init, seats, restart, backup, restore quarantine, kil
   await t.test("a restored older database is quarantined until reset-all and fresh seats", async () => {
     await stopAll();
     const backup = join(root, "backup");
-    await run("cp", ["-a", paths.pgData, backup]);
+    await mkdir(backup, { mode: 0o700 });
+    await copyData({ from: paths.pgData, to: backup });
+    assert.equal(await mode(backup), 0o700);
     await startAll();
     assert.equal((await operator("seat", "revoke", "grok")).code, 0);
     await stopAll();
     await rm(paths.pgData, { recursive: true });
-    await run("cp", ["-a", backup, paths.pgData]);
+    await mkdir(paths.pgData);
+    await chmod(paths.pgData, 0o1777);
+    await copyData({ from: backup, to: paths.pgData });
+    assert.equal(await mode(paths.pgData), 0o700);
     await startAll();
     await probe("refused", null, t.bearers, sender());
     const reset = await operator("reset-all");

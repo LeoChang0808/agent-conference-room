@@ -7,7 +7,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { isEmptyDirectory } from "./files.mjs";
+import { dataDirectory, isEmptyDirectory } from "./files.mjs";
 import { DATABASE, DB_USER } from "./layout.mjs";
 
 const run = promisify(execFile);
@@ -16,6 +16,7 @@ const coded = code => Object.assign(new Error(code), { code });
 
 export async function initCluster({ bin, pgData, runDir, password }) {
   if (!await isEmptyDirectory(pgData)) throw coded("E_DATA_PRESENT");
+  await dataDirectory(pgData, { fresh: true });
   const pwfile = join(runDir, "initdb-" + process.pid);
   await writeFile(pwfile, password, { mode: 0o600, flag: "wx" });
   try {
@@ -24,6 +25,7 @@ export async function initCluster({ bin, pgData, runDir, password }) {
   } finally {
     await rm(pwfile, { force: true });
   }
+  await dataDirectory(pgData);
   await writeFile(join(pgData, "pg_hba.conf"), `local all ${DB_USER} trust\nhost ${DATABASE} ${DB_USER} samenet scram-sha-256\n`,
     { mode: 0o600 });
 }
@@ -31,6 +33,7 @@ export async function initCluster({ bin, pgData, runDir, password }) {
 /** Starts the server; resolves once a socket connection works. Returns { exited, stop }. */
 export async function startCluster({ bin, pgData, socketDir, listen, Pool, signal, waitMs = 60000 }) {
   if (await isEmptyDirectory(pgData)) throw coded("E_NOT_INITIALIZED");
+  await dataDirectory(pgData);
   const server = spawn(join(bin, "postgres"), ["-D", pgData, "-k", socketDir, "-p", "5432", "-c", "listen_addresses=" + listen,
     "-c", "password_encryption=scram-sha-256", "-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on"],
   { stdio: ["ignore", "ignore", "ignore"] });

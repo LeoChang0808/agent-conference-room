@@ -202,7 +202,10 @@
         "/usr/local/bin/node",
         "/runner/ops/seat-test-runtime/role.mjs",
         "operator"
-      ]
+      ],
+      "logging": {
+        "driver": "none"
+      }
     },
     "probe": {
       "init": true,
@@ -234,7 +237,10 @@
         "/usr/local/bin/node",
         "/runner/ops/seat-test-runtime/role.mjs",
         "probe"
-      ]
+      ],
+      "logging": {
+        "driver": "none"
+      }
     }
   },
   "networks": {

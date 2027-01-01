@@ -4,15 +4,20 @@
 // the Docker copy graph and the recovery script's "remove nothing" rule.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync,
+  writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkRoom, configText, killSwitchAt, newLinkKey, newPassword, ownerDirectory, readConfig, readOwnerFile,
-  readOwnerFileStrict, setKill, writeOwnerFile } from "./files.mjs";
+import { checkRoom, configText, dataDirectory, killSwitchAt, markReady, newLinkKey, newPassword, ownerDirectory, readConfig,
+  readOwnerFile, readyAt, setKill, writeOwnerFile } from "./files.mjs";
+import { copyData } from "./copy-data.mjs";
+import { layout } from "./layout.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
-import { composeArgs } from "./ops.mjs";
+import { composeArgs, runSteps } from "./ops.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -36,7 +41,13 @@ test("owner files are 0600 in 0700 directories, written once, and refused when u
   chmodSync(file, 0o600);
   const link = join(dir, "alias");
   symlinkSync(file, link);
-  assert.equal(await code(readOwnerFileStrict(link)), "E_SECRET_UNSAFE");
+  assert.equal(await code((async () => readOwnerFile(link))()), "E_SECRET_UNSAFE", "a same-owner link is never followed");
+  const fifo = join(dir, "fifo");
+  execFileSync("mkfifo", ["-m", "0600", fifo]);
+  assert.equal(await code((async () => readOwnerFile(fifo))()), "E_SECRET_UNSAFE", "a FIFO neither blocks nor passes");
+  const config = join(dir, "config-link.json");
+  symlinkSync(file, config);
+  assert.equal(await code(readConfig(config)), "E_CONFIG_UNSAFE");
   assert.equal(await code((async () => readOwnerFile(join(dir, "missing")))()), "E_SECRET_MISSING");
   const key = newLinkKey();
   assert.match(key.keyId, /^svc-seat-test-[0-9a-f]{8}$/);
@@ -100,10 +111,12 @@ test("the host operator maps each command to one fixed docker argv and nothing e
     [[...base, "--profile", "seat-test", "up", "-d", "--wait", "postgres", "core", "mcp-gateway"]]);
   assert.deepEqual(composeArgs(["--project", "ai-office-ops-test-1", "kill", "off"], { composeFile: file }),
     [["compose", "-f", file, "-p", "ai-office-ops-test-1", "--profile", "operator", "run", "--rm", "-T", "operator", "kill", "off"]]);
-  assert.deepEqual(composeArgs(["seat", "issue", "grok", "24"], { composeFile: file }),
-    [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "seat", "issue", "grok", "24"]]);
+  const issue = composeArgs(["seat", "issue", "grok", "24", "--out", "/home/o/grok"], { composeFile: file });
+  assert.deepEqual([...issue], [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "seat", "issue", "grok", "24"]]);
+  assert.equal(issue.out, "/home/o/grok");
   assert.equal(composeArgs(["restart"], { composeFile: file }).length, 2);
-  for (const bad of [[], ["down"], ["down", "-v"], ["start", "-v"], ["seat", "issue", "dot", "25"], ["seat", "issue", "eve", "1"],
+  for (const bad of [[], ["down"], ["down", "-v"], ["start", "-v"], ["seat", "issue", "dot", "25", "--out", "/o"], ["seat", "issue", "eve", "1", "--out", "/o"],
+    ["seat", "issue", "dot", "2"], ["seat", "issue", "dot", "2", "--out", "relative"],
     ["kill", "maybe"], ["init", "--office", "x"], ["--project", "Bad Name", "start"], ["--project"], ["exec", "core", "sh"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
   }
@@ -141,6 +154,7 @@ test("compose: no host ports, internal networks, gateway off by default, explici
   assert.deepEqual(nets("probe"), ["edge"]);
   assert.deepEqual(services.operator.profiles, ["operator"]);
   assert.deepEqual(services.probe.profiles, ["probe"]);
+  for (const name of ["operator", "probe"]) assert.deepEqual(services[name].logging, { driver: "none" }, name);
   const override = JSON.parse(readFileSync(join(here, "compose.gateway-enabled.json"), "utf8"));
   assert.deepEqual(override, { services: { "mcp-gateway": { environment: { AI_OFFICE_GATEWAY_ENABLED: "true" } } } });
 });
@@ -186,8 +200,8 @@ test("the Dockerfile copies and the dockerignore allows exactly the role import 
     "tests/portable-pg/package.json"].sort());
   const pinned = readFileSync(join(repo, "tests/portable-pg/Dockerfile"), "utf8");
   for (const image of dockerfile.match(/^FROM \S+/gm)) assert.ok(pinned.includes(image), image);
-  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/link \/control \/link/);
-  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/link \/control \/link/);
+  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/link \/control \/link \/backup\/from \/backup\/to \\\n/);
+  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/link \/control \/link \/backup\/from \/backup\/to\n/);
   assert.match(dockerfile, /^USER 999:999$/m);
 });
 
@@ -198,6 +212,157 @@ test("the recovery script uses a disposable project and removes nothing", () => 
     "process.env"]) {
     assert.equal(script.includes(word), false, word);
   }
-  assert.match(script, /"--network", "none"/);
+  assert.match(script, /"--network", "none", "--log-driver", "none"/);
+  assert.match(script, /"--user", "999:999"/);
+  assert.match(script, /:\/backup\/from:ro`, "-v", `\$\{project\}_\$\{to\}:\/backup\/to`, image, "copy-data"\]/);
+  assert.equal(script.includes('"--entrypoint"'), false);
+  assert.match(script, /\} catch \(error\) \{\n[^}]*stopAll\(\);\n\s*process\.exitCode = 1;/);
+  assert.match(script, /const stopAll = \(\) => docker\(\[\.\.\.compose\(\), "--profile", "seat-test", "stop", /);
   assert.match(script, /seat_runtime_test_volumes_kept/);
+});
+
+test("the run directory lives inside the shared /tmp and is made owner-only by the runtime user", async () => {
+  assert.equal(layout("/").run, "/tmp/seat-run");
+  assert.equal(dirname(layout("/").ready("core")), "/tmp/seat-run");
+  if (process.getuid() !== 0) {
+    // Dot's failure: the image's /tmp is root-owned 1777, so it can never be the run directory itself.
+    assert.equal(await code(ownerDirectory("/tmp")), "E_STATE_UNSAFE");
+    const run = `/tmp/seat-run-test-${process.pid}-${randomBytes(4).toString("hex")}`;
+    await ownerDirectory(run);
+    assert.equal(statSync(run).mode & 0o7777, 0o700);
+    assert.equal(statSync(run).uid, process.getuid());
+  }
+  const root = scratch();
+  const shared = join(root, "tmp");
+  mkdirSync(shared);
+  chmodSync(shared, 0o1777);
+  const paths = layout(root);
+  assert.equal(readyAt(paths.run, paths.ready("core")), false);
+  await markReady(paths.run, paths.ready("core"));
+  assert.equal(statSync(paths.run).mode & 0o777, 0o700);
+  assert.equal(statSync(paths.ready("core")).mode & 0o777, 0o600);
+  assert.equal(readyAt(paths.run, paths.ready("core")), true);
+  await markReady(paths.run, paths.ready("core"));
+  assert.equal(readyAt(paths.run, paths.ready("core")), true);
+  chmodSync(paths.run, 0o755);
+  assert.equal(readyAt(paths.run, paths.ready("core")), false, "a run directory open to others is not healthy");
+  chmodSync(paths.run, 0o700);
+  symlinkSync(paths.ready("core"), paths.ready("gateway"));
+  assert.equal(readyAt(paths.run, paths.ready("gateway")), false, "a linked marker is not healthy");
+});
+
+test("the data directory must be owner-only: a fresh 1777 mount point is fixed by its owner, anything else refused", async () => {
+  const root = scratch();
+  const data = join(root, "data");
+  assert.equal(await code(dataDirectory(data)), "E_NOT_INITIALIZED");
+  mkdirSync(data);
+  chmodSync(data, 0o1777);
+  assert.equal(await code(dataDirectory(data)), "E_STATE_UNSAFE");
+  await dataDirectory(data, { fresh: true });
+  assert.equal(statSync(data).mode & 0o7777, 0o700);
+  await dataDirectory(data);
+  chmodSync(data, 0o750);
+  assert.equal(await code(dataDirectory(data)), "E_STATE_UNSAFE");
+  chmodSync(data, 0o700);
+  const link = join(root, "data-link");
+  symlinkSync(data, link);
+  assert.equal(await code(dataDirectory(link)), "E_STATE_UNSAFE");
+  assert.equal(await code(dataDirectory(link, { fresh: true })), "E_STATE_UNSAFE");
+});
+
+function fakeCluster(root) {
+  const dir = join(root, "cluster");
+  mkdirSync(join(dir, "base/1"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(dir, "global"), { mode: 0o700 });
+  chmodSync(dir, 0o700);
+  writeFileSync(join(dir, "PG_VERSION"), "17\n", { mode: 0o600 });
+  writeFileSync(join(dir, "base/1/1259"), randomBytes(200000), { mode: 0o600 });
+  writeFileSync(join(dir, "global/pg_control"), randomBytes(8192), { mode: 0o600 });
+  return dir;
+}
+const freshTarget = root => {
+  const to = join(root, "to");
+  mkdirSync(to);
+  chmodSync(to, 0o1777);
+  return to;
+};
+
+test("copy-data copies a stopped data directory into a new volume, owner-only, and refuses anything else", async () => {
+  const root = scratch();
+  const from = fakeCluster(root);
+  const to = freshTarget(root);
+  assert.equal(await copyData({ from, to }), 3);
+  assert.equal(statSync(to).mode & 0o7777, 0o700);
+  for (const name of ["PG_VERSION", "base/1/1259", "global/pg_control"]) {
+    assert.deepEqual(readFileSync(join(to, name)), readFileSync(join(from, name)), name);
+    assert.equal(statSync(join(to, name)).mode & 0o777, 0o600, name);
+  }
+  for (const name of ["base", "base/1", "global"]) assert.equal(statSync(join(to, name)).mode & 0o777, 0o700, name);
+  assert.equal(await code(copyData({ from, to })), "E_DATA_PRESENT", "a target that is not empty is refused");
+
+  const linked = fakeCluster(scratch());
+  symlinkSync("/etc/hostname", join(linked, "base/escape"));
+  assert.equal(await code(copyData({ from: linked, to: freshTarget(scratch()) })), "E_STATE_UNSAFE", "a link in the source");
+  const special = fakeCluster(scratch());
+  execFileSync("mkfifo", ["-m", "0600", join(special, "global/pipe")]);
+  assert.equal(await code(copyData({ from: special, to: freshTarget(scratch()) })), "E_STATE_UNSAFE", "an owner-only FIFO");
+  const open = fakeCluster(scratch());
+  chmodSync(join(open, "global/pg_control"), 0o640);
+  assert.equal(await code(copyData({ from: open, to: freshTarget(scratch()) })), "E_STATE_UNSAFE", "a file open to others");
+  const loose = fakeCluster(scratch());
+  chmodSync(loose, 0o755);
+  assert.equal(await code(copyData({ from: loose, to: freshTarget(scratch()) })), "E_STATE_UNSAFE", "a source open to others");
+  const empty = join(scratch(), "empty");
+  mkdirSync(empty, { mode: 0o700 });
+  assert.equal(await code(copyData({ from: empty, to: freshTarget(scratch()) })), "E_NOT_INITIALIZED");
+});
+
+const FAKE = "aot_" + "F".repeat(43);
+const fakeSpawn = (stdout, status = 0) => {
+  const calls = [];
+  const spawn = (cmd, args, options) => { calls.push([cmd, args, options]); return { status, stdout }; };
+  return { spawn, calls };
+};
+const sink = () => { const text = []; return { write: chunk => text.push(chunk), text: () => text.join("") }; };
+
+test("seat issue writes a (fake) bearer once to a new owner-only file and never prints it", () => {
+  const dir = join(scratch(), "owner");
+  mkdirSync(dir, { mode: 0o700 });
+  const out = join(dir, "dot.bearer");
+  const steps = composeArgs(["seat", "issue", "dot", "2", "--out", out], { composeFile: "/c.json" });
+  const { spawn, calls } = fakeSpawn(`seat dot expires 2027-01-01T08:00:00.000Z\nbearer ${FAKE}\nThis bearer is shown once.\n`);
+  const stdout = sink(), stderr = sink();
+  assert.equal(runSteps(steps, { spawn, stdout, stderr }), 0);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][2].stdio, ["ignore", "pipe", "inherit"]);
+  assert.equal(readFileSync(out, "utf8"), FAKE + "\n");
+  assert.equal(lstatSync(out).mode & 0o777, 0o600);
+  assert.equal(stdout.text().includes("aot_"), false);
+  assert.match(stdout.text(), /seat dot expires/);
+  assert.match(stdout.text(), /bearer written once to /);
+
+  const again = fakeSpawn(`bearer ${FAKE}\n`);
+  assert.equal(runSteps(steps, { spawn: again.spawn, stdout: sink(), stderr: sink() }), 1);
+  assert.equal(again.calls.length, 0, "an existing file is refused before anything is issued");
+
+  const openDir = join(scratch(), "open");
+  mkdirSync(openDir);
+  chmodSync(openDir, 0o777);
+  const loose = fakeSpawn(`bearer ${FAKE}\n`);
+  const err = sink();
+  assert.equal(runSteps(composeArgs(["seat", "issue", "dot", "2", "--out", join(openDir, "b")], { composeFile: "/c.json" }),
+    { spawn: loose.spawn, stdout: sink(), stderr: err }), 1);
+  assert.equal(loose.calls.length, 0);
+  assert.equal(err.text(), "refused E_OUT_UNSAFE\n");
+
+  for (const [text, status] of [[`bearer ${FAKE}\nbearer ${FAKE}\n`, 0], [`bearer ${FAKE}\n`, 1], ["no bearer\n", 0]]) {
+    const target = join(dir, "case-" + randomBytes(3).toString("hex"));
+    const run = fakeSpawn(text, status);
+    const printed = sink();
+    assert.equal(runSteps(composeArgs(["seat", "issue", "dot", "2", "--out", target], { composeFile: "/c.json" }),
+      { spawn: run.spawn, stdout: printed, stderr: sink() }), 1);
+    assert.equal(existsSync(target), false);
+    assert.equal(printed.text().includes("aot_"), false);
+  }
+  assert.deepEqual(readdirSync(dir), ["dot.bearer"]);
 });
