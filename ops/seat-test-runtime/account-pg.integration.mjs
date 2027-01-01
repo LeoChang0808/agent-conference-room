@@ -8,7 +8,7 @@
 // node-postgres, as in runtime-pg.integration.mjs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,6 +20,10 @@ import { probe } from "./probe.mjs";
 import { startAccount } from "./account.mjs";
 import { readConfig } from "./files.mjs";
 import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
+// Test only: the minimal client has no SCRAM, so the two roles get socket trust here. In the
+// image they log in over the db network with their SCRAM passwords (ACCOUNT-DB-ROLES.md).
+const trustRolesOnSocket = pgData => appendFile(join(pgData, "pg_hba.conf"), "local office_seat_test seat_core,seat_account trust\n");
+
 
 const ROOM = ["--office", "office-test-acct", "--room", "room-test-acct"];
 const cookieOf = name => createHash("sha256").update("fake-local-cookie-" + name).digest("base64url");
@@ -75,6 +79,7 @@ test("operational runtime: the opt-in Account service shows the owner board from
   await mkdir(paths.pgData, { recursive: true });
   await chmod(paths.pgData, 0o1777);
   assert.equal((await operator("init", ...ROOM)).code, 0);
+  await trustRolesOnSocket(paths.pgData);
   const controller = new AbortController();
   const done = runPostgres({ signal: controller.signal, say: () => {}, paths, bin, Pool, listen: "" });
   for (let i = 0; i < 300; i++) {
@@ -132,6 +137,12 @@ test("operational runtime: the opt-in Account service shows the owner board from
       return { status: r.status, headers: r.headers, text: r.body ?? "" };
     };
     await probe("flow", "task-one", bearers, sender);
+    // Without its own role the service refuses; it never falls back to the superuser.
+    assert.equal((await startAccount({ paths, room, Pool, db, env: ON, listenPort: 0 }).catch(error => error)).code,
+      "E_ACCOUNT_ROLE_MISSING");
+    assert.deepEqual(await operator("account", "roles"),
+      { code: 0, out: "account role created; claims grants absent; password file written once, not shown\n", err: "" });
+    assert.equal((await stat(paths.dbAccountSecret)).mode & 0o777, 0o600);
     account = await startAccount({ paths, room, Pool, db, env: ON, listenPort: 0 });
     assert.equal(account.officePage, false, "No scene is mounted, so there is no Office page");
     assert.match(new URL(account.origin).hostname, /^127\.0\.0\.1$/);

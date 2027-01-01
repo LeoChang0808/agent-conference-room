@@ -10,9 +10,9 @@ COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
 FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS seat-test-runtime
-RUN mkdir -p /state /secrets/db /secrets/link /control /link /backup/from /backup/to \
- && chown 999:999 /state /secrets/db /secrets/link /control /link /backup/from /backup/to \
- && chmod 0700 /state /secrets/db /secrets/link /control /link /backup/from /backup/to
+RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to \
+ && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to \
+ && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
@@ -56,6 +56,7 @@ COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/
 COPY office_motion.js office_motion.js
 COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
+COPY ops/seat-test-runtime/db-roles.mjs ops/seat-test-runtime/db-roles.mjs
 COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
 COPY ops/seat-test-runtime/layout.mjs ops/seat-test-runtime/layout.mjs
 COPY ops/seat-test-runtime/link.mjs ops/seat-test-runtime/link.mjs

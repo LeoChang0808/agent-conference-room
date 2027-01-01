@@ -25,16 +25,22 @@
 |---|---|---|---|
 | `pgdata` | postgres、operator（init） | | 資料庫。備份只備這個。 |
 | `checkpoint` | operator | core（唯讀） | 設定、P1 checkpoint、operator lock。不在資料庫備份裡。 |
-| `db-secret` | operator（init） | core（唯讀） | 資料庫密碼，0600。 |
+| `db-secret` | operator（init） | 只有 operator | bootstrap superuser `seat_test` 的密碼，0600。 |
+| `db-core-secret` | operator（init 或 `roles migrate`） | core（唯讀） | core 自己的角色 `seat_core` 的密碼，0600。 |
+| `db-account-secret` | operator（`account roles`） | account（唯讀） | Account 服務角色 `seat_account` 的密碼，0600。 |
 | `link-secret` | operator（init） | core、gateway（唯讀） | service identity（keyId 與 32 bytes secret），0600。 |
 | `control` | operator | core、gateway（唯讀） | kill switch：有 `kill` 檔就停，讀不到目錄也當作停。init 時就打開。 |
 | `link` | core | gateway | 記憶體型（`size=1m,uid=999,gid=999,mode=0700`），只放 socket。 |
 
-映像在 `USER 999` 前先建好 `/state`、`/secrets/db`、`/secrets/link`、`/control`、`/link`、`/backup/from`、`/backup/to`（999 擁有、0700），所以新的 named volume 一開始就是 owner-only。祕密檔只寫一次（`wx`、0600、fsync）；讀的時候用 `O_NOFOLLOW` 開檔，最後一段是連結就直接拒絕（同一個擁有者的連結也不跟），再檢查是一般檔案、權限沒開給別人、擁有者是自己、只有一個連結。
+映像在 `USER 999` 前先建好 `/state`、`/secrets/db`、`/secrets/db-core`、`/secrets/db-account`、`/secrets/link`、`/control`、`/link`、`/backup/from`、`/backup/to`（999 擁有、0700），所以新的 named volume 一開始就是 owner-only。祕密檔只寫一次（`wx`、0600、fsync）；讀的時候用 `O_NOFOLLOW` 開檔，最後一段是連結就直接拒絕（同一個擁有者的連結也不跟），再檢查是一般檔案、權限沒開給別人、擁有者是自己、只有一個連結。
 
 `/tmp` 是 root 擁有的 1777 tmpfs，不能直接當工作目錄。各角色在裡面用自己的 UID 建 `/tmp/seat-run`（0700），PostgreSQL 的本機 socket、init 時的暫存密碼檔和 health check 的 ready 標記都在這裡；`ready <role>` 除了標記存在，也檢查這個目錄和標記是 owner-only、不是連結。
 
 資料目錄 `/var/lib/postgresql/data` 在映像裡是 999 擁有的 1777。init 只在它是空的時候，由擁有者自己改成 0700 再跑 initdb；之後每次啟動都要求它是自己擁有、不是連結、權限剛好 0700，不然 `E_STATE_UNSAFE`，不會啟動。資料庫、checkpoint、設定和祕密檔裡都沒有原始 bearer，只有 digest。
+
+## 資料庫角色
+
+core 不再用 bootstrap superuser：它以 `seat_core` 登入，只能讀寫 room 表；選用的 Account 服務以 `seat_account` 登入，只看得到已綁定房間的任務與事件投影。細節、遷移與限制見 [ACCOUNT-DB-ROLES.md](ACCOUNT-DB-ROLES.md)。**既有安裝**：更新後先跑一次 `roles migrate`，不然 core 會以 `E_CORE_ROLE_MISSING` 拒絕啟動。`stop`（與 `restart`）也會停掉選用的 Account 服務。
 
 ## 操作（在主機上）
 

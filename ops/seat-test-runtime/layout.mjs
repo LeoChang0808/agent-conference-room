@@ -10,7 +10,9 @@ export function layout(root = "/") {
     config: join(root, "state/config.json"),
     checkpoint: join(root, "state/checkpoint.json"),
     lock: join(root, "state/operator.lock"),
-    dbSecret: join(root, "secrets/db/password"),     // volume db-secret
+    dbSecret: join(root, "secrets/db/password"),     // volume db-secret: the bootstrap superuser, operator only
+    dbCoreSecret: join(root, "secrets/db-core/password"),       // volume db-core-secret: seat_core (core)
+    dbAccountSecret: join(root, "secrets/db-account/password"), // volume db-account-secret: seat_account (account)
     linkSecret: join(root, "secrets/link/key.json"), // volume link-secret
     control: join(root, "control"),                  // volume control: the kill switch
     link: join(root, "link"),                        // volume link (memory): the core socket
@@ -25,7 +27,9 @@ export function layout(root = "/") {
 }
 
 export const DATABASE = "office_seat_test";
-export const DB_USER = "seat_test";
+export const DB_USER = "seat_test";          // the bootstrap superuser: operator only (ACCOUNT-DB-ROLES.md)
+export const DB_CORE_USER = "seat_core";
+export const DB_ACCOUNT_USER = "seat_account";
 export const DB_HOST = Object.freeze({ host: "postgres", port: 5432 });
 export const LINK_HOST = "core.link";       // the Host the gateway sends over the socket; no network has this name
 export const GATEWAY = Object.freeze({ alias: "mcp-edge", port: 8080 });

@@ -23,7 +23,7 @@ import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-ac
 import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
-import { ACCOUNT_PORT, DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
+import { ACCOUNT_PORT, DATABASE, DB_ACCOUNT_USER, DB_HOST } from "./layout.mjs";
 
 const coded = code => Object.assign(new Error(code), { code });
 const SCHEMA = "ai-office.seat-test-account.v1";
@@ -133,7 +133,14 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
   const account = readAccountConfig(paths.accountConfig);
   const sceneSvg = readScene(paths.scene);
   Pool ??= (await import("pg")).default.Pool;
-  const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 4 });
+  // The service logs in as seat_account (account roles), never the bootstrap superuser.
+  let password;
+  try {
+    password = readOwnerFile(paths.dbAccountSecret);
+  } catch (error) {
+    throw coded(error.code === "E_SECRET_MISSING" ? "E_ACCOUNT_ROLE_MISSING" : error.code);
+  }
+  const pool = new Pool({ ...db, user: DB_ACCOUNT_USER, password, database: DATABASE, max: 4 });
   pool.on?.("error", () => {});
   try {
     const scope = { environment: "test", accountOfficeId: account.accountOfficeId, officeId: room.officeId, roomId: room.roomId };

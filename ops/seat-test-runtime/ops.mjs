@@ -7,7 +7,8 @@
 //   node ops/seat-test-runtime/ops.mjs [--project <name>] <command>
 //     build | init --office office-test-<n> --room room-test-<n> | start | stop | restart | status
 //     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
-//     account migrate | account bind --account-office <id> --account-room <id> | account start | account stop
+//     roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles
+//     account start | account stop
 //
 // The Account service (account.mjs) is its own profile. `account start` uses the
 // plain compose file, where AI_OFFICE_ACCOUNT_ENABLED is "false", so the service
@@ -43,7 +44,8 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json") } =
   switch (command) {
     case "build": return rest.length ? null : [[...base, "--profile", "seat-test", "build", "postgres"]];
     case "start": return rest.length ? null : [[...base, "--profile", "seat-test", "up", "-d", "--wait", ...SERVICES]];
-    case "stop": return rest.length ? null : [[...base, "--profile", "seat-test", "stop", ...SERVICES]];
+    // One stop also stops the optional Account service (compose stops it before postgres); never down or a volume removal.
+    case "stop": return rest.length ? null : [[...base, "--profile", "seat-test", "--profile", "account", "stop", ...SERVICES, "account"]];
     case "restart": return rest.length ? null : [...composeArgs([ "--project", project, "stop"], { composeFile }),
       ...composeArgs(["--project", project, "start"], { composeFile })];
     case "status": return rest.length ? null : [[...base, "--profile", "seat-test", "ps", "--all"]];
@@ -58,8 +60,10 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json") } =
       if (rest[0] === "revoke" && rest.length === 2 && ["dot", "claude", "grok"].includes(rest[1])) return operator(["seat", ...rest]);
       return null;
     case "reconcile": case "reset-all": return rest.length ? null : operator([command]);
+    case "roles": return rest.length === 1 && rest[0] === "migrate" ? operator(["roles", "migrate"]) : null;
     case "account":
       if (rest.length === 1 && rest[0] === "migrate") return operator(["account", "migrate"]);
+      if (rest.length === 1 && rest[0] === "roles") return operator(["account", "roles"]);
       if (rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
         ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4])) return operator(["account", ...rest]);
       if (rest.length === 1 && rest[0] === "start") return [[...base, "--profile", "account", "up", "-d", "--wait", "account"]];
@@ -142,7 +146,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!steps) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
       "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
-      "reconcile | reset-all | account migrate | account bind --account-office <id> --account-room <id> | account start | account stop\n");
+      "reconcile | reset-all | roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
+      "account start | account stop\n");
     process.exitCode = 2;
   } else {
     process.exitCode = runSteps(steps);

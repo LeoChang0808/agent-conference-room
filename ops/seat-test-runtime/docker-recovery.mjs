@@ -62,7 +62,7 @@ function copyVolume(from, to) {
 }
 const stopAll = () => docker([...compose(), "--profile", "seat-test", "stop", "postgres", "core", "mcp-gateway"], { check: false });
 const kept = () => say(`seat_runtime_test_volumes_kept ${project}_pgdata ${project}_pgbackup ${project}_pgrestore ${project}_checkpoint ` +
-  `${project}_db-secret ${project}_link-secret ${project}_control ${project}_link`);
+  `${project}_db-secret ${project}_db-core-secret ${project}_link-secret ${project}_control ${project}_link`);
 for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => { stopAll(); kept(); process.exit(130); });
 
 say("seat_runtime_test_project " + project);

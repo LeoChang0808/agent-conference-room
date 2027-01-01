@@ -42,6 +42,7 @@
 !office_motion.js
 !ops/seat-test-runtime/account.mjs
 !ops/seat-test-runtime/copy-data.mjs
+!ops/seat-test-runtime/db-roles.mjs
 !ops/seat-test-runtime/files.mjs
 !ops/seat-test-runtime/layout.mjs
 !ops/seat-test-runtime/link.mjs

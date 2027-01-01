@@ -122,6 +122,18 @@ test("the host operator maps each command to one fixed docker argv and nothing e
   // The plain compose file keeps the Account service disabled; this tool never applies the enable override.
   assert.deepEqual(composeArgs(["account", "start"], { composeFile: file }), [[...base, "--profile", "account", "up", "-d", "--wait", "account"]]);
   assert.deepEqual(composeArgs(["account", "stop"], { composeFile: file }), [[...base, "--profile", "account", "stop", "account"]]);
+  // One stop also stops the optional Account service; restart starts only the runtime again.
+  assert.deepEqual(composeArgs(["stop"], { composeFile: file }),
+    [[...base, "--profile", "seat-test", "--profile", "account", "stop", "postgres", "core", "mcp-gateway", "account"]]);
+  assert.deepEqual(composeArgs(["restart"], { composeFile: file })[1],
+    [...base, "--profile", "seat-test", "up", "-d", "--wait", "postgres", "core", "mcp-gateway"]);
+  assert.deepEqual(composeArgs(["roles", "migrate"], { composeFile: file }),
+    [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "roles", "migrate"]]);
+  assert.deepEqual(composeArgs(["account", "roles"], { composeFile: file }),
+    [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "account", "roles"]]);
+  for (const bad of [["roles"], ["roles", "drop"], ["roles", "migrate", "x"], ["account", "roles", "x"]]) {
+    assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
+  }
   for (const bad of [["account"], ["account", "enable"], ["account", "bind", "--account-office", "office-acct-a"],
     ["account", "bind", "--account-office", "-x", "--account-room", "room-acct-a"], ["account", "start", "-f"], ["account", "session"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
@@ -183,14 +195,17 @@ test("compose: each secret boundary is its own volume, mounted read-only where o
     return [source, `${target}:${mode}`];
   }));
   assert.deepEqual(mounts("postgres"), { pgdata: "/var/lib/postgresql/data:rw" });
-  assert.deepEqual(mounts("core"), { checkpoint: "/state:ro", "db-secret": "/secrets/db:ro", "link-secret": "/secrets/link:ro",
+  assert.deepEqual(mounts("core"), { checkpoint: "/state:ro", "db-core-secret": "/secrets/db-core:ro", "link-secret": "/secrets/link:ro",
     control: "/control:ro", link: "/link:rw" });
   assert.deepEqual(mounts("mcp-gateway"), { "link-secret": "/secrets/link:ro", control: "/control:ro", link: "/link:rw" });
   assert.deepEqual(mounts("operator"), { pgdata: "/var/lib/postgresql/data:rw", checkpoint: "/state:rw",
-    "db-secret": "/secrets/db:rw", "link-secret": "/secrets/link:rw", control: "/control:rw" });
+    "db-secret": "/secrets/db:rw", "db-core-secret": "/secrets/db-core:rw", "db-account-secret": "/secrets/db-account:rw",
+    "link-secret": "/secrets/link:rw", control: "/control:rw" });
   assert.deepEqual(mounts("probe"), {});
-  assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-secret": "/secrets/db:ro" });
-  for (const name of ["pgdata", "checkpoint", "db-secret", "link-secret", "control"]) {
+  assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-account-secret": "/secrets/db-account:ro" });
+  // The bootstrap superuser's password is mounted in the operator only.
+  for (const name of Object.keys(services)) assert.equal("db-secret" in mounts(name), name === "operator", name);
+  for (const name of ["pgdata", "checkpoint", "db-secret", "db-core-secret", "db-account-secret", "link-secret", "control"]) {
     assert.equal(compose.volumes[name].driver_opts, undefined, name);
   }
   assert.equal(compose.volumes.link.driver_opts.type, "tmpfs");
@@ -219,8 +234,8 @@ test("the Dockerfile copies and the dockerignore allows exactly the role import 
     "tests/portable-pg/package.json"].sort());
   const pinned = readFileSync(join(repo, "tests/portable-pg/Dockerfile"), "utf8");
   for (const image of dockerfile.match(/^FROM \S+/gm)) assert.ok(pinned.includes(image), image);
-  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/link \/control \/link \/backup\/from \/backup\/to \\\n/);
-  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/link \/control \/link \/backup\/from \/backup\/to\n/);
+  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \\\n/);
+  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to\n/);
   assert.match(dockerfile, /^USER 999:999$/m);
 });
 

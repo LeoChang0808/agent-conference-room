@@ -71,7 +71,7 @@
       ],
       "volumes": [
         "checkpoint:/state:ro",
-        "db-secret:/secrets/db:ro",
+        "db-core-secret:/secrets/db-core:ro",
         "link-secret:/secrets/link:ro",
         "control:/control:ro",
         "link:/link"
@@ -188,6 +188,8 @@
         "pgdata:/var/lib/postgresql/data",
         "checkpoint:/state",
         "db-secret:/secrets/db",
+        "db-core-secret:/secrets/db-core",
+        "db-account-secret:/secrets/db-account",
         "link-secret:/secrets/link",
         "control:/control"
       ],
@@ -265,7 +267,7 @@
       ],
       "volumes": [
         "checkpoint:/state:ro",
-        "db-secret:/secrets/db:ro"
+        "db-account-secret:/secrets/db-account:ro"
       ],
       "tmpfs": [
         "/tmp:size=16m,mode=1777"
@@ -310,6 +312,8 @@
     "pgdata": {},
     "checkpoint": {},
     "db-secret": {},
+    "db-core-secret": {},
+    "db-account-secret": {},
     "link-secret": {},
     "control": {},
     "link": {

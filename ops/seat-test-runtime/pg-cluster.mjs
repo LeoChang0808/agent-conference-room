@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { dataDirectory, isEmptyDirectory } from "./files.mjs";
-import { DATABASE, DB_USER } from "./layout.mjs";
+import { DATABASE, DB_ACCOUNT_USER, DB_CORE_USER, DB_USER } from "./layout.mjs";
 
 const run = promisify(execFile);
 const ENV = { PATH: "/usr/bin:/bin", LANG: "C" };
@@ -26,7 +26,7 @@ export async function initCluster({ bin, pgData, runDir, password }) {
     await rm(pwfile, { force: true });
   }
   await dataDirectory(pgData);
-  await writeFile(join(pgData, "pg_hba.conf"), `local all ${DB_USER} trust\nhost ${DATABASE} ${DB_USER} samenet scram-sha-256\n`,
+  await writeFile(join(pgData, "pg_hba.conf"), `local all ${DB_USER} trust\nhost ${DATABASE} ${DB_USER},${DB_CORE_USER},${DB_ACCOUNT_USER} samenet scram-sha-256\n`,
     { mode: 0o600 });
 }
 

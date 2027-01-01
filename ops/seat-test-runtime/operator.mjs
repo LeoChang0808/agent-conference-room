@@ -9,6 +9,12 @@
 //   seat issue <dot|claude|grok> <hours 1-24> | seat revoke <seat> | reconcile | reset-all
 //       The seat operator of the real-seat Test authority, with the running
 //       database. issue prints the bearer once; nothing stores it.
+//   roles migrate
+//       The runtime core's own database role seat_core (db-roles.mjs), its password
+//       file (written once) and the pg_hba line, for an install made before it;
+//       init makes them for a new install. Core refuses to start without it.
+//   account roles
+//       The optional Account service's role seat_account, after account migrate.
 //   account migrate | account bind --account-office <id> --account-room <id>
 //       The opt-in Account service's explicit steps (account.mjs), with the
 //       running database. Neither creates an account, membership, session or grant.
@@ -23,10 +29,23 @@ import { checkRoom, configText, killSwitchAt, newLinkKey, newPassword, ownerDire
   writeOwnerFile } from "./files.mjs";
 import { initCluster, socketQuery, startCluster } from "./pg-cluster.mjs";
 import { DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
+import { ACCOUNT_ROLE, CORE_ROLE, migrateRole, updateHba } from "./db-roles.mjs";
+
+/** A role's password file: read it, or write a new one once. */
+async function rolePassword(path) {
+  try {
+    return readOwnerFile(path);
+  } catch (error) {
+    if (error.code !== "E_SECRET_MISSING") throw error;
+  }
+  const password = newPassword();
+  await writeOwnerFile(path, password);
+  return password;
+}
 
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
-  "account migrate | account bind --account-office <id> --account-room <id>";
+  "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
 
@@ -34,12 +53,16 @@ async function init(room, { paths, bin, Pool, out }) {
   checkRoom(room);
   if (await exists(paths.config)) throw coded("E_ALREADY_INITIALIZED");
   // Anything left from an interrupted init means these volumes are not fresh.
-  for (const path of [paths.checkpoint, paths.dbSecret, paths.linkSecret]) if (await exists(path)) throw coded("E_PARTIAL_INIT");
+  for (const path of [paths.checkpoint, paths.dbSecret, paths.dbCoreSecret, paths.linkSecret]) {
+    if (await exists(path)) throw coded("E_PARTIAL_INIT");
+  }
   await ownerDirectory(paths.state);
   await setKill(paths.control, true);
   const password = newPassword();
   await writeOwnerFile(paths.dbSecret, password);
   await writeOwnerFile(paths.linkSecret, JSON.stringify(newLinkKey()));
+  const corePassword = newPassword();
+  await writeOwnerFile(paths.dbCoreSecret, corePassword);
   await ownerDirectory(paths.run);
   await initCluster({ bin, pgData: paths.pgData, runDir: paths.run, password });
   const server = await startCluster({ bin, pgData: paths.pgData, socketDir: paths.run, listen: "", Pool });
@@ -53,6 +76,7 @@ async function init(room, { paths, bin, Pool, out }) {
     pool.on?.("error", () => {});
     try {
       await seatOperator(room, { paths, pool }).init();
+      await migrateRole({ pool, role: CORE_ROLE, password: corePassword });
     } finally {
       await pool.end();
     }
@@ -87,6 +111,28 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
       if (rest[0] !== "status") await setKill(paths.control, rest[0] === "on");
       out("kill switch " + (killSwitchAt(paths.control)() ? "on" : "off"));
       return 0;
+    }
+    if (command === "roles" || (command === "account" && rest.length === 1 && rest[0] === "roles")) {
+      if (command === "roles" && (rest.length !== 1 || rest[0] !== "migrate")) return usage();
+      await readConfig(paths.config);
+      Pool ??= (await import("pg")).default.Pool;
+      const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
+      pool.on?.("error", () => {});
+      try {
+        if (command === "roles") {
+          const core = await migrateRole({ pool, role: CORE_ROLE, password: await rolePassword(paths.dbCoreSecret) });
+          const hba = updateHba(paths.pgData);
+          const client = await pool.connect();
+          try { await client.query("SELECT pg_catalog.pg_reload_conf()"); } finally { client.release(); }
+          out(`core role ${core.status}; pg_hba ${hba}; password file written once, not shown`);
+        } else {
+          const account = await migrateRole({ pool, role: ACCOUNT_ROLE, password: await rolePassword(paths.dbAccountSecret) });
+          out(`account role ${account.status}; claims grants ${account.claims}; password file written once, not shown`);
+        }
+        return 0;
+      } finally {
+        await pool.end();
+      }
     }
     if (command === "account") {
       const migrate = rest.length === 1 && rest[0] === "migrate";

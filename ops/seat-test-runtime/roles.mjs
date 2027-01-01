@@ -13,7 +13,7 @@ import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudfl
 import { killSwitchAt, markReady, ownerDirectory, readConfig, readOwnerFile } from "./files.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
 import { startCluster } from "./pg-cluster.mjs";
-import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_HOST, DB_USER, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
+import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_CORE_USER, DB_HOST, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
 
 /** Resolves after ms, or at once when the signal aborts; never rejects. */
 export const sleep = (ms, signal) => new Promise(resolve => {
@@ -48,7 +48,14 @@ export async function runPostgres({ signal, say, paths, bin = "/usr/lib/postgres
 export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log = () => {} }) {
   const room = await readConfig(paths.config);
   Pool ??= (await import("pg")).default.Pool;
-  const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 8 });
+  // Core logs in as seat_core, never the bootstrap superuser; without its password file it refuses.
+  let password;
+  try {
+    password = readOwnerFile(paths.dbCoreSecret);
+  } catch (error) {
+    throw Object.assign(new Error("E_CORE_ROLE_MISSING"), { code: error.code === "E_SECRET_MISSING" ? "E_CORE_ROLE_MISSING" : error.code });
+  }
+  const pool = new Pool({ ...db, user: DB_CORE_USER, password, database: DATABASE, max: 8 });
   pool.on?.("error", () => {});
   try {
     const handler = createCoreSeatGateHandler({ enabled: true, killSwitch: killSwitchAt(paths.control),

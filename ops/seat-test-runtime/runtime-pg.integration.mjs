@@ -6,7 +6,7 @@
 // repository's minimal test client (local trust), so password logins over TCP
 // are not exercised; Docker and PostgreSQL 17 are Dot's run.
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,6 +17,9 @@ import { probe } from "./probe.mjs";
 import { socketQuery } from "./pg-cluster.mjs";
 import { copyData } from "./copy-data.mjs";
 import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
+// Test only: the minimal client has no SCRAM, so the core role gets socket trust here. In the
+// image it logs in over the db network with its SCRAM password (ACCOUNT-DB-ROLES.md).
+const trustRolesOnSocket = pgData => appendFile(join(pgData, "pg_hba.conf"), "local office_seat_test seat_core,seat_account trust\n");
 
 const ROOM = ["--office", "office-test-ops", "--room", "room-test-ops"];
 const mode = async path => (await lstat(path)).mode & 0o777;
@@ -81,6 +84,8 @@ test("operational runtime: init, seats, restart, backup, restore quarantine, kil
     await mkdir(paths.pgData, { recursive: true });
     await chmod(paths.pgData, 0o1777);
     assert.deepEqual(await operator("init", ...ROOM), { code: 0, out: "initialized office-test-ops room-test-ops; kill switch on; no seat issued\n", err: "" });
+    assert.equal(await mode(paths.dbCoreSecret), 0o600);
+    await trustRolesOnSocket(paths.pgData);
     for (const dir of [paths.state, join(root, "secrets/db"), join(root, "secrets/link"), paths.control]) assert.equal(await mode(dir), 0o700, dir);
     for (const file of [paths.config, paths.dbSecret, paths.linkSecret]) assert.equal(await mode(file), 0o600, file);
     assert.equal(await mode(paths.pgData), 0o700);
@@ -155,9 +160,13 @@ test("operational runtime: init, seats, restart, backup, restore quarantine, kil
   await t.test("unsafe secrets and a taken socket path stop core from starting", async () => {
     await core.close();
     core = null;
-    await chmod(paths.dbSecret, 0o640);
+    await chmod(paths.dbCoreSecret, 0o640);
     await assert.rejects(startCore({ paths, Pool, db }), { code: "E_SECRET_UNSAFE" });
-    await chmod(paths.dbSecret, 0o600);
+    await chmod(paths.dbCoreSecret, 0o600);
+    // Without its own role's password file core refuses; it never falls back to the superuser.
+    await rename(paths.dbCoreSecret, paths.dbCoreSecret + ".aside");
+    await assert.rejects(startCore({ paths, Pool, db }), { code: "E_CORE_ROLE_MISSING" });
+    await rename(paths.dbCoreSecret + ".aside", paths.dbCoreSecret);
     await rm(paths.socket, { force: true });
     await writeFile(paths.socket, "not a socket");
     await assert.rejects(startCore({ paths, Pool, db }), { code: "E_SOCKET_PATH_TAKEN" });
@@ -174,6 +183,11 @@ test("operational runtime: init, seats, restart, backup, restore quarantine, kil
       assert.equal(result.out, "");
     }
     assert.equal((await operator("seat", "issue", "dot", "25")).code, 2);
+    for (const args of [["roles"], ["roles", "drop"], ["account", "roles", "x"]]) assert.equal((await operator(...args)).code, 2, args.join(" "));
+    // An existing install made before the core role: roles migrate creates nothing new twice and reports the pg_hba state.
+    const again = await operator("roles", "migrate");
+    assert.equal(again.code, 1, "the test's extra socket line makes pg_hba unexpected, so it is refused");
+    assert.equal(again.err, "refused E_HBA_UNEXPECTED\n");
     const secret = (await readFile(paths.dbSecret, "utf8")).trim();
     assert.ok(!(await readdir(root)).includes(secret));
   });
