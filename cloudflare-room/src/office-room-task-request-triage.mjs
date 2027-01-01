@@ -139,15 +139,32 @@ BEGIN
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
+  -- Only the decisions on the 21 requests the owner's list reads (the 20 shown and one to tell there are more).
   RETURN (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('requestId', d.request_id, 'status', d.decision,
+      'taskIds', d.task_ids, 'decidedAt', d.decided_at) ORDER BY r.created_at DESC, r.request_id), '[]'::json)::text
+    FROM (SELECT x.request_id, x.created_at FROM account_synthetic.account_task_requests x
+      WHERE x.environment = p_environment AND x.account_office_id = p_account_office_id AND x.account_id = v_account
+        AND x.office_id = p_office_id AND x.room_id = p_room_id
+      ORDER BY x.created_at DESC, x.request_id LIMIT 21) r
+    JOIN account_synthetic.account_task_request_decisions d ON d.environment = p_environment AND d.request_id = r.request_id);
+END
+`;
+
+// The owner read as first reviewed (5f226c9), which returned every decision in the room. The migration replaces
+// exactly this body, and no other, with the bounded one; until then the function reads as "previous".
+const PREVIOUS_OWNER_BODY = OWNER_BODY.replace(`  -- Only the decisions on the 21 requests the owner's list reads (the 20 shown and one to tell there are more).
+  RETURN (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('requestId', d.request_id, 'status', d.decision,
+      'taskIds', d.task_ids, 'decidedAt', d.decided_at) ORDER BY r.created_at DESC, r.request_id), '[]'::json)::text
+    FROM (SELECT x.request_id, x.created_at FROM account_synthetic.account_task_requests x
+      WHERE x.environment = p_environment AND x.account_office_id = p_account_office_id AND x.account_id = v_account
+        AND x.office_id = p_office_id AND x.room_id = p_room_id
+      ORDER BY x.created_at DESC, x.request_id LIMIT 21) r
+    JOIN account_synthetic.account_task_request_decisions d ON d.environment = p_environment AND d.request_id = r.request_id);`, `  RETURN (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('requestId', d.request_id, 'status', d.decision,
       'taskIds', d.task_ids, 'decidedAt', d.decided_at) ORDER BY d.decided_at DESC, d.request_id), '[]'::json)::text
     FROM account_synthetic.account_task_request_decisions d
     JOIN account_synthetic.account_task_requests r ON r.environment = d.environment AND r.request_id = d.request_id
     WHERE d.environment = p_environment AND r.account_office_id = p_account_office_id AND r.account_id = v_account
-      AND r.office_id = p_office_id AND r.room_id = p_room_id);
-END
-`;
-
+      AND r.office_id = p_office_id AND r.room_id = p_room_id);`);
 const FUNCTIONS = Object.freeze({
   list: { name: "triage_list_task_requests", args: "p_environment text, p_office_id text, p_room_id text",
     types: "(text, text, text)", body: LIST_BODY, returns: "text" },
@@ -155,7 +172,7 @@ const FUNCTIONS = Object.freeze({
     "p_decision text, p_plan_hash text, p_task_ids text[], p_reason text",
   types: "(text, text, text, text, text, text, text[], text)", body: DECIDE_BODY, returns: "text" },
   owner: { name: "read_task_request_decisions", args: "p_environment text, p_account_office_id text, p_office_id text, p_room_id text, " +
-    "p_token_hash text", types: "(text, text, text, text, text)", body: OWNER_BODY, returns: "text" },
+    "p_token_hash text", types: "(text, text, text, text, text)", body: OWNER_BODY, previous: PREVIOUS_OWNER_BODY, returns: "text" },
 });
 export const TRIAGE_SIGNATURES = Object.freeze({
   list: "account_synthetic.triage_list_task_requests(text,text,text)",
@@ -240,9 +257,11 @@ async function functionShape(client, fn) {
     WHERE n.nspname = 'account_synthetic' AND p.proname = $1`, [fn.name]);
   if (rows.length === 0) return "absent";
   const [row] = rows;
-  return rows.length === 1 && row.prosrc === fn.body && row.definer === "true" && row.volatile === "v" &&
+  const reviewed = rows.length === 1 && row.definer === "true" && row.volatile === "v" &&
     row.config === "search_path=pg_catalog, pg_temp" && row.returns === fn.returns && row.lanname === "plpgsql" &&
-    row.args === fn.args && row.same_owner === "true" && row.public_execute === "false" ? "current" : "unexpected";
+    row.args === fn.args && row.same_owner === "true" && row.public_execute === "false";
+  if (reviewed && row.prosrc === fn.body) return "current";
+  return reviewed && fn.previous !== undefined && row.prosrc === fn.previous ? "previous" : "unexpected";
 }
 const tableExists = async client =>
   (await client.query(`SELECT (pg_catalog.to_regclass('${TABLE}') IS NOT NULL)::text AS present`)).rows[0]?.present === "true";
@@ -286,6 +305,11 @@ export async function migrateTaskRequestTriage({ pool } = {}) {
       if (state === "absent") {
         await client.query(ddl(fn));
         await client.query(`REVOKE ALL ON FUNCTION account_synthetic.${fn.name}${fn.types} FROM PUBLIC`);
+        created = true;
+      }
+      // The one reviewed upgrade: the exact previous body is replaced in place, keeping its owner and grants.
+      if (state === "previous") {
+        await client.query(ddl(fn).replace(/^CREATE FUNCTION /, "CREATE OR REPLACE FUNCTION "));
         created = true;
       }
       if (await functionShape(client, fn) !== "current") fail("E_UNEXPECTED_SHAPE");
@@ -448,9 +472,12 @@ export function createTaskRequestTriage({ pool, environment, officeId, roomId, n
     /** The pending requests of this room, oldest first (at most 20; truncated if more). */
     async list(bearer) {
       return inRoomTransaction(pool, room, async ({ query, openStore }) => {
-        await dot(gateFor(openStore), bearer, "office.task:read");
+        const seatGate = gateFor(openStore);
+        await dot(seatGate, bearer, "office.task:read");
         const { rows: [row] } = await query(`SELECT account_synthetic.${FUNCTIONS.list.name}($1, $2, $3) AS result`,
           [environment, officeId, roomId]);
+        // Judged again after any wait on locks, expiry included; a refusal here returns nothing.
+        await dot(seatGate, bearer, "office.task:read");
         const rows = JSON.parse(row?.result ?? "null");
         if (!Array.isArray(rows)) fail("E_UNEXPECTED_RESULT", 503);
         return { requests: rows.slice(0, TRIAGE_LIMITS.list).map(entry => {
@@ -475,6 +502,9 @@ export function createTaskRequestTriage({ pool, environment, officeId, roomId, n
         const { rows: [row] } = await query(`SELECT account_synthetic.${FUNCTIONS.decide.name}($1, $2, $3, $4, $5, $6, $7::text[], $8) AS result`,
           [environment, officeId, roomId, plan.requestId, plan.decision, plan.planHash, `{${taskIds.join(",")}}`, plan.reason]);
         const outcome = JSON.parse(row?.result ?? "null");
+        // The request row lock may have waited: Dot is judged again, expiry included, before any answer (decline,
+        // replay, not found, conflict); a refusal rolls the decision back.
+        await dot(seatGate, bearer, "office.task:write");
         if (outcome?.outcome === "not_found") fail("E_REQUEST_NOT_FOUND", 404);
         if (outcome?.outcome === "conflict") fail("E_DECISION_CONFLICT", 409);
         if (outcome?.outcome !== "decided" && outcome?.outcome !== "replayed") fail("E_UNEXPECTED_RESULT", 503);
@@ -486,6 +516,8 @@ export function createTaskRequestTriage({ pool, environment, officeId, roomId, n
             await faults?.afterTask?.(i + 1);
           }
         }
+        // And once more after the task writes, so an accept never outlives the credential either.
+        await dot(seatGate, bearer, "office.task:write");
         const stored = Array.isArray(outcome.taskIds) ? outcome.taskIds : [];
         return { status: outcome.status, requestId: plan.requestId, taskIds: stored, decidedAt: iso(outcome.decidedAt),
           replayed: outcome.outcome === "replayed" };

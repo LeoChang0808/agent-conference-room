@@ -100,8 +100,16 @@ ${OWNER(" AND s.csrf_hash = p_csrf_hash", "")}
     END IF;
     RETURN '{"outcome":"conflict"}';
   END IF;
-  SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
-    WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending';
+  -- Unresolved only: once Dot's decisions table exists (N3), a decided request no longer counts toward the limit.
+  IF pg_catalog.to_regclass('account_synthetic.account_task_request_decisions') IS NULL THEN
+    SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+      WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending';
+  ELSE
+    SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+      WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending'
+        AND NOT EXISTS (SELECT 1 FROM account_synthetic.account_task_request_decisions d
+          WHERE d.environment = r.environment AND d.request_id = r.request_id);
+  END IF;
   IF v_pending >= 50 THEN
     RETURN '{"outcome":"limit"}';
   END IF;
@@ -135,8 +143,21 @@ ${OWNER("", "")}
 END
 `;
 
+// The submit body as first reviewed and pushed (0fc1bd6), whose limit also counted decided requests. The migration
+// replaces exactly this body, and no other, with the current one; until then the function reads as "previous".
+const PREVIOUS_SUBMIT_BODY = SUBMIT_BODY.replace(`  -- Unresolved only: once Dot's decisions table exists (N3), a decided request no longer counts toward the limit.
+  IF pg_catalog.to_regclass('account_synthetic.account_task_request_decisions') IS NULL THEN
+    SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+      WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending';
+  ELSE
+    SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+      WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending'
+        AND NOT EXISTS (SELECT 1 FROM account_synthetic.account_task_request_decisions d
+          WHERE d.environment = r.environment AND d.request_id = r.request_id);
+  END IF;`, `  SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+    WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending';`);
 const FUNCTIONS = Object.freeze({
-  submit: { name: "submit_task_request", args: SUBMIT_ARGS, body: SUBMIT_BODY, types: "(text, text, text, text, text, text, text, text, text)" },
+  submit: { name: "submit_task_request", args: SUBMIT_ARGS, body: SUBMIT_BODY, previous: PREVIOUS_SUBMIT_BODY, types: "(text, text, text, text, text, text, text, text, text)" },
   list: { name: "list_task_requests", args: LIST_ARGS, body: LIST_BODY, types: "(text, text, text, text, text)" },
 });
 const ddl = fn => `CREATE FUNCTION account_synthetic.${fn.name}(${fn.args}) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -225,9 +246,11 @@ async function functionShape(client, fn) {
     WHERE n.nspname = 'account_synthetic' AND p.proname = $1`, [fn.name]);
   if (rows.length === 0) return "absent";
   const [row] = rows;
-  return rows.length === 1 && row.prosrc === fn.body && row.definer === "true" && row.volatile === "v" &&
+  const reviewed = rows.length === 1 && row.definer === "true" && row.volatile === "v" &&
     row.config === "search_path=pg_catalog, pg_temp" && row.returns === "text" && row.lanname === "plpgsql" &&
-    row.args === fn.args && row.same_owner === "true" && row.public_execute === "false" ? "current" : "unexpected";
+    row.args === fn.args && row.same_owner === "true" && row.public_execute === "false";
+  if (reviewed && row.prosrc === fn.body) return "current";
+  return reviewed && fn.previous !== undefined && row.prosrc === fn.previous ? "previous" : "unexpected";
 }
 const tableExists = async client =>
   (await client.query(`SELECT (pg_catalog.to_regclass('${TABLE}') IS NOT NULL)::text AS present`)).rows[0]?.present === "true";
@@ -280,6 +303,11 @@ export async function migrateTaskRequests({ pool } = {}) {
       if (state === "absent") {
         await client.query(ddl(fn));
         await client.query(`REVOKE ALL ON FUNCTION account_synthetic.${fn.name}${fn.types} FROM PUBLIC`);
+        created = true;
+      }
+      // The one reviewed upgrade: the exact previous body is replaced in place, keeping its owner and grants.
+      if (state === "previous") {
+        await client.query(ddl(fn).replace(/^CREATE FUNCTION /, "CREATE OR REPLACE FUNCTION "));
         created = true;
       }
       if (await functionShape(client, fn) !== "current") fail("E_UNEXPECTED_SHAPE");

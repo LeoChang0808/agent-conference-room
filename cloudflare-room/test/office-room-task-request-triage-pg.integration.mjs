@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
+import { checkTaskRequestFunctions, createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
 import { bindTestSeatRoom, migrateTestSeatBoard } from "../src/office-account-test-seat-setup.mjs";
 import { createSeatCheckpoint } from "../src/office-room-seat-authority.mjs";
 import { checkTriageFunctions, createPgTaskRequestDecisionReader, createTaskRequestTriage, migrateTaskRequestTriage,
@@ -295,5 +295,153 @@ test("Dot's triage of owner task requests on a real PostgreSQL", async t => {
     assert.ok(shown.body.requests.some(request => request.status === "pending" && request.decision === null));
     assert.throws(() => createPortableAccountServer({ ...base, taskRequestDecisions: createPgTaskRequestDecisionReader({ pool,
       environment: "test", accountOfficeId: "office-acct-b", ...ROOM_B, enabled: true }) }), TypeError, "another scope");
+  });
+
+  // Follow-on fix: the limit counts unresolved requests only; the owner's decisions are bounded; Dot is judged after waits.
+  const submitB = (key, title) => owners.b.submit({ tokenHash: hashOf("owner-b"), csrfHash: sha("csrf-owner-b"),
+    requestKey: key.padEnd(20, "x"), title, description: "Fix test" });
+  const SUBMIT = "account_synthetic.submit_task_request(text, text, text, text, text, text, text, text, text)";
+
+  await t.test("50 resolved requests no longer block the room; the limit still holds at 50 unresolved; retries answer the same", async () => {
+    const declineB = id => triageB.decide(roomB.bearer.dot, { requestId: id, decision: "decline", reason: "Resolved" });
+    const first = [];
+    for (let i = 0; i < 50; i++) {
+      const made = await submitB("fix-a-" + i, "Fix A " + i);
+      assert.equal(made.status, "created", "request " + i);
+      first.push(made.request.requestId);
+    }
+    assert.deepEqual(await submitB("fix-over-1", "Over"), { status: "limit" }, "50 unresolved: the 51st waits");
+    const replay = await submitB("fix-a-7", "Fix A 7");
+    assert.deepEqual([replay.status, replay.request.requestId], ["replayed", first[7]], "a retry at the limit answers the same");
+    assert.deepEqual(await submitB("fix-a-7", "Changed"), { status: "conflict" });
+    for (const id of first) assert.equal((await declineB(id)).status, "declined");
+    const next = await submitB("fix-over-1", "Over");
+    assert.equal(next.status, "created", "after 50 resolved, a new request is taken");
+    const again = await submitB("fix-a-7", "Fix A 7");
+    assert.deepEqual([again.status, again.request.requestId], ["replayed", first[7]], "a retry of a decided request is still the same one");
+    for (let i = 1; i < 50; i++) assert.equal((await submitB("fix-b-" + i, "Fix B " + i)).status, "created", "unresolved " + (i + 1));
+    assert.deepEqual(await submitB("fix-over-2", "Over 2"), { status: "limit" }, "the cap holds at 50 unresolved");
+    // Decisions in another room do not free this one.
+    const idA = await ask("a");
+    await triageA.decide(roomA.bearer.dot, { requestId: idA, decision: "decline", reason: "Other room" });
+    assert.deepEqual(await submitB("fix-over-2", "Over 2"), { status: "limit" });
+    // Accepting frees a place as declining does.
+    const pendingB = (await triageB.list(roomB.bearer.dot)).requests[0].requestId;
+    assert.equal((await triageB.decide(roomB.bearer.dot, { requestId: pendingB, decision: "accept", tasks: [task("claude", "Take it")] })).status, "accepted");
+    assert.equal((await submitB("fix-over-2", "Over 2")).status, "created");
+    assert.deepEqual(await submitB("fix-over-3", "Over 3"), { status: "limit" });
+  });
+
+  await t.test("the owner's decisions cover only the 21 requests the list reads", async () => {
+    const reader = createPgTaskRequestDecisionReader({ pool, environment: "test", accountOfficeId: "office-acct-b", ...ROOM_B, enabled: true });
+    const listed = await owners.b.list({ tokenHash: hashOf("owner-b") });
+    assert.equal(listed.requests.length, 20);
+    assert.equal(listed.truncated, true);
+    const latest = (await query(pool, `SELECT request_id::text AS id FROM account_synthetic.account_task_requests
+      WHERE office_id = $1 AND room_id = $2 ORDER BY created_at DESC, request_id LIMIT 21`, [ROOM_B.officeId, ROOM_B.roomId])).rows.map(row => row.id);
+    const decidedInRoom = await count(`SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions d
+      JOIN account_synthetic.account_task_requests r USING (environment, request_id) WHERE r.office_id = $1`, [ROOM_B.officeId]);
+    assert.ok(decidedInRoom > 21, "more decisions exist than one page");
+    for (const id of latest.slice(0, 3)) await triageB.decide(roomB.bearer.dot, { requestId: id, decision: "decline", reason: "Page" });
+    const { decisions: got } = await reader.read({ tokenHash: hashOf("owner-b") });
+    assert.ok(got.size <= 21);
+    assert.ok([...got.keys()].every(id => latest.includes(id)), "only decisions on the requests the list reads");
+    const decidedLatest = await count(`SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions
+      WHERE request_id::text = ANY (pg_catalog.string_to_array($1, ','))`, [latest.join(",")]);
+    assert.equal(got.size, decidedLatest, "every decision on those requests is there");
+    assert.deepEqual([...got.keys()].sort(), latest.slice(0, 3).sort(), "the three decided on this page, none of the older ones");
+  });
+
+  await t.test("Dot is judged again after a lock wait: a credential that expires meanwhile gets no answer and stores nothing", async () => {
+    let offset = 0;
+    const clock = () => Date.now() + offset;
+    const waiting = triageOf(ROOM, { now: clock });
+    const hold = async sql => {
+      const client = await pool.connect();
+      await client.query("BEGIN");
+      await client.query(sql.text, sql.values);
+      return client;
+    };
+    let pendingNow;
+    const blocked = async () => {
+      for (let i = 0; i < 200; i++) {
+        if (await count(`SELECT count(*)::int AS n FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock'
+          AND datname = current_database()`) > 0) return;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.fail("the call never waited on the lock: " + String(await Promise.race([pendingNow, "still running"])));
+    };
+    const rowLock = id => ({ text: "SELECT 1 FROM account_synthetic.account_task_requests WHERE request_id = $1 FOR UPDATE", values: [id] });
+    const roomLock = { text: "SELECT 1 FROM office_synthetic.room_anchors WHERE environment = $1 AND office_id = $2 AND room_id = $3 FOR UPDATE",
+      values: [ROOM.environment, ROOM.officeId, ROOM.roomId] };
+    const expireWhileWaiting = async (lock, call) => {
+      offset = 0;
+      const holder = await hold(lock);
+      let early;
+      const pending = pendingNow = call().then(() => "ok", error => error.code ?? error.message).then(result => { early = result; return result; });
+      try { await blocked(); assert.equal(early, undefined); offset = 2 * DAY; } finally { await holder.query("COMMIT"); holder.release(); }
+      return pending;
+    };
+    // A first decline, a replay of it, and a new decline, list: each after waiting while the credential expired.
+    const decidedId = await ask();
+    const decline = { requestId: decidedId, decision: "decline", reason: "Resolved" };
+    assert.equal((await waiting.decide(roomA.bearer.dot, decline)).status, "declined", "with a valid credential");
+    assert.equal(await expireWhileWaiting(rowLock(decidedId), () => waiting.decide(roomA.bearer.dot, decline)), "E_UNAUTHENTICATED", "replay");
+    const fresh = await ask();
+    const stored = await decisions();
+    assert.equal(await expireWhileWaiting(rowLock(fresh), () => waiting.decide(roomA.bearer.dot,
+      { requestId: fresh, decision: "decline", reason: "Late" })), "E_UNAUTHENTICATED", "decline");
+    assert.equal(await decisions(), stored, "the decision was rolled back");
+    const before = await events(ROOM);
+    assert.equal(await expireWhileWaiting(rowLock(fresh), () => waiting.decide(roomA.bearer.dot,
+      { requestId: fresh, decision: "accept", tasks: [task("claude", "Late")] })), "E_UNAUTHENTICATED", "accept");
+    assert.deepEqual([await decisions(), await events(ROOM)], [stored, before], "no decision and no task");
+    assert.equal(await expireWhileWaiting(roomLock, () => waiting.decide(roomA.bearer.dot,
+      { requestId: "00000000-0000-4000-8000-000000000000", decision: "decline", reason: "x" })), "E_UNAUTHENTICATED", "not found, after the room lock");
+    assert.equal(await expireWhileWaiting(roomLock, () => waiting.list(roomA.bearer.dot)), "E_UNAUTHENTICATED", "list");
+    offset = 0;
+    assert.equal((await waiting.decide(roomA.bearer.dot, { requestId: fresh, decision: "decline", reason: "On time" })).status, "declined");
+  });
+
+  await t.test("the pushed N1 submit and the first owner read are upgraded exactly, keeping grants; anything else is refused", async () => {
+    const OLD_COUNT = `  SELECT pg_catalog.count(*) INTO v_pending FROM account_synthetic.account_task_requests r
+    WHERE r.environment = p_environment AND r.office_id = p_office_id AND r.room_id = p_room_id AND r.status = 'pending';`;
+    const OLD_OWNER_TAIL = `  RETURN (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('requestId', d.request_id, 'status', d.decision,
+      'taskIds', d.task_ids, 'decidedAt', d.decided_at) ORDER BY d.decided_at DESC, d.request_id), '[]'::json)::text
+    FROM account_synthetic.account_task_request_decisions d
+    JOIN account_synthetic.account_task_requests r ON r.environment = d.environment AND r.request_id = d.request_id
+    WHERE d.environment = p_environment AND r.account_office_id = p_account_office_id AND r.account_id = v_account
+      AND r.office_id = p_office_id AND r.room_id = p_room_id);`;
+    const rewrite = async (db, fn, change) => {
+      const def = (await query(db, "SELECT pg_catalog.pg_get_functiondef($1::regprocedure) AS d", [fn])).rows[0].d;
+      const changed = change(def);
+      assert.notEqual(changed, def);
+      await query(db, changed);
+    };
+    const toOldSubmit = def => def.replace(/  -- Unresolved only:[\s\S]*?  END IF;\n/, OLD_COUNT + "\n");
+    const toOldOwner = def => def.replace(/  -- Only the decisions on the 21 requests[\s\S]*?d\.request_id = r\.request_id\);/, OLD_OWNER_TAIL);
+    const old = await database("upgrade", BOUND);
+    await migrateTaskRequests({ pool: old });
+    await migrateTaskRequestTriage({ pool: old });
+    await rewrite(old, SUBMIT, toOldSubmit);
+    await rewrite(old, OWNER, toOldOwner);
+    await query(old, "CREATE ROLE upgrade_probe NOLOGIN");
+    await query(old, `GRANT EXECUTE ON FUNCTION ${SUBMIT}, ${OWNER} TO upgrade_probe`);
+    assert.deepEqual(await checkTaskRequestFunctions({ pool: old }), { state: "absent" }, "Account refuses to start until migrated");
+    assert.deepEqual(await checkTriageFunctions({ pool: old }), { state: "absent" });
+    assert.deepEqual(await migrateTaskRequests({ pool: old }), { status: "created" });
+    assert.deepEqual(await migrateTaskRequestTriage({ pool: old }), { status: "created" });
+    assert.deepEqual([await checkTaskRequestFunctions({ pool: old }), await checkTriageFunctions({ pool: old })], [{ state: "current" }, { state: "current" }]);
+    assert.deepEqual([await migrateTaskRequests({ pool: old }), await migrateTaskRequestTriage({ pool: old })], [{ status: "present" }, { status: "present" }]);
+    const grants = (await query(old, `SELECT pg_catalog.has_function_privilege('upgrade_probe', $1::regprocedure, 'EXECUTE')::text AS a,
+      pg_catalog.has_function_privilege('upgrade_probe', $2::regprocedure, 'EXECUTE')::text AS b,
+      pg_catalog.has_function_privilege('public', $1::regprocedure, 'EXECUTE')::text AS p`, [SUBMIT, OWNER])).rows[0];
+    assert.deepEqual(grants, { a: "true", b: "true", p: "false" }, "grants kept, nothing added");
+    // One character off the previous body is not the previous body.
+    for (const [fn, change, migrate] of [[SUBMIT, def => toOldSubmit(def).replace("r.status = 'pending';", "r.status = 'pending' ;"), migrateTaskRequests],
+      [OWNER, def => toOldOwner(def).replace("ORDER BY d.decided_at DESC", "ORDER BY d.decided_at  DESC"), migrateTaskRequestTriage]]) {
+      await rewrite(old, fn, change);
+      await assert.rejects(migrate({ pool: old }), { code: "E_UNEXPECTED_SHAPE" }, fn);
+    }
   });
 });
