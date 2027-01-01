@@ -14,6 +14,8 @@
 // real-seat gate's own judgement (revocation, expiry, epoch, grant, checkpoint) at that moment; the seat of every
 // write comes only from it. Nothing here creates a task, grant, seat or provider call.
 
+import { MEETING_EXECUTION_LIMIT } from "./office-task-model.mjs";
+
 export const MEETING_SEATS = Object.freeze(["dot", "claude", "grok"]);
 export const MEETING_PHASES = Object.freeze(["proposal", "review", "revision"]);
 export const MEETING_STATES = Object.freeze([...MEETING_PHASES, "awaiting_decision", "decided"]);
@@ -390,6 +392,12 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       }
       await requireCurrent(tx, thread);
       if ((await tx.requestOpen(input.requestId)) !== true) fail("E_REQUEST_NOT_PENDING", 409);
+      // N7's atomic dispatcher creates one task per workstream and cannot exceed
+      // the task model execution cap. Refuse an undispatchable NEW v2 decision
+      // while it can still be corrected. Historical decisions remain readable
+      // and exactly replayable; never truncate or silently dispatch their prefix.
+      if (thread.schema === AUTHORITY_SCHEMA && plan.workstreams.length > MEETING_EXECUTION_LIMIT)
+        fail("E_MEETING_PLAN_LIMIT", 409);
       const at = now();
       // Every seat's unresolved disagreements stay with the decision; none is dropped.
       const unresolved = MEETING_SEATS.map(seat => ({ seat, items: [...thread.contributions.revision[seat].content.unresolved] }));

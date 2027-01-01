@@ -285,11 +285,16 @@ test("v2 allows several independently verified Dot coordination/delegated workst
     [workstreams[0], ws("unknown-delegate", "dot", "grok", { delegate: "other" })],
     [workstreams[0], ws("lead", "dot", "grok")],
   ]) assert.equal(await code(w.threads.decide("b-dot", { ...DECISION, workstreams: invalidWorkstreams })), "E_INVALID_REQUEST");
-  const decision = { ...DECISION, workstreams };
-  assert.deepEqual((await w.threads.decide("b-dot", decision)).decision.workstreams, workstreams);
+  assert.equal(await code(w.threads.decide("b-dot", { ...DECISION, workstreams })), "E_MEETING_PLAN_LIMIT");
+  const correction = [workstreams[0], workstreams[1], workstreams[3]];
+  const decision = { ...DECISION, workstreams: correction };
+  assert.deepEqual((await w.threads.decide("b-dot", decision)).decision.workstreams, correction);
   assert.equal((await w.threads.decide("b-dot", decision)).replayed, true);
+  // Simulate a historical 6-workstream v2 row written before the admission guard.
   const stored = w.data().get("meeting-thread:" + REQUEST);
+  stored.decision.workstreams = workstreams.map(({id,owner,title,acceptance,verifier,delegate})=>({id,owner,title,acceptance,verifier,...(delegate ? {delegate} : {})}));
   assert.equal(readMeetingThread(stored, ROOM, REQUEST), stored);
+  assert.equal((await w.threads.decide("b-dot", { ...DECISION, workstreams })).replayed, true);
   const falseV1 = structuredClone(stored);
   falseV1.schema = "ai-office.meeting-thread.v1";
   delete falseV1.authority;

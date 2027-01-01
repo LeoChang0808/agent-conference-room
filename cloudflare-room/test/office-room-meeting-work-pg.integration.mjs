@@ -217,8 +217,11 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
     assert.equal(await code(joined((g, tx) => g.createMeetingTask(foreign.bearer.dot, { requestId: undecided, ordinal: 1 }, tx))), "E_UNAUTHENTICATED");
     await assert.rejects(joined(g => g.createMeetingTask(bearer.dot, { requestId: undecided, ordinal: 1 })), TypeError);
     const wide = await ask(); await discuss(wide);
-    await decide(wide, [...PLAN, stream("extra", "grok", "dot")]);
-    for (const ordinal of [1, 2, 3]) assert.equal(await code(create(wide, ordinal)), "E_MEETING_PLAN_LIMIT");
+    assert.equal(await code(decide(wide, [...PLAN, stream("extra", "grok", "dot")])), "E_MEETING_PLAN_LIMIT");
+    assert.equal((await meeting.read(bearer.dot, {requestId:wide})).phase, "awaiting_decision");
+    for (const ordinal of [1, 2, 3]) assert.equal(await code(create(wide, ordinal)), "E_WRONG_PHASE");
+    // The same request remains recoverable, without changing its contributions.
+    await decide(wide);
     const id = await ask(); await discuss(id); await decide(id);
     await assert.rejects(joined(async (g, tx) => {
       await g.createMeetingTask(bearer.dot, { requestId: id, ordinal: 1 }, tx);

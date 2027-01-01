@@ -299,8 +299,11 @@ test("a request already decided on the flag-off N3 path stays historical: no mee
 
 test("a decision that needs more than 3 tasks is refused before any write", async () => {
   const w = world();
-  await decided(w, [ws("a", "claude", "grok"), ws("b", "grok", "claude"), ws("c", "dot", "grok"), ws("d", "dot", "claude")]);
+  const historical = [ws("a", "claude", "grok"), ws("b", "grok", "claude"), ws("c", "dot", "grok"), ws("d", "dot", "claude")];
+  await decided(w, historical.slice(0, 3));
   const stored = w.data().get("meeting-thread:" + REQUEST);
+  // A valid historical over-cap decision was possible before the admission guard.
+  stored.decision.workstreams = historical.map(({id,owner,title,acceptance,verifier,delegate})=>({id,owner,title,acceptance,verifier,...(delegate ? {delegate} : {})}));
   assert.throws(() => dispatchPlanFor(REQUEST, stored.decision), error => error instanceof DispatchError && error.code === "E_PLAN_TOO_LARGE");
   const tasks = [{ workstreamId: "a", assignee: "claude", verifier: "grok", title: "Fictional a", acceptance: DEMO[0].acceptance }];
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_PLAN_TOO_LARGE");
@@ -337,4 +340,17 @@ test("C6: Dot's tasks compare by value, not key order; exact keys, array order a
   assert.equal(result.replayed, false, "reordered keys dispatch");
   assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned })).replayed, true, "and replay in the plan's own order");
   assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: reversed(shuffled) })).replayed, true);
+});
+
+test("new v2 decision rejects an over-cap plan before becoming immutable; same request can be corrected and dispatched", async () => {
+  const w = world(), tooMany = [...DEMO, ws("extra", "dot", "claude")];
+  assert.equal(await code(decided(w, tooMany)), "E_MEETING_PLAN_LIMIT");
+  const stored = w.data().get("meeting-thread:" + REQUEST);
+  assert.equal(stored.phase, "awaiting_decision");
+  assert.equal(stored.decision, null);
+  assert.deepEqual(written(w), []);
+  const corrected = { requestId: REQUEST, summary: "Revised plan", evidence: [{ seat:"dot", phase:"proposal" }, { seat:"claude", phase:"revision" }, { seat:"grok", phase:"review" }], workstreams: DEMO };
+  assert.equal((await w.threads.decide(BEARER.dot, corrected)).replayed, false);
+  assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: tasksFor(w) })).replayed, false);
+  assert.equal(written(w).filter(k=>k.startsWith("task:")).length, 3);
 });

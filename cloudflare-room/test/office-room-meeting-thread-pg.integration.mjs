@@ -182,13 +182,16 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     assert.equal(await code(threads.decide(a.bearer.dot, { ...expanded, workstreams: [
       ...baseline.workstreams, { ...additional[0], verifier: "dot" },
     ] })), "E_PLAN");
-    assert.deepEqual((await threads.decide(a.bearer.dot, expanded)).decision.workstreams, expanded.workstreams);
+    assert.equal(await code(threads.decide(a.bearer.dot, expanded)), "E_MEETING_PLAN_LIMIT");
+    assert.equal((await threads.read(a.bearer.dot, {requestId:id})).phase, "awaiting_decision");
+    const corrected = { ...baseline, workstreams: [baseline.workstreams.find(w=>w.owner!=="dot"), ...additional] };
+    assert.deepEqual((await threads.decide(a.bearer.dot, corrected)).decision.workstreams, corrected.workstreams);
     const countDecisions = async () => Number((await query(pool, "SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions")).rows[0].n);
     const decisionsBefore = await countDecisions();
     await dispatchTx(ROOM, async tx => {
       const first = await readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId: id, bearer: a.bearer.dot, tx });
       assert.deepEqual(Object.keys(first), ["requestId", "version", "decision"]);
-      assert.deepEqual(first.decision.workstreams, expanded.workstreams);
+      assert.deepEqual(first.decision.workstreams, corrected.workstreams);
       assert.equal(Object.hasOwn(first.decision.workstreams.find(w => w.id === "coordinate"), "delegate"), false);
       const final = await readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId: id, bearer: a.bearer.dot, tx, expected: first });
       assert.deepEqual(final, first);
