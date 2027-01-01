@@ -221,8 +221,11 @@ export function createFilePairingStore(path, { random = size => randomBytes(size
   };
 }
 
-function page(title, lines, extra = "") {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
+function page(title, lines, extra = "", consent = false) {
+  // The document meta policy must agree with the HTTP header on the consent form;
+  // a no-referrer meta otherwise overrides same-origin and can turn POST Origin into null.
+  const referrerPolicy = consent ? "same-origin" : "no-referrer";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="${referrerPolicy}">` +
     `<title>${escape(title)}</title></head><body><h1>${escape(title)}</h1>` +
     lines.map(line => `<p>${escape(line)}</p>`).join("") + extra + `</body></html>`;
 }
@@ -442,7 +445,7 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
       `Seat: ${profile.seat}. Test data only.`,
       `After you enter the pairing code, you go back to ${new URL(profile.redirectUri).host}, which then holds this seat's credential until it expires.`,
       `Scopes: ${EDGE_SCOPES.join(", ")}.`,
-    ], form), { "referrer-policy": "same-origin" }, profile)];
+    ], form, true), { "referrer-policy": "same-origin" }, profile)];
   }
 
   async function authorizeSubmit(request) {

@@ -92,7 +92,10 @@ test("Claude's OAuth front is unchanged apart from the deliberate same-origin fo
   assert.equal(forms.length, 4);
   for (const r of forms) {
     assert.equal(r.headers["referrer-policy"], "same-origin");
+    assert.equal(r.body.match(/<meta name="referrer" content="([^"]+)">/g)?.length, 1);
+    assert.ok(r.body.includes('<meta name="referrer" content="same-origin">'));
     r.headers = { ...r.headers, "referrer-policy": "no-referrer" };
+    r.body = r.body.replace('<meta name="referrer" content="same-origin">', '<meta name="referrer" content="no-referrer">');
   }
   assert.equal(digestOf(result), CLAUDE_GOLDEN_SHA256);
 });

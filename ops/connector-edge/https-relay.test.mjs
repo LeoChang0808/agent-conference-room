@@ -600,11 +600,14 @@ test("actual Worker -> mTLS relay -> real OAuth edge: only genuine same-origin c
   const query="/authorize?"+new URLSearchParams({client_id:w.edge.clientId,response_type:"code",redirect_uri:CLAUDE_HOSTED_REDIRECT_URI,
    code_challenge:challenge,code_challenge_method:"S256",state:"fictional-state",resource:origin+"/mcp"}).toString();
   const page=await get(query);assert.equal(page.status,200);assert.equal(page.headers.get("referrer-policy"),"same-origin");
-  const id=/name="request" value="([A-Za-z0-9_-]{22})"/.exec(await page.text())?.[1];assert.ok(id);
+  const html=await page.text();
+  assert.deepEqual(html.match(/<meta name="referrer" content="[^"]+">/g),['<meta name="referrer" content="same-origin">']);
+  const id=/name="request" value="([A-Za-z0-9_-]{22})"/.exec(html)?.[1];assert.ok(id);
   const fields={request:id,pairing_code:w.edge.pairingCode};
   for(const headers of [{},{origin:"null"},{"origin":"https://cross.invalid"},{"origin":origin,"sec-fetch-site":"cross-site"},{"origin":origin,"sec-fetch-site":"same-site"}]){
    const denied=await post("/authorize",fields,headers);assert.equal(denied.status,403);assert.equal(denied.headers.get("referrer-policy"),"no-referrer");
    assert.equal(denied.headers.get("location"),null);
+   assert.deepEqual((await denied.text()).match(/<meta name="referrer" content="[^"]+">/g),['<meta name="referrer" content="no-referrer">']);
   }
   const accepted=await post("/authorize",fields,{origin,"sec-fetch-site":"same-origin",referer:origin+"/never-forward"});
   assert.equal(accepted.status,302);assert.equal(accepted.headers.get("referrer-policy"),"no-referrer");
