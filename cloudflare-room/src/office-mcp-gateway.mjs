@@ -39,6 +39,15 @@ export const GATEWAY_LIMIT_BOUNDS = Object.freeze({
 });
 const SCOPES = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
 const EVENT_METHODS = Object.freeze(["events/list", "events/subscribe", "events/unsubscribe"]);
+// Fixed local diagnostic categories for authenticated JSON-RPC -32602 responses.
+// Never interpolate request keys/values, tool names, identity, message ids or transport data.
+export const GATEWAY_PROTOCOL_REJECTIONS = Object.freeze([
+  "initialize_params_shape", "initialize_params_version", "initialize_params_capabilities",
+  "initialize_clientinfo_shape", "initialize_clientinfo_name", "initialize_clientinfo_version",
+  "list_params_cursor_null", "list_params_cursor_string", "list_params_cursor_other", "list_params_keys",
+  "ping_params_keys", "tool_params_shape", "tool_name_shape", "tool_unavailable",
+  "events:list:-32602", "events:subscribe:-32602", "events:unsubscribe:-32602",
+]);
 const MINUTE = 60000;
 const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
 const ID = "^[A-Za-z0-9][A-Za-z0-9._-]*$";
@@ -322,10 +331,9 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (method === "initialize") {
       if (found || notification) refuse(400, "initialize_state");
       const params = message.params;
-      if (!keysWithin(params, ["protocolVersion", "capabilities", "clientInfo", "_meta"]) ||
-        typeof params.protocolVersion !== "string" || params.protocolVersion.length > 32 || !object(params.capabilities) ||
-        !exactKeysLoose(params.clientInfo)) {
-        return [rpcError(message, -32602, "Invalid params"), "initialize_params"];
+      const initRejected = initializeRejection(params);
+      if (initRejected !== null) {
+        return [rpcError(message, -32602, "Invalid params"), initRejected];
       }
       const held = [...sessions.values()].filter(session => timingSafeEqual(session.digest, digest)).length;
       if (sessions.size >= limits.maxSessions || held >= limits.maxSessionsPerCredential) refuse(429, "session_limit");
@@ -348,7 +356,7 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     }
     if (notification) refuse(400, "notification");
     if (method === "ping") {
-      if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) return [rpcError(message, -32602, "Invalid params"), "ping_params"];
+      if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) return [rpcError(message, -32602, "Invalid params"), "ping_params_keys"];
       return [result(message, {}), "ping"];
     }
     if (events !== undefined && EVENT_METHODS.includes(method)) {
@@ -380,13 +388,20 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     const scopes = SCOPES.filter(scope => seen.scopes.includes(scope));
     const tools = allTools.filter(tool => scopes.includes(tool.scope) && (!tool.dotOnly || seen.seat === "dot"));
     if (method === "tools/list") {
-      if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) return [rpcError(message, -32602, "Invalid params"), "list_params"];
+      if (Object.keys(message.params ?? {}).some(key => key !== "_meta")) {
+        const params = message.params;
+        const reason = !Object.hasOwn(params, "cursor") ? "list_params_keys" : params.cursor === null ? "list_params_cursor_null"
+          : typeof params.cursor === "string" ? "list_params_cursor_string" : "list_params_cursor_other";
+        return [rpcError(message, -32602, "Invalid params"), reason];
+      }
       return [result(message, { tools: tools.map(({ name, description, input }) =>
         ({ name, description, inputSchema: input.schema })) }), "tools/list"];
     }
     const params = message.params;
-    const tool = keysWithin(params, ["name", "arguments", "_meta"]) && tools.find(item => item.name === params.name);
-    if (!tool) return [rpcError(message, -32602, "Unknown tool"), "tool_unknown"];
+    const validShape = keysWithin(params, ["name", "arguments", "_meta"]);
+    const tool = validShape && tools.find(item => item.name === params.name);
+    if (!tool) return [rpcError(message, -32602, "Unknown tool"), !validShape ? "tool_params_shape"
+      : typeof params.name !== "string" ? "tool_name_shape" : "tool_unavailable"];
     if (!tool.input.check(params.arguments)) {
       return [result(message, toolError({ code: "E_INVALID_REQUEST", status: 400 })), "tool_input:" + tool.name];
     }
@@ -483,9 +498,17 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       unknownInFlight, windows: windows.size }) });
 }
 
-function exactKeysLoose(value) {
-  return keysWithin(value, ["name", "version", "title"]) && typeof value.name === "string" && value.name.length <= 128 &&
-    typeof value.version === "string" && value.version.length <= 64;
+// Keep the accepted shape byte-for-byte equivalent to the former combined predicate;
+// this splits existing checks into bounded local reasons, not compatibility changes.
+function initializeRejection(params) {
+  if (!keysWithin(params, ["protocolVersion", "capabilities", "clientInfo", "_meta"])) return "initialize_params_shape";
+  if (typeof params.protocolVersion !== "string" || params.protocolVersion.length > 32) return "initialize_params_version";
+  if (!object(params.capabilities)) return "initialize_params_capabilities";
+  const value = params.clientInfo;
+  if (!keysWithin(value, ["name", "version", "title"])) return "initialize_clientinfo_shape";
+  if (typeof value.name !== "string" || value.name.length > 128) return "initialize_clientinfo_name";
+  if (typeof value.version !== "string" || value.version.length > 64) return "initialize_clientinfo_version";
+  return null;
 }
 
 /**

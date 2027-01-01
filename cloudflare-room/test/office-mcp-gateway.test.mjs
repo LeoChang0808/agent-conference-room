@@ -786,3 +786,40 @@ test("N7-A3 dispatch tool: only with meeting and triage tools and its own switch
   assert.equal(json(await dot.call(tool(5, "office_meeting_dispatch", { requestId: id, tasks: [task] }))).result.isError, undefined);
   assert.deepEqual(on.fake.calls.filter(([name]) => name === "meetingDispatch"), [["meetingDispatch", { requestId: id, tasks: [task] }]]);
 });
+
+test("fixed protocol rejection diagnostics preserve response and validation, never include request data", async () => {
+  const w = world();
+  const marker = "NOT-TO-BE-LOGGED-FICTIONAL";
+  const cases = [
+    [{...initParams(), [marker]: marker}, "initialize_params_shape"],
+    [{...initParams(), protocolVersion: marker.repeat(3)}, "initialize_params_version"],
+    [{...initParams(), capabilities: marker}, "initialize_params_capabilities"],
+    [{...initParams(), clientInfo: {name: marker, version:"1", [marker]:marker}}, "initialize_clientinfo_shape"],
+    [{...initParams(), clientInfo: {name: 42, version:marker}}, "initialize_clientinfo_name"],
+    [{...initParams(), clientInfo: {name:marker, version:marker.repeat(4)}}, "initialize_clientinfo_version"],
+  ];
+  for (const [params, reason] of cases) {
+    const response = await w.gateway.handle(request(rpc(42,"initialize",params)));
+    assert.deepEqual(json(response), {jsonrpc:"2.0",id:42,error:{code:-32602,message:"Invalid params"}});
+    assert.equal(w.logs.at(-1).reason,reason);
+    assert.equal(w.gateway.sessionCount(),0);
+  }
+  const {call} = await open(w.gateway);
+  for (const [method, params, reason, message] of [
+    ["tools/list",{cursor:null},"list_params_cursor_null","Invalid params"],
+    ["tools/list",{cursor:marker},"list_params_cursor_string","Invalid params"],
+    ["tools/list",{cursor:{[marker]:marker}},"list_params_cursor_other","Invalid params"],
+    ["tools/list",{[marker]:marker},"list_params_keys","Invalid params"],
+    ["ping",{[marker]:marker},"ping_params_keys","Invalid params"],
+    ["tools/call",{name:"office_task_read",arguments:{taskId:"t"},[marker]:marker},"tool_params_shape","Unknown tool"],
+    ["tools/call",{name:{[marker]:marker}},"tool_name_shape","Unknown tool"],
+    ["tools/call",{name:marker,arguments:{}},"tool_unavailable","Unknown tool"],
+  ]) {
+    assert.deepEqual(json(await call(rpc(42,method,params))), {jsonrpc:"2.0",id:42,error:{code:-32602,message}});
+    assert.equal(w.logs.at(-1).reason,reason);
+  }
+  assert.equal(w.fake.ops().length,0,"rejections cannot call a tool");
+  assert.ok(!JSON.stringify(w.logs).includes(marker));
+  assert.ok(!JSON.stringify(w.logs).includes(BEARERS.claude));
+  assert.ok(json(await call(rpc(43,"tools/list",{}))).result.tools.length>0);
+});

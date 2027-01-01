@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { sealPairing } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { newEdgeLinkKeyText } from "../../cloudflare-room/src/office-edge-link-key.mjs";
 import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { controlKillSwitch, loadEdgeConfig, main, probeSocket, readServiceIdentity, startConnectorEdge } from "./edge.mjs";
+import { controlKillSwitch, loadEdgeConfig, main, probeSocket, readServiceIdentity, startConnectorEdge, protocolRejectionLine } from "./edge.mjs";
 
 const HOST = "office-test.example.invalid";
 const BEARERS = Object.freeze({ claude: "aot_" + "c".repeat(43), grok: "aot_" + "g".repeat(43) });
@@ -305,4 +305,14 @@ test("compose: no published port, the edge on no network at all (core only by it
   assert.match(ingress, /path: \^\/mcp\$/);
   assert.match(ingress, /service: http_status:404\s*$/);
   assert.doesNotMatch(ingress, /noTLSVerify|http:\/\/|:8790/);
+});
+
+test("CLI local protocol diagnostics accept only fixed gateway -32602 classifications", () => {
+  const mark="FICTIONAL-NOT-LOGGED";
+  assert.equal(protocolRejectionLine({layer:"gateway",status:200,reason:"initialize_clientinfo_shape",request:42,body:mark,authorization:mark}),"connector_edge_protocol_rejection_initialize_clientinfo_shape\n");
+  for(const entry of [
+    {layer:"gateway",status:200,reason:mark}, {layer:"edge",status:200,reason:"tool_unavailable"},
+    {layer:"gateway",status:400,reason:"tool_unavailable"}, {layer:"gateway",status:200,reason:"tool_unavailable\n"+mark},
+    {layer:mark,status:200,reason:"tool_unavailable"}, null
+  ]) assert.equal(protocolRejectionLine(entry),null);
 });

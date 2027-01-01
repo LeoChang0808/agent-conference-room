@@ -60,7 +60,7 @@ import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-
 import { EDGE_LINK_HOST, edgeLinkIdentity, readEdgeLinkKeyFile } from "../../cloudflare-room/src/office-edge-link-key.mjs";
 import { createCoreEventsClient } from "../../cloudflare-room/src/office-mcp-events-core-client.mjs";
 import { createMeetingLinkClient, meetingGateOperations } from "../../cloudflare-room/src/office-meeting-link-client.mjs";
-import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_PROTOCOL_REJECTIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 
 // First-Test values, well inside each module's bounds. Not a production policy.
 export const EDGE_GATEWAY_LIMITS = Object.freeze({ maxBodyBytes: 16384, requestsPerMinute: 60, failedAuthPerMinute: 10,
@@ -421,13 +421,23 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
 
 }
 
+/** Local-only finite diagnostic, no untrusted text or request/seat identifier. */
+export function protocolRejectionLine(entry) {
+  if (entry?.layer !== "gateway" || entry.status !== 200 || !GATEWAY_PROTOCOL_REJECTIONS.includes(entry.reason)) return null;
+  return `connector_edge_protocol_rejection_${entry.reason}\n`;
+}
+
 export async function main(env = process.env, { out = text => process.stdout.write(text) } = {}) {
   const config = loadEdgeConfig(env);
   if (!config.enabled) {
     out("connector_edge_disabled\n");
     return null;
   }
-  const running = await startConnectorEdge(config, { log: entry => { if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`); } });
+  const running = await startConnectorEdge(config, { log: entry => {
+    const protocol = protocolRejectionLine(entry);
+    if (protocol !== null) out(protocol);
+    else if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`);
+  } });
   out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"} dot=${config.dot ? "on" : "off"}${config.direct ? " direct=on" : ""}\n`);
   const stop = () => running.close().then(() => { out("connector_edge_stopped\n"); process.exit(0); });
   process.once("SIGTERM", stop);
