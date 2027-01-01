@@ -39,6 +39,15 @@ const RULES={
  "event.corrected":{by:"participant",from:null}
 };
 export const EVENT_TYPES=Object.freeze(Object.keys(RULES));
+// Opt-in, room-v2 Test only: a manual handoff that Dot or the operator saw in the agent's own app.
+// Written by a host only, the observed lead is payload data and never the actor. Neither type moves
+// the task or queues a recipient, so an observed report cannot close, verify or notify anything.
+const OBSERVED_RULES={
+ "handoff.observed":{by:"host",from:null},
+ "handoff.accepted":{by:"host",from:null}
+};
+export const OBSERVED_HANDOFF_TYPES=Object.freeze(Object.keys(OBSERVED_RULES));
+const RECEIPT_ID=/^rcpt-[A-Za-z0-9][A-Za-z0-9._-]*$/,SHA256=/^[0-9a-f]{64}$/;
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
 function plain(value,depth=0){
@@ -122,6 +131,8 @@ function payloadValidators(limits){
  const unique=(check,key)=>value=>{check(value);need(new Set(value.map(item=>item[key])).size===value.length)};
  const label={subAgentLabel:text},note={note:text};
  const checks=unique(list(shape({criterionId:id,result:oneOf("pass","fail","unknown"),method:text},note),1),"criterionId");
+ const sha256=value=>need(typeof value==="string"&&SHA256.test(value));
+ const ref=shape({attempt:value=>need(integer(value,1)),eventId:id});
  return {id,types:{
   "task.created":shape({title:text,assignee:value=>need(LEADS.includes(value),"E_INVALID_ASSIGNEE"),
    acceptance:unique(list(shape({id,check:text,evidence:text}),1),"id"),
@@ -140,7 +151,14 @@ function payloadValidators(limits){
   "progress.posted":shape({done:text,current:text,nextCheckpoint:text},label),
   "handoff.proposed":shape({done:text,remaining:text,output:text,risks:text,suggestedAssignee:oneOf(...LEADS)},label),
   "next_step.set":shape({action:text,owner:oneOf("operator",...AGENTS),trigger:text},label),
-  "event.corrected":shape({corrects:shape({attempt:value=>need(integer(value,1)),eventId:id}),text},label)
+  "event.corrected":shape({corrects:shape({attempt:value=>need(integer(value,1)),eventId:id}),text},label),
+  // The provenance literals are fixed: an observation is never an authenticated seat.
+  "handoff.observed":shape({schema:oneOf("ai-office.observed-handoff.v1"),receiptId:value=>{id(value);need(RECEIPT_ID.test(value))},
+   provenance:shape({method:oneOf("operator_observed"),channel:oneOf("agent_app"),authenticated:oneOf(false),observer:oneOf("operator","dot")}),
+   reportedBy:oneOf(...LEADS),role:oneOf("delivery","review"),reportedStatus:oneOf("completed","pass","fail","blocked"),
+   reportedAt:text,artifact:shape({sha256,description:text}),summary:text,limitations:list(text)}),
+  "handoff.accepted":shape({schema:oneOf("ai-office.observed-acceptance.v1"),observation:ref,artifactSha256:sha256,
+   decision:oneOf("accepted","rejected"),checks},note)
  }};
 }
 
@@ -149,8 +167,9 @@ function payloadValidators(limits){
  * rateGate is null or (principal)=>boolean; staleAfterMs is null while undecided.
  * contract "v1" (default) writes office:v1 keys. "room-v2" names logical records only, for a store that
  * is already bound to one server-chosen test room; it never reads or writes a v1 key.
+ * observedHandoffs (room-v2 only, default false) adds the two host-only observed handoff types.
  */
-export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false}){
+export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false,observedHandoffs=false}){
  if(!ENVIRONMENTS.includes(environment)||typeof officeId!=="string"||!SAFE_ID.test(officeId)||typeof now!=="function"||typeof store?.transaction!=="function")throw new TypeError("Explicit environment, office, clock and store required");
  if(!isObject(limits)||LIMIT_NAMES.some(name=>!integer(limits[name],1)))throw new TypeError("Undecided limit: provide every limit explicitly");
  if(rateGate!==null&&typeof rateGate!=="function")throw new TypeError("Undecided rate gate: provide a function or null");
@@ -158,6 +177,8 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
  const scoped=contract==="room-v2";
  if(!scoped&&(contract!=="v1"||roomId!==undefined))throw new TypeError("A room needs the explicit room-v2 contract");
  if(scoped&&!(environment==="test"&&synthetic(ROOM_OFFICE_ID,officeId)&&synthetic(ROOM_ID,roomId)))throw new TypeError("room-v2 requires an explicit synthetic test office and room");
+ if(observedHandoffs!==false&&!(observedHandoffs===true&&scoped))throw new TypeError("Observed handoffs need the explicit room-v2 test contract");
+ const rules=observedHandoffs?Object.freeze({...RULES,...OBSERVED_RULES}):RULES;
  limits=Object.freeze({...limits});
  const root=scoped?"":prefixOf(environment,officeId),validators=payloadValidators(limits);
  const keyOf=ref=>`${root}idem:${ref.taskId}:${ref.attempt}:${ref.eventId}`;
@@ -215,7 +236,7 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   need(isObject(request)&&Object.keys(request).length===fields.length&&fields.every(key=>Object.hasOwn(request,key)));
   need(request.schema==="ai-office.write.v1"&&request.synthetic===true);
   validators.id(request.taskId);validators.id(request.eventId);
-  need(integer(request.attempt,1)&&integer(request.expectedVersion,0)&&Object.hasOwn(RULES,request.type));
+  need(integer(request.attempt,1)&&integer(request.expectedVersion,0)&&Object.hasOwn(rules,request.type));
  }
  /** Leads learn nothing about tasks that are missing or assigned to somebody else. */
  function visibleTo(task,principal){
@@ -254,9 +275,26 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
    const original=await relatedEvent(tx,request.taskId,payload.corrects);
    need(recipientOf(original.actor)===me,"E_FORBIDDEN",403);
   }
+  if(type==="handoff.observed"){
+   need(request.eventId===payload.receiptId,"E_RECEIPT_MISMATCH",409);
+   need(payload.provenance.observer===me,"E_FORBIDDEN",403);
+   // The same key was answered by the idempotency record above, so any entry here is another task or attempt.
+   need(!await tx.get(root+"observed-receipt:"+payload.receiptId),"E_RECEIPT_SCOPE",409);
+  }
+  if(type==="handoff.accepted"){
+   // One decision per observation, in the observation's own attempt.
+   need(request.eventId==="acc-"+payload.observation.eventId,"E_RECEIPT_MISMATCH",409);
+   need(payload.observation.attempt===request.attempt,"E_RECEIPT_SCOPE",409);
+   const observed=await relatedEvent(tx,request.taskId,payload.observation);
+   need(observed.type==="handoff.observed"&&observed.payload.artifact.sha256===payload.artifactSha256,"E_RECEIPT_MISMATCH",409);
+   need(covers(task,payload.checks),"E_CHECKLIST_MISMATCH",409);
+   const passed=payload.checks.every(item=>item.result==="pass");
+   need(payload.decision==="accepted"?passed:!passed,"E_VERIFICATION_INCOMPLETE",409);
+  }
  }
  async function recipientsFor(tx,task,request,principal){
   const {type,payload}=request,me=recipientOf(principal);
+  if(Object.hasOwn(OBSERVED_RULES,type))return [];
   let recipients;
   if(type==="question.asked")recipients=[payload.to];
   else if(type==="next_step.set")recipients=[payload.owner];
@@ -279,7 +317,7 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   need(attempt===(task?.attempt??1),"E_STALE_ATTEMPT",409);
   const currentVersion=task?.version??0;
   need(request.expectedVersion===currentVersion,"E_VERSION_CONFLICT",409,{currentVersion});
-  const rule=RULES[type],me=recipientOf(actor);
+  const rule=rules[type],me=recipientOf(actor);
   need(rule.by==="host"?isHost(actor):rule.by==="assignee"?me===task.assignee:true,"E_FORBIDDEN",403);
   need(creating||rule.from===null||rule.from.includes(task.state),"E_INVALID_TRANSITION",409);
   await checkReferences(tx,task,request,actor);
@@ -293,6 +331,11 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   const event={schema:"ai-office.event.v1",synthetic:true,seq,...ref,version:next.version,type,
    actor:{kind:actor.kind,seat:actor.seat,grantRef:actor.grantRef},committedAt,payload};
   const result={event,task:{taskId,state:next.state,attempt:next.attempt,version:next.version}};
+  if(type==="handoff.observed"){
+   const payloadHash=await digest(payload);
+   result.receipt={receiptId:payload.receiptId,payloadHash};
+   await tx.put(root+"observed-receipt:"+payload.receiptId,{taskId,attempt,eventId,payloadHash});
+  }
   await tx.put(root+"seq",seq);
   await tx.put(root+"event:"+seq,event);
   await tx.put(taskKey,next);

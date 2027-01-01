@@ -12,6 +12,9 @@ const LEADS = ["grok", "claude"];
 const RECIPIENTS = ["operator", ...SEATS];
 const RESULTS = ["pass", "fail", "unknown"];
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RECEIPT_ID = /^rcpt-[A-Za-z0-9][A-Za-z0-9._-]{0,122}$/;
+// Observed handoffs are written by a host only; the reporting lead is payload data, never the actor.
+const OBSERVED = ["handoff.observed", "handoff.accepted"];
 
 const fail = () => { throw new Error("Task board data unavailable"); };
 const check = condition => { if (!condition) fail(); };
@@ -23,6 +26,9 @@ const bool = value => { check(typeof value === "boolean"); return value; };
 const positive = value => { check(Number.isSafeInteger(value) && value > 0); return value; };
 const time = value => { check(typeof value === "string" && value.length <= 64 && Number.isFinite(Date.parse(value))); return value; };
 const ref = shape({ attempt: positive, eventId: id });
+const sha256 = value => { check(typeof value === "string" && /^[0-9a-f]{64}$/.test(value)); return value; };
+const receiptId = value => { check(typeof value === "string" && RECEIPT_ID.test(value)); return value; };
+const literal = expected => value => { check(value === expected); return value; };
 function list(item, { min = 0, max = 50 } = {}) {
   return value => {
     check(Array.isArray(value) && value.length >= min && value.length <= max);
@@ -62,6 +68,13 @@ const PAYLOADS = {
   "handoff.proposed": shape({ done: text, remaining: text, output: text, risks: text, suggestedAssignee: oneOf(...LEADS) }, label),
   "next_step.set": shape({ action: text, owner: oneOf(...RECIPIENTS), trigger: text }, label),
   "event.corrected": shape({ corrects: ref, text }, label),
+  "handoff.observed": shape({ schema: oneOf("ai-office.observed-handoff.v1"), receiptId,
+    provenance: shape({ method: oneOf("operator_observed"), channel: oneOf("agent_app"), authenticated: literal(false),
+      observer: oneOf("operator", "dot") }),
+    reportedBy: oneOf(...LEADS), role: oneOf("delivery", "review"), reportedStatus: oneOf("completed", "pass", "fail", "blocked"),
+    reportedAt: text, artifact: shape({ sha256, description: text }), summary: text, limitations: list(text) }),
+  "handoff.accepted": shape({ schema: oneOf("ai-office.observed-acceptance.v1"), observation: ref, artifactSha256: sha256,
+    decision: oneOf("accepted", "rejected"), checks }, note),
 };
 const STATES = ["assigned", "acknowledged", "in_progress", "blocked", "reported", "verified", "needs_work", "closed", "cancelled"];
 const taskView = shape({
@@ -106,6 +119,11 @@ export function projectTaskBoard({ taskRows, eventRows, scope }) {
       attempt: positive, eventId: id, version: positive, type: oneOf(...Object.keys(PAYLOADS)),
       actor: actorView, committedAt: time, payload: PAYLOADS[value.type] })(value);
     check("event:" + event.seq === row.record);
+    if (OBSERVED.includes(event.type)) {
+      const host = event.actor.kind === "operator" ? "operator" : event.actor.seat;
+      check(host === "operator" || host === "dot");
+      if (event.type === "handoff.observed") check(event.payload.provenance.observer === host && event.eventId === event.payload.receiptId);
+    }
     const { schema, synthetic, ...shown } = event;
     return shown;
   });

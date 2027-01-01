@@ -41,6 +41,8 @@ const RECORD = new RegExp(`^(?:${[
   "seat-credential-index",
   "seat-rate:(?:dot|grok|claude)",
   `seat-cursor:(?:dot|grok|claude):(?:ack|page):${POSITION}`,
+  // Opt-in observed handoff receipts; office-task-model.mjs writes and checks them.
+  `observed-receipt:rcpt-${ID}`,
 ].join("|")})$`);
 const OFFICE_ID = /^office-syn-[A-Za-z0-9._-]+$/;
 const ROOM_ID = /^room-syn-[A-Za-z0-9._-]+$/;

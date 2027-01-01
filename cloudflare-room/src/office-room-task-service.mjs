@@ -21,11 +21,12 @@ const PRINCIPAL = ["environment", "officeId", "roomId", "grantRef", "kind", "sea
 const forbidden = () => { throw new OfficeAuthError("E_FORBIDDEN", 403); };
 
 /** `openStore(scope)` returns the room storage port for exactly that scope. */
-export function createRoomTaskService({ openStore, environment, officeId, roomId, now, limits, enabled = false } = {}) {
+export function createRoomTaskService({ openStore, environment, officeId, roomId, now, limits, enabled = false, observedHandoffs = false } = {}) {
   const store = openStore({ environment, officeId, roomId, enabled });
+  // observedHandoffs is a server option for the local Test import only; see office-room-observed-handoff.mjs.
   const model = createOfficeTaskModel({
     contract: "room-v2", environment, officeId, roomId, store, now, limits,
-    rateGate: null, staleAfterMs: null, enabled,
+    rateGate: null, staleAfterMs: null, enabled, observedHandoffs,
   });
   // Record keys are built from IDs, so their length needs the same cap as the room's.
   if (!(limits.maxIdLength <= 128)) throw new TypeError("maxIdLength must be at most 128 for the room partition");

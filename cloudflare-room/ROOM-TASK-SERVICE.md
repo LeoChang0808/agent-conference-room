@@ -44,3 +44,19 @@ ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
 ```
 
 PostgreSQL 的前置條件、暫時 cluster 與清理方式見 [ROOM-STORAGE-PG.md](ROOM-STORAGE-PG.md)。
+
+### 觀察到的手動交接（Test、預設關閉）
+
+`src/office-room-observed-handoff.mjs` 是本機 Test 的匯入邊界：Dot 或 operator 在 Duet／Grok 自己的 app 看到的回報，寫進同一個 room 任務板。只有建立 service／gate 時給 `observedHandoffs: true`（限 room-v2 Test）才有兩個事件型別；seat MCP 工具、runtime 與所有 smoke 模式都沒有開，`EVENT_TYPES` 不變。
+
+- **誰寫：** 只有主持方（Dot 或 operator）的 principal，走既有 room 交易與鎖。事件的 actor 永遠是主持方；回報的主管席只是 payload 資料，provenance 固定為 `operator_observed`／`agent_app`／`authenticated: false`，`observer` 必須是寫入者。沒有新的 seat grant，也不冒充任何席次。
+- **`handoff.observed`：** `receiptId`（`rcpt-…`）就是 eventId。同樣內容重送回原結果；內容不同回 `E_IDEMPOTENCY_MISMATCH`；同一個 ID 用在別的任務或 attempt 回 `E_RECEIPT_SCOPE`（room 內 `observed-receipt:<id>` 記錄任務、attempt 與 payload SHA-256）。
+- **`handoff.accepted`：** 主持方對某一筆觀察的獨立決定。eventId 必須是 `acc-<receiptId>`（每筆觀察只有一個決定），同一 attempt，artifact SHA-256 要相同，自己的 checks 要涵蓋每個驗收條件；`accepted` 需要全部 pass，`rejected` 需要至少一項不是 pass。
+- **不動狀態：** 兩種事件都不改任務狀態、不寫 inbox／outbox，所以不會核對、結案或排入任何通知。只有觀察證據的任務要怎麼結案，另外決定。
+- **Owner 任務板：** 仍唯讀；allowlist 認得兩種 payload，actor 若是主管席、provenance 被改或 observer 不符，整個任務板顯示無法確認。
+
+```sh
+node --test test/office-room-observed-handoff.test.mjs             # 9，記憶體（含 gate 與 owner 任務板投影）
+ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
+  node --test test/office-room-observed-handoff-pg.integration.mjs # 8（含父測試），真 PostgreSQL、兩個 pool、immediate stop 重啟
+```
