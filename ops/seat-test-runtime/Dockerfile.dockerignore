@@ -4,6 +4,7 @@
 !tests/portable-pg/package-lock.json
 !cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 !cloudflare-room/schema/office-account-read-postgres.sql
+!cloudflare-room/schema/office-account-task-request-postgres.sql
 !cloudflare-room/schema/office-account-test-seat-board-postgres.sql
 !cloudflare-room/schema/office-mcp-events-postgres.sql
 !cloudflare-room/schema/office-room-storage-postgres.sql
@@ -20,6 +21,7 @@
 !cloudflare-room/src/office-account-refresh-pg.mjs
 !cloudflare-room/src/office-account-refresh.mjs
 !cloudflare-room/src/office-account-task-board.mjs
+!cloudflare-room/src/office-account-task-request.mjs
 !cloudflare-room/src/office-account-owner-bootstrap.mjs
 !cloudflare-room/src/office-account-owner-cli.mjs
 !cloudflare-room/src/office-account-test-seat-board.mjs

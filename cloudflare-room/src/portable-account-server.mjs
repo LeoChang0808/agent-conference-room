@@ -14,6 +14,7 @@ import { SYNTHETIC_AUTHORIZE } from "./portable-google-synthetic-provider.mjs";
 import { CALLBACK_PATH } from "./office-account-oidc.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
+import { TASK_REQUEST_LIMITS, taskRequestInput } from "./office-account-task-request.mjs";
 
 const COOKIE = "__Host-office-account-test";
 const CSRF_COOKIE = "__Host-office-csrf-test";
@@ -22,6 +23,8 @@ const WORKSPACE = "/api/workspace";
 const TEST_SEAT_BOARD = "/test-seat/board";
 const LOCAL_CLAIM = "/auth/local-claim";
 const LOGOUT = "/auth/logout";
+// The owner's task-request intake (office-account-task-request.mjs), only with its service.
+const TASK_REQUESTS = "/api/task-requests";
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
 const DOT_PNG = "/avatars/dot.png";
 const OFFICE_ASSETS = new Map([["/", "document"], ["/preview.js", "script"],
@@ -186,7 +189,7 @@ function sameOriginNavigation(headers) {
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
   googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng,
-  testSeatBoard, ownerClaim } = {}) {
+  testSeatBoard, ownerClaim, taskRequests } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -234,6 +237,15 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   if (claimOn && (!testSeatOn || typeof ownerClaim?.consume !== "function" || ownerClaim.scope?.environment !== "test" ||
       ownerClaim.scope.accountOfficeId !== scope?.officeId)) {
     throw new TypeError("The local claim needs the real-seat board and a claim service for this server's Account office");
+  }
+  // The owner's task requests: two JSON routes on one service, only beside the real-seat board, for the
+  // same Account office and, when the board names it, the same real-seat room.
+  const taskRequestsOn = on && taskRequests !== undefined;
+  if (taskRequestsOn && (!testSeatOn || typeof taskRequests?.submit !== "function" || typeof taskRequests.list !== "function" ||
+      taskRequests.scope?.environment !== "test" || taskRequests.scope.accountOfficeId !== scope?.officeId ||
+      (testSeatBoard.scope?.officeId !== undefined && (taskRequests.scope.officeId !== testSeatBoard.scope.officeId ||
+        taskRequests.scope.roomId !== testSeatBoard.scope.roomId)))) {
+    throw new TypeError("Task requests need the real-seat board and a service for this server's Account office and room");
   }
   // The Office page reads the board instead of the synthetic snapshot only in this mode.
   const testSeatPage = officeOn && testSeatOn;
@@ -295,6 +307,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       return reply(res, 204, null, { "Set-Cookie": [setCookie(COOKIE, result.token, result.maxAgeSeconds),
         setCookie(CSRF_COOKIE, result.csrf, result.maxAgeSeconds, false)] });
     }
+    if (taskRequestsOn && req.url === TASK_REQUESTS) return handleTaskRequests(req, res, headers);
     if (testSeatOn && req.url === TEST_SEAT_BOARD) {
       if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
       if (!intended(headers)) return refuse(res, 403, "forbidden");
@@ -409,7 +422,8 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         return refuse(res, 400, "invalid_request");
       }
       const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn,
-        officeLink: snapshotOn || testSeatPage, testSeat: testSeatOn, localClaim: claimOn });
+        officeLink: snapshotOn || testSeatPage, testSeat: testSeatOn, localClaim: claimOn,
+        ...(taskRequestsOn ? { taskRequests: true } : {}) });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);
@@ -623,6 +637,72 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     const keys = Object.keys(value);
     if (keys.length !== names.length || names.some(name => typeof value[name] !== "string" || value[name].length > 254)) return null;
     return value;
+  }
+
+  /** The task-request body: application/json, exactly Content-Length bytes, at most 8192, one JSON object; or null. */
+  async function taskRequestBody(req) {
+    const length = req.headers["content-length"];
+    if (req.headers["content-type"] !== "application/json" || req.headers["transfer-encoding"] !== undefined ||
+        typeof length !== "string" || !/^[1-9][0-9]{0,4}$/.test(length) || Number(length) > TASK_REQUEST_LIMITS.bodyBytes) return null;
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > TASK_REQUEST_LIMITS.bodyBytes) return null;
+      chunks.push(chunk);
+    }
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)); } catch { return null; }
+    try { return taskRequestInput(JSON.parse(text)); } catch { return null; }
+  }
+
+  async function handleTaskRequests(req, res, headers) {
+    if (req.method !== "GET" && req.method !== "POST") return refuse(res, 405, "method_not_allowed", { Allow: "GET, POST" });
+    // A same-origin fetch() only, as for the board and logout; a write also needs this exact Origin and the CSRF header.
+    if (!intended(headers)) return refuse(res, 403, "forbidden");
+    const write = req.method === "POST";
+    let proof;
+    if (write) {
+      const csrf = headers["x-account-csrf"];
+      if (!headers.origin || csrf?.length !== 1 || !OPAQUE.test(csrf[0])) return refuse(res, 403, "forbidden");
+      proof = digest(csrf[0]);
+    } else if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
+      return refuse(res, 400, "invalid_request");
+    }
+    const token = sessionToken(headers.cookie);
+    if (!token) return write ? refuse(res, 401, "unauthenticated") : reply(res, 401, { available: false });
+    const input = write ? await taskRequestBody(req) : null;
+    if (write && !input) return refuse(res, 400, "invalid_request");
+    if (active >= maxActive) return write ? refuse(res, 503, "unavailable") : reply(res, 503, { available: false });
+    let result;
+    try {
+      result = await withinDeadline(requestTimeoutMs, async signal => {
+        active++;
+        try {
+          const tokenHash = digest(token);
+          const done = write ? await taskRequests.submit({ tokenHash, csrfHash: proof, ...input }) : await taskRequests.list({ tokenHash });
+          return signal.aborted ? null : done;
+        } finally { active--; }
+      });
+    } catch {
+      // The outcome of a write may be unknown: the client retries with the same requestKey.
+      return write ? refuse(res, 503, "unavailable") : reply(res, 503, { available: false });
+    }
+    if (!write) {
+      if (result?.available !== true || !Array.isArray(result.requests)) return reply(res, result === null ? 503 : 401, { available: false });
+      return reply(res, 200, { available: true, requests: result.requests, truncated: result.truncated === true,
+        checkedAt: new Date().toISOString() });
+    }
+    if (result === null) return refuse(res, 503, "unavailable");
+    if (result.status === "created" || result.status === "replayed") {
+      const { requestId, status, createdAt } = result.request;
+      return reply(res, result.status === "created" ? 201 : 200, { requestId, status, createdAt, replayed: result.status === "replayed" });
+    }
+    if (result.status === "conflict") return refuse(res, 409, "conflict");
+    if (result.status === "limit") return refuse(res, 429, "limit");
+    if (result.status === "invalid") return refuse(res, 400, "invalid_request");
+    if (result.status === "unauthenticated") return refuse(res, 401, "unauthenticated");
+    return refuse(res, 503, "unavailable");
   }
 
   async function handleEmail(req, res, headers) {

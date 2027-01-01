@@ -19,6 +19,7 @@ COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
 COPY cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
+COPY cloudflare-room/schema/office-account-task-request-postgres.sql cloudflare-room/schema/office-account-task-request-postgres.sql
 COPY cloudflare-room/schema/office-account-test-seat-board-postgres.sql cloudflare-room/schema/office-account-test-seat-board-postgres.sql
 COPY cloudflare-room/schema/office-mcp-events-postgres.sql cloudflare-room/schema/office-mcp-events-postgres.sql
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
@@ -35,6 +36,7 @@ COPY cloudflare-room/src/office-account-read.mjs cloudflare-room/src/office-acco
 COPY cloudflare-room/src/office-account-refresh-pg.mjs cloudflare-room/src/office-account-refresh-pg.mjs
 COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-account-refresh.mjs
 COPY cloudflare-room/src/office-account-task-board.mjs cloudflare-room/src/office-account-task-board.mjs
+COPY cloudflare-room/src/office-account-task-request.mjs cloudflare-room/src/office-account-task-request.mjs
 COPY cloudflare-room/src/office-account-owner-bootstrap.mjs cloudflare-room/src/office-account-owner-bootstrap.mjs
 COPY cloudflare-room/src/office-account-owner-cli.mjs cloudflare-room/src/office-account-owner-cli.mjs
 COPY cloudflare-room/src/office-account-test-seat-board.mjs cloudflare-room/src/office-account-test-seat-board.mjs
