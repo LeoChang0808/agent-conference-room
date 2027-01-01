@@ -254,7 +254,9 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
       await tx.lock("owner." + owner);
       const sourceKey = `src:${oid}:${digest(sourceParts.join("\u0000"))}`;
       const seen = await tx.get(sourceKey);
-      if (seen) {
+      // Backends answer null for a missing key (and never store null); any other value, even false, 0 or "", is a
+      // stored pointer and must prove itself below.
+      if (seen !== null && seen !== undefined) {
         // A source pointer counts only if it names this completion's own event: it exists, belongs to this owner and
         // topic, carries exactly this task and Office event and this commit time, is indexed under its seq, and (for
         // events that record it) names this source identity. Anything else is damage: no duplicate, no new event, and
