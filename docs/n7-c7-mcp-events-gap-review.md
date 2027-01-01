@@ -26,14 +26,27 @@ fixture.
 | Return only events the account may discover; check authorization for event and arguments | Dot seat only, scope `office.inbox:read`, live authority plus exact-credential recheck | Meets it. There's no dedicated events scope (see 4) |
 | `whsec_` secret decoding to 24 to 64 bytes | Yes; sealed with AES-256-GCM bound to the subscription ID; never returned or logged | Meets it |
 | Deterministic subscription ID from principal, URL, name and canonical arguments; idempotent create | Yes (`sub_` + SHA-256), owner is the room's Dot seat, not a token | Meets it |
-| Signed verification with `type: "verification"`, fresh single-use challenge, unique `webhook-id`, `X-MCP-Subscription-Id`; 2xx echoing the challenge, constant-time compare; bounded cache; `-32015` with `data.reason` | Yes: 256-bit challenge, `vrf_` ID, signed, constant-time compare, cache keyed by owner, URL and secret (10 minutes in the Test runtime), fixed reason set | Meets it: the page's example response is the JSON body `{"challenge": "…"}` (no content type stated), which is exactly what the verifier requires |
+| Signed verification with `type: "verification"`, fresh single-use challenge, unique `webhook-id`, `X-MCP-Subscription-Id`; 2xx echoing the challenge, constant-time compare; bounded cache; `-32015` with `data.reason` | Yes: 256-bit challenge, `vrf_` ID, signed, constant-time compare, cache keyed by owner, URL and secret (10 minutes in the Test runtime), fixed reason set | Meets it: the page's example response is the JSON body `{"challenge": "…"}` (no content type stated). The verifier needs a JSON object whose `challenge` field matches; other fields beside it are accepted, which the page doesn't forbid |
 | HTTPS only; resolve at connection time, connect to the validated IP with the hostname kept for TLS; block non-public addresses; no redirects, no proxies; same rules for verification and delivery; no credentials or fragments | Yes: DNS names only, port 443, every answer must be public (IANA special-purpose v4 and v6, NAT64, 6to4, Teredo, mapped, 2000::/3 only), pinned first answer, `remoteAddress` rechecked after connect, TLS 1.2+ with system CA, no proxy variables read, 3xx is an error | Meets it in code. Only the synthetic callback has run; the real transport and resolver have never reached the internet (see 3) |
 | Standard Webhooks: `webhook-id` = `eventId`, `webhook-timestamp`, `v1,` HMAC-SHA256 over `id.timestamp.body`, exact bytes, both keys during rotation | Yes, checked against the Standard Webhooks test vector; rotation keeps the old key for `rotationMs` | Meets it. The receiver's timestamp tolerance isn't specified (receiver side) |
 | Payload `eventId`, `name`, `timestamp`, `data`, `cursor`; one event per request; at most 262144 bytes | Yes; `data` is only `taskId` and `officeEventId`; oversized is refused locally | Meets it |
 | 2xx is receipt; bounded exponential retries; same `eventId`, new timestamp and signature; no retry on 410 or 413; duplicates and reordering possible | Yes; 410 also suspends the subscription until refresh; 413 is final; durable leases; duplicates only on lease expiry | Meets it. `Retry-After` is ignored (gap, minor) |
-| Refresh before `refreshBefore` with the last cursor; `ttlMs` rules; `ttlMs: null` only when granting no expiry; stop at expiry; replay with cursor or `truncated: true`; recheck access for the lifetime | Yes; `null` isn't granted (non-null `refreshBefore` returned, which the page allows); per-delivery authority recheck; epoch and generation fence | Meets it |
+| Refresh before `refreshBefore` with the last cursor; `ttlMs` rules; `ttlMs: null` only when granting no expiry; stop at expiry; replay with cursor or `truncated: true`; recheck access for the lifetime | `null` isn't granted (non-null `refreshBefore` returned, which the page allows); per-delivery authority recheck; epoch and generation fence. **Baseline `abf39a1` did not meet the cursor rule:** each envelope carried its own event's seq, so while an earlier event waited for a retry, a later accepted one told ChatGPT to resume past it | Met only with the fix: `8ecfcda` signs each envelope with the committed frontier (tests: out-of-order retry, concurrent in-flight send, refresh, restart, bounded scan) |
 | Unsubscribe by `name`, `arguments`, `url`; idempotent; authorized | Yes, with the exact-credential recheck inside the owner transaction | Meets it |
 | Subscriptions owned by the authenticated principal; user-authored text is data; no model instructions in payloads | Owner key includes tenant, room and Dot seat; payload carries IDs only | Meets it |
+
+## 1a. Source fixes since this review (evidence, source only, default off)
+
+The table above describes `abf39a1` plus these commits, not `abf39a1` alone. Each was reviewed and tested separately; none
+is live.
+- `8ecfcda`: envelope cursor is the committed ack frontier (the baseline violated the cursor rule, see the table).
+- `ec95617`: the exact committed attempt is bound into the report check and the source identity, so a rework attempt that
+  reuses an event id is notified.
+- `a7688fc`, `b2ce6f3`, `a9daba3`: a damaged, rewired or falsy source pointer, or a damaged lower-attempt record, is refused
+  as `source_damaged` instead of read as a duplicate or absence.
+- `60c2f17`, `1397f15`: the default-off sealed callback URL mode (blocker 3 below, once enabled) and the checks before any
+  verification traffic: exact credential and kill switch before the challenge and after its DNS pin, and an existing
+  record that doesn't open in the current mode is refused before any lookup or challenge.
 
 ## 2. Gaps to close before any real provider step
 
@@ -55,9 +68,9 @@ items. Each fix is small, needs its own review, and none widens scope or adds a 
 2. **Eligibility and version acceptance (unverified):** the account or workspace must be eligible (cloud tasks, dots,
    workspace controls, Work Cloud on desktop), and ChatGPT must accept one of the gateway's protocol versions over
    `initialize`. Only an approved real verification can settle both.
-3. **Callback URL at rest:** the URL (its path and query may carry ChatGPT's own routing token, unverified) is stored in plain
-   text in `sub:` records. It's never logged or returned. Proposal: treat it as secret-equivalent and seal it with the existing
-   secret box, or at least keep it out of any backup or export readable by anyone but the operator.
+3. **Callback URL at rest:** in the default test-only mode the URL (its path and query may carry ChatGPT's own routing token,
+   unverified) is stored in plain text in `sub:` records; it's never logged or returned. The sealed mode (`60c2f17`) stores
+   it only encrypted. Remaining step: a real callback must run with `callbackUrlMode: "sealed"`, which needs its own approval.
 
 **Optional (not blockers):**
 4. **MCP 2.0 `server/discover`:** the page accepts Streamable HTTP with `initialize` as an alternative, so 2.0 is a later
@@ -73,8 +86,9 @@ items. Each fix is small, needs its own review, and none widens scope or adds a 
 
 ## 3. Proposed tests (offline unless marked; none run in this change)
 
-- **Verification:** the documented echo `{"challenge": "…"}` accepted, with and without a JSON content type; a plain-text echo
-  and an extra-field or wrong-case echo refused (current behaviour, pinned by a test); replayed challenge refused;
+- **Verification:** the documented echo `{"challenge": "…"}` accepted, with and without a JSON content type, and with extra
+  fields beside it (accepted today; the page doesn't require refusing them); a plain-text echo and a wrong-case field name
+  refused; replayed challenge refused;
   challenge from another subscription refused; slow, oversized, 3xx, non-2xx and TLS-name-mismatch answers each map to a
   fixed reason with nothing stored.
 - **Address and rebinding:** a resolver that returns public then private on the second lookup (the check happens per
