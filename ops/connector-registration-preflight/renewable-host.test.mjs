@@ -137,3 +137,17 @@ test('two-step start arm: watchdog sees stopped first; premature unarmed start r
   }finally{await rm(f.root,{recursive:true,force:true});}
  }
 });
+test('redacted post-start diagnosis retains exact owned component exit status before cleanup',async()=>{
+ const f=await fixture(Date.now(),Date.now()+300000),w=watchdogFixture(f);let steps=0;
+ try{
+  await superviseRenewable(w.plan,{adapter:w.adapter,alive:()=>true,sleep:async()=>{
+   steps++;
+   if(steps===1)await writeFile(w.plan.startedPath,'start\n',{mode:0o600,flag:'wx'});
+   if(steps===2)w.cs.get(w.plan.connectorId).State={Running:true,ExitCode:0,Error:''};
+   if(steps===3)w.cs.get(w.plan.connectorId).State={Running:false,ExitCode:1,OOMKilled:false,Error:'fictional-private-detail'};
+  }});
+  const result=JSON.parse(await readFile(w.plan.resultPath,'utf8'));assert.equal(result.reason,'scope_or_lease_refused');assert.equal(result.failureStage,'running_state');
+  assert.deepEqual(result.componentStates.connector,{running:false,exitCode:1,oomKilled:false,dead:false,restarting:false,hasError:true});
+  assert.doesNotMatch(JSON.stringify(result),/fictional-private-detail/);assert.equal(result.cleaned,true);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});

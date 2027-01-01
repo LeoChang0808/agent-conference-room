@@ -52,14 +52,14 @@ export function validateRenewableWatchdogPlan(p){
  return Object.freeze(structuredClone(p));
 }
 const mountSpec=m=>({type:m.Type,source:m.Type==='volume'?m.Name:m.Source,destination:m.Destination});
-function verifyScope(p,d,{started=false,allowStarting=false}={}){
- const n=d.inspect('network',p.networkId);assert.equal(n.Id,p.networkId);labels('network',n,p.label);
+function verifyScope(p,d,{started=false,allowStarting=false,mark=()=>{}}={}){
+ mark('network');const n=d.inspect('network',p.networkId);assert.equal(n.Id,p.networkId);labels('network',n,p.label);
  assert.equal(n.Driver,'bridge');assert.equal(n.Internal,p.mode==='synthetic');assert.equal(n.EnableIPv6,false);
  assert.equal(n.IPAM.Config.length,1);assert.equal(n.IPAM.Config[0].Subnet,p.inventory.subnet);assert.equal(n.IPAM.Config[0].Gateway,p.inventory.gateway);
  assert.deepEqual(Object.keys(n.Containers??{}),[p.holderId]);
- const [h,c,r]=[p.holderId,p.connectorId,p.relayId].map(id=>{const x=d.inspect('container',id);assert.equal(x.Id,id);return x;});
+ mark('component_inspect');const [h,c,r]=[p.holderId,p.connectorId,p.relayId].map(id=>{const x=d.inspect('container',id);assert.equal(x.Id,id);return x;});
  for(const [x,key] of [[h,'holder'],[c,'connector'],[r,'relay']]){
-  labels('container',x,p.label);assert.equal(x.Image,p.images[key]);assert.equal(x.Config.User,p.user);
+  mark(key+'_identity_config');labels('container',x,p.label);assert.equal(x.Image,p.images[key]);assert.equal(x.Config.User,p.user);
   assert.equal(x.HostConfig.RestartPolicy.Name,'no');assert.deepEqual(x.HostConfig.PortBindings??{},{});
   assert.equal(x.HostConfig.Privileged,false);assert.deepEqual(x.HostConfig.CapAdd??[],[]);
   assert.ok(x.HostConfig.CapDrop.includes('ALL'));assert.ok(x.HostConfig.SecurityOpt.some(v=>v==='no-new-privileges'||v==='no-new-privileges:true'));
@@ -69,25 +69,25 @@ function verifyScope(p,d,{started=false,allowStarting=false}={}){
   assert.ok(!x.HostConfig.PidMode||x.HostConfig.PidMode==='');
   assert.ok(!x.HostConfig.IpcMode||['private','none'].includes(x.HostConfig.IpcMode));
  }
- assert.ok([n.Name,p.networkId].includes(h.HostConfig.NetworkMode));
+ mark('namespace');assert.ok([n.Name,p.networkId].includes(h.HostConfig.NetworkMode));
  assert.equal(Object.keys(h.NetworkSettings.Networks).length,1);assert.equal(Object.values(h.NetworkSettings.Networks)[0]?.NetworkID,p.networkId);
  assert.equal(Object.values(h.NetworkSettings.Networks)[0]?.IPAddress,p.inventory.ip);
  assert.equal(c.HostConfig.NetworkMode,'container:'+p.holderId);assert.equal(r.HostConfig.NetworkMode,'container:'+p.holderId);
- assert.equal(h.State.Running,true);assert.equal(r.State.Running,true);if(!allowStarting)assert.equal(c.State.Running,started);
- assert.deepEqual(h.Config.Entrypoint,['node']);assert.deepEqual(h.Config.Cmd,['-e','setInterval(()=>{},1000)']);assert.equal(h.Mounts.length,0);
+ mark('running_state');assert.equal(h.State.Running,true);assert.equal(r.State.Running,true);if(!allowStarting)assert.equal(c.State.Running,started);
+ mark('entrypoints');assert.deepEqual(h.Config.Entrypoint,['node']);assert.deepEqual(h.Config.Cmd,['-e','setInterval(()=>{},1000)']);assert.equal(h.Mounts.length,0);
  assert.deepEqual(c.Config.Entrypoint,['node','/registration/ops/connector-registration-preflight/renewable-registration.mjs']);
  assert.ok(c.Config.Cmd===null||c.Config.Cmd.length===0);
- const env=envOf(c);assert.equal(env.AI_OFFICE_RENEWABLE_TEST,'true');assert.equal(env.APPROVED_SESSION_SHA,p.sessionSha);
+ mark('connector_config');const env=envOf(c);assert.equal(env.AI_OFFICE_RENEWABLE_TEST,'true');assert.equal(env.APPROVED_SESSION_SHA,p.sessionSha);
  assert.ok(Object.keys(env).every(k=>['PATH','NODE_VERSION','YARN_VERSION','AI_OFFICE_RENEWABLE_TEST','APPROVED_SESSION_SHA'].includes(k)));
- assert.equal(c.Mounts.length,3);
+ mark('connector_mounts');assert.equal(c.Mounts.length,3);
  const mounts=[{type:'bind',source:p.leaseDir,destination:'/run/approved-lease'},
   {type:'bind',source:p.mounts.resolv,destination:'/etc/resolv.conf'},{type:'bind',source:p.mounts.token,destination:'/run/cloudflared-token'}];
  for(const m of c.Mounts)assert.equal(m.RW,false);
  assert.deepEqual(c.Mounts.map(mountSpec).sort((a,b)=>a.destination.localeCompare(b.destination)),mounts.sort((a,b)=>a.destination.localeCompare(b.destination)));
- assert.deepEqual(r.Config.Entrypoint,p.relayEntrypoint);assert.deepEqual(r.Config.Cmd??[],p.relayCmd);
- for(const m of r.Mounts)assert.equal(m.RW,false);
+ mark('relay_config');assert.deepEqual(r.Config.Entrypoint,p.relayEntrypoint);assert.deepEqual(r.Config.Cmd??[],p.relayCmd);
+ mark('relay_mounts');for(const m of r.Mounts)assert.equal(m.RW,false);
  assert.deepEqual(r.Mounts.map(mountSpec).sort((a,b)=>a.destination.localeCompare(b.destination)),[...p.mounts.relay].sort((a,b)=>a.destination.localeCompare(b.destination)));
- return c.State.Running;
+ mark('scope_verified');return c.State.Running;
 }
 function cleanup(p,d){
  const failures=[],owned=new Set(),present=new Set();
@@ -123,40 +123,55 @@ function startRequested(p){
   }finally{closeSync(fd);}
  }catch(e){if(e.code==='ENOENT')return false;throw e;}
 }
+// Capture only bounded exit-state metadata from independently owned exact IDs
+// before deletion. Never log Docker error text, env, args, mounts, child logs,
+// token values or raw assertion data. Failure to inspect is explicit.
+function captureOwnedStates(p,d){
+ return Object.fromEntries([['connector',p.connectorId],['relay',p.relayId],['holder',p.holderId]].map(([key,id])=>{
+  try{
+   const info=d.inspect('container',id);assert.equal(info.Id,id);labels('container',info,p.label);
+   const st=info.State;assert.ok(typeof st.Running==='boolean');
+   return [key,{running:st.Running,exitCode:Number.isSafeInteger(st.ExitCode)?st.ExitCode:null,
+    oomKilled:st.OOMKilled===true,dead:st.Dead===true,restarting:st.Restarting===true,hasError:typeof st.Error==='string'&&st.Error.length>0}];
+  }catch{return [key,{unverified:true}];}
+ }));
+}
 export async function superviseRenewable(plan,{adapter=docker,alive=processAlive,sleep=ms=>new Promise(r=>setTimeout(r,ms)),
   readLease,readSession,clock}={}){
  const p=validateRenewableWatchdogPlan(plan),uid=process.getuid(),getLease=readLease??(()=>readTrustedLease(p.leaseDir,uid)),
   getSession=readSession??(()=>readTrustedLease(p.leaseDir,uid,'session.json'));
- let lease;const started=performance.now(),armedPath=join(dirname(p.readyPath),'armed');let reason='lease_or_deadline',ready=false,seenRunning=false,startMarkerAt=null;
+ let lease;const started=performance.now(),armedPath=join(dirname(p.readyPath),'armed');let reason='lease_or_deadline',ready=false,seenRunning=false,startMarkerAt=null,failureStage='initial_lease';
+ const mark=stage=>{failureStage=stage;};
  try{
   const sessionRaw=getSession();assert.equal(sha(sessionRaw),p.sessionSha);
   lease=createRenewableLease(JSON.parse(sessionRaw),getLease(),clock);
   assert.ok(!existsSync(p.startedPath)&&!existsSync(armedPath));
-  verifyScope(p,adapter);assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
+  verifyScope(p,adapter,{mark});mark('process_liveness');assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
   writeFileSync(p.readyPath,'renewable-watchdog-ready\n',{mode:0o600,flag:'wx'});ready=true;
   for(;;){
-   if(!alive(p.producerPid,p.producerStart)){reason='producer_death';break;}
+   mark('process_liveness');if(!alive(p.producerPid,p.producerStart)){reason='producer_death';break;}
    if(!alive(p.parentPid,p.parentStart)){reason='parent_death';break;}
-   lease.renew(getLease());lease.status(5000);
-   const marker=startRequested(p);
+   mark('lease');lease.renew(getLease());lease.status(5000);
+   mark('start_marker');const marker=startRequested(p);
    if(!marker&&startMarkerAt!==null)throw Error('start marker removed');
    if(marker&&startMarkerAt===null){
     // Still stopped at the time of authorization, not just a stale pre-marker read.
-    verifyScope(p,adapter);lease.status(5000);
+    verifyScope(p,adapter,{mark});mark('arming_lease');lease.status(5000);
     startMarkerAt=performance.now();
     writeFileSync(armedPath,'renewable-watchdog-armed\n',{mode:0o600,flag:'wx'});
    }else{
-    const running=verifyScope(p,adapter,{started:seenRunning,allowStarting:startMarkerAt!==null&&!seenRunning});
+    const running=verifyScope(p,adapter,{started:seenRunning,allowStarting:startMarkerAt!==null&&!seenRunning,mark});
     if(running)seenRunning=true;
-    else if(startMarkerAt!==null&&!seenRunning&&performance.now()-startMarkerAt>=3000)throw Error('start deadline');
+    else if(startMarkerAt!==null&&!seenRunning&&performance.now()-startMarkerAt>=3000){mark('start_deadline');throw Error('start deadline');}
    }
    await sleep(250);
   }
  }catch{reason=ready?'scope_or_lease_refused':'initial_scope_refused';}
  finally{
   lease?.stop();
-  try{cleanup(p,adapter);writeFileSync(p.resultPath,JSON.stringify({reason,cleaned:true,elapsedMs:Math.round(performance.now()-started)})+'\n',{mode:0o600,flag:'wx'});}
-  catch{writeFileSync(p.resultPath,JSON.stringify({reason,cleaned:false})+'\n',{mode:0o600,flag:'wx'});throw Error('renewable cleanup not verified');}
+  const componentStates=captureOwnedStates(p,adapter);
+  try{cleanup(p,adapter);writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,cleaned:true,elapsedMs:Math.round(performance.now()-started)})+'\n',{mode:0o600,flag:'wx'});}
+  catch{writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,cleaned:false})+'\n',{mode:0o600,flag:'wx'});throw Error('renewable cleanup not verified');}
  }
 }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===resolve(process.argv[1]);
