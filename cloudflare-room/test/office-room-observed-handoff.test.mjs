@@ -29,6 +29,7 @@ function memoryDriver() {
     async open(opened) { storage = createMemoryTransactionFixture(); options = opened; return build(); },
     // The memory store survives; only the service is rebuilt, as a process restart would.
     restart: async () => ({ room: room(), who }),
+    async reopen(opened) { options = opened; return { room: room(), who }; },
     key: name => PREFIX + name,
     async content() { return Object.fromEntries(Object.entries(all()).filter(([key]) => !key.startsWith(PREFIX + "audit"))); },
     async audits() {

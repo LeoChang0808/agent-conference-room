@@ -50,6 +50,9 @@ export const OBSERVED_HANDOFF_TYPES=Object.freeze(Object.keys(OBSERVED_RULES));
 const RECEIPT_ID=/^rcpt-[A-Za-z0-9][A-Za-z0-9._-]*$/,SHA256=/^[0-9a-f]{64}$/;
 // handoff.accepted uses "acc-" + receiptId as its event ID, so a receipt leaves room for it.
 const ACCEPTANCE_PREFIX="acc-";
+// With observed handoffs on, new ordinary events may not take these event IDs. Records already
+// stored under them keep their exact replay; only the host learns that its receipt ID is taken.
+const RESERVED_EVENT_ID=/^(?:acc-)?rcpt-/;
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
 function plain(value,depth=0){
@@ -312,7 +315,12 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   const taskKey=root+"task:"+taskId,task=await tx.get(taskKey),creating=type==="task.created"&&!task;
   if(creating)need(isHost(actor),"E_FORBIDDEN",403);else visibleTo(task,actor);
   const previous=await tx.get(keyOf(ref));
-  if(previous){need(previous.contentHash===contentHash,"E_IDEMPOTENCY_MISMATCH",409);return previous.result}
+  const observed=Object.hasOwn(OBSERVED_RULES,type);
+  if(previous){
+   if(observed&&isHost(actor)&&previous.result.event.type!==type)fail("E_RECEIPT_ID_TAKEN",409);
+   need(previous.contentHash===contentHash,"E_IDEMPOTENCY_MISMATCH",409);return previous.result;
+  }
+  if(observedHandoffs&&!observed)need(!RESERVED_EVENT_ID.test(eventId),"E_RESERVED_EVENT_ID");
   validators.types[type](payload);
   need(!CREDENTIAL.test(JSON.stringify(payload)),"E_CREDENTIAL_CONTENT");
   need(!task||!TERMINAL.includes(task.state),"E_TASK_TERMINAL",409);

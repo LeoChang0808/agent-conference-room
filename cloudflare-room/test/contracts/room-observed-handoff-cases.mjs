@@ -1,6 +1,7 @@
 // Observed manual handoffs on the room task service, shared by the memory and
 // PostgreSQL tests. A driver gives: `open(options)` -> { room, who } (host and
-// lead principals or contexts for one fresh room), `content()` (every stored
+// lead principals or contexts for one fresh room), `reopen(options)` (the same
+// stored room and principals under new service options), `content()` (every stored
 // record except audit, as name -> value), `audits()` (audit codes in order) and,
 // optionally, `restart()`. Synthetic values only.
 import assert from "node:assert/strict";
@@ -192,25 +193,70 @@ export function observedHandoffCases(driver) {
       assert.deepEqual(await imports.accept(who.dot, acceptance({ receiptId: longest })), accepted);
     },
 
-    async "ordinary event IDs in the receipt namespace: only that ID is blocked, and a new receipt recovers"() {
-      const { room, who } = await driver.open({ observedHandoffs: true });
+    async "receipt IDs are reserved for new ordinary writes only while observed handoffs are on"() {
+      let { room: off, who } = await driver.open({});
+      await off.write(who.dot, created("t"));
+      const progress = (expectedVersion, eventId, done = "a") => write("t", "progress.posted", expectedVersion, eventId,
+        { done, current: "b", nextCheckpoint: "c" });
+      // Flag off: unchanged, ordinary events may use any valid event ID.
+      const squat = await off.write(who.claude, progress(1, "rcpt-squat"));
+      await off.write(who.claude, progress(2, "acc-rcpt-duet-1"));
+
+      const reopened = await driver.reopen({ observedHandoffs: true }), room = reopened.room;
+      who = reopened.who;
       const imports = createObservedHandoffImport({ room });
-      await room.write(who.dot, created("t"));
-      const progress = (expectedVersion, eventId) => write("t", "progress.posted", expectedVersion, eventId,
-        { done: "a", current: "b", nextCheckpoint: "c" });
-      // An ordinary event already holds rcpt-squat: that receipt ID cannot be used in this task and attempt.
-      await room.write(who.claude, progress(1, "rcpt-squat"));
-      await refused(driver, imports.record(who.dot, delivery({ receiptId: "rcpt-squat" })), "E_IDEMPOTENCY_MISMATCH", 409);
+      // Records stored before keep their exact replay; a changed replay is still a mismatch.
+      assert.deepEqual(await room.write(who.claude, progress(1, "rcpt-squat")), squat);
+      await refused(driver, room.write(who.claude, progress(3, "rcpt-squat", "changed")), "E_IDEMPOTENCY_MISMATCH", 409);
+      // New ordinary writes cannot take either prefix, from a lead or a host.
+      await refused(driver, room.write(who.claude, progress(3, "rcpt-new")), "E_RESERVED_EVENT_ID", 400);
+      await refused(driver, room.write(who.claude, progress(3, "acc-rcpt-new")), "E_RESERVED_EVENT_ID", 400);
+      await refused(driver, room.write(who.dot, write("t", "next_step.set", 3, "rcpt-host",
+        { action: "a", owner: "claude", trigger: "t" })), "E_RESERVED_EVENT_ID", 400);
+      await refused(driver, room.write(who.dot, write("u", "task.created", 0, "rcpt-create", created("u").payload)), "E_RESERVED_EVENT_ID", 400);
+      // Only the exact lower-case prefixes are reserved.
+      for (const eventId of ["Rcpt-ok", "acc-ok", "xrcpt-ok"]) await room.write(who.claude, progress((await room.readTask(who.dot, { taskId: "t" })).version, eventId));
+      // The host is told plainly that an older ordinary event holds its ID; nothing changes.
+      await refused(driver, imports.record(who.dot, delivery({ receiptId: "rcpt-squat" })), "E_RECEIPT_ID_TAKEN", 409);
       await imports.record(who.dot, delivery());
-      // An ordinary event can take the acceptance ID first; that one observation then cannot be accepted.
-      await room.write(who.claude, progress(3, "acc-rcpt-duet-1"));
-      await refused(driver, imports.accept(who.dot, acceptance()), "E_IDEMPOTENCY_MISMATCH", 409);
-      // A stored receipt is never overwritten by an ordinary event with its ID.
-      await refused(driver, room.write(who.claude, progress(4, "rcpt-duet-1")), "E_IDEMPOTENCY_MISMATCH", 409);
+      await refused(driver, imports.accept(who.dot, acceptance()), "E_RECEIPT_ID_TAKEN", 409);
+      // A lead still gets the old answer, and a stored receipt is never overwritten.
+      await refused(driver, room.write(who.claude, write("t", "handoff.observed", 7, "rcpt-squat", payloadOf(delivery({ receiptId: "rcpt-squat" })))),
+        "E_IDEMPOTENCY_MISMATCH", 409);
+      await refused(driver, room.write(who.claude, progress(7, "rcpt-duet-1")), "E_IDEMPOTENCY_MISMATCH", 409);
       // Recovery: record the same observed handoff under a new receipt ID and decide on that one.
       await imports.record(who.dot, delivery({ receiptId: "rcpt-duet-1b" }));
       const accepted = await imports.accept(who.dot, acceptance({ receiptId: "rcpt-duet-1b" }));
       assert.deepEqual([accepted.event.eventId, accepted.task.state], ["acc-rcpt-duet-1b", "assigned"]);
+
+      // Flag off again: the old behavior is back.
+      const again = await driver.reopen({});
+      await again.room.write(again.who.claude, progress(accepted.task.version, "rcpt-after"));
+    },
+
+    async "a lead racing the host for a receipt or acceptance ID never takes it"() {
+      const { room, other = room, who } = await driver.open({ observedHandoffs: true });
+      const imports = createObservedHandoffImport({ room });
+      await room.write(who.dot, created("t"));
+      const version = async () => (await room.readTask(who.dot, { taskId: "t" })).version;
+      const lead = async eventId => other.write(who.claude, write("t", "progress.posted", await version(), eventId,
+        { done: "a", current: "b", nextCheckpoint: "c" }));
+      for (let i = 0; i < 6; i++) {
+        const receiptId = "rcpt-race-" + i;
+        const [host, rival] = await Promise.allSettled([imports.record(who.dot, delivery({ receiptId })), lead(receiptId)]);
+        assert.equal(host.status, "fulfilled", String(host.reason?.code));
+        assert.equal(rival.status, "rejected");
+        assert.ok(["E_RESERVED_EVENT_ID", "E_IDEMPOTENCY_MISMATCH"].includes(rival.reason.code), rival.reason.code);
+        const [decision, rivalAccept] = await Promise.allSettled([imports.accept(who.dot, acceptance({ receiptId })), lead("acc-" + receiptId)]);
+        assert.equal(decision.status, "fulfilled", String(decision.reason?.code));
+        assert.equal(rivalAccept.status, "rejected");
+        assert.ok(["E_RESERVED_EVENT_ID", "E_IDEMPOTENCY_MISMATCH"].includes(rivalAccept.reason.code), rivalAccept.reason.code);
+      }
+      const stored = await driver.content();
+      const types = Object.entries(stored).filter(([key]) => /:event:[0-9]+$/.test(key)).map(([, value]) => value.type);
+      assert.deepEqual(types.filter(type => type === "progress.posted"), []);
+      assert.equal(types.filter(type => type === "handoff.observed").length, 6);
+      assert.equal(types.filter(type => type === "handoff.accepted").length, 6);
     },
 
     async "identical replays after a restart return the stored results"() {

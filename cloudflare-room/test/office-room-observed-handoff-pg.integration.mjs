@@ -65,6 +65,10 @@ test("observed handoffs on a real PostgreSQL", async t => {
       }
       return gates();
     },
+    async reopen(opened) {
+      options = opened;
+      return gates();
+    },
     async restart() {
       await endPools();
       cluster.restart();
