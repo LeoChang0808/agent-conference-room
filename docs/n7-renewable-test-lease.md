@@ -38,3 +38,13 @@ The source-only host components now exist; the prior "not provided" wording abov
 - `Dockerfile.renewable-registration` plus its deny-all allowlist packages only consumer (not host producer/host watchdog) and exact prior pinned Cloudflared+Node base; default false, no new packages. No actual image build, real connector or remote service is performed in this source patch. Actual MAC-to-Linux bind UID must be verified without relaxing 0600/0700. No broad host mounts/token values in the host plan; only reviewed mount paths.
 
 Tests in isolated network-none Node image: `node --test .../renewable-host.test.mjs .../renewable-lease.test.mjs` (opt-in actual UDP loopback as documented). Host tests use fictional RR records and a mock Docker adapter only, no actual dig/Docker mutation. They prove parser/source/TTL/inventory mismatch, atomic exact renewal, producer death, stale lease, absolute cap, authority tamper, exact owned cleanup and foreign-relay no-touch. Mock cleanup is not live Docker topology evidence. No external connection, credential, provider, paid usage or deployment; source remains gated until root reviews, packages and performs separately approved bounded Test.
+
+### Actual internal-only watchdog placeholder lifecycle evidence
+
+`renewable-watchdog-docker-fixture.mjs` additionally exercises the real Docker CLI and watch process on a fresh explicitly internal bridge (fixed isolated 10.253.250.0/28; refuses conflict), holder/relay and connector placeholders. The connector image is locally committed from a stopped network-none cached Node container with a one-line idle script under the expected entrypoint; it contains no Cloudflared binary, no actual credentials, never queries DNS, and mounts only fictional test marker/resolver/lease. No external route or host port, no real volumes, no existing containers touched. The independent watchdog reads exact reviewed IDs/labels/mounts, observes the running synthetic connector, then actual dummy producer process death. Verified exact connector/relay/holder/network removed and no surviving labeled resources. Test image tag is disposable and removed. Source-only fixture run:
+
+```sh
+AI_OFFICE_RENEWABLE_INTERNAL_FIXTURE=true node ops/connector-registration-preflight/renewable-watchdog-docker-fixture.mjs
+```
+
+Actual internal-only result: `renewable_actual_internal_cleanup_pass`, reason `producer_death`, cleaned true, 3140ms. This is real Docker resource cleanup, not an actual provider connection or long-lived guarded cloudflared session.
