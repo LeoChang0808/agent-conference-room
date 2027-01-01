@@ -1,4 +1,4 @@
-# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only, v4: aligned with the C2.1 source)
+# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only, v5: aligned with the C2.2 source)
 
 Status: proposed, design only. v1 on `e790a36`; v2 (this text) on `abf39a1` corrects the provider facts from official
 documentation Leo pointed to, drops the containment claim until negative tests exist, adds Grok Bot's webhook routine as
@@ -103,8 +103,12 @@ whether a VPC Service can be restricted from targets other than its configured o
   and refuses a body longer (413) or shorter than declared (400); a missing or malformed length is 411. No body on GET
   or DELETE, with or without a `content-length` other than `0` (400).
 - **One deadline for the whole request:** 15 s covering reading the request, the binding call and reading the answer.
-  It holds even when the binding or a stream ignores `AbortSignal`: at the deadline the Worker aborts the binding call,
-  cancels open readers without waiting for the cancel to settle, and answers at once (see the status table).
+  It holds even when the binding or a stream ignores `AbortSignal`: at the deadline the Worker first sets an
+  irrevocable expired state, then aborts the binding call, cancels open readers without waiting for the cancel to
+  settle, and answers at once (see the status table). Every read result, the point after admission and the point just
+  before the binding call check that state, so no binding call is ever made after a 408 (even when a cancel makes a
+  pending read settle), no read result is used after the deadline, and a binding answer that arrives after the 502 has
+  its body cancelled unread, without waiting, and left unlocked.
 - **Response:** buffered and bounded at 262,144 bytes (as A's relay). The gateway answers JSON and refuses `GET /mcp`
   streams today, so nothing is streamed through; an over-long answer is never cut and forwarded (status table).
 - **Headers out:** pass the edge's status and body unchanged; pass only the relay's list (`content-type`,
@@ -126,10 +130,14 @@ whether a VPC Service can be restricted from targets other than its configured o
   Never "failed" for a request that may have been delivered (ADR invariant); never a retry; never a followed redirect
   (`redirect: "manual"`).
 - **Statuses passed from the edge:** 200-299 and 400-599 as they are. 204, 205 and 304 pass without a body and without
-  an exception. 1xx is refused (502 above). The only 3xx passed is the edge's OAuth 302 from `POST /authorize` to a
-  registered callback (`https://claude.ai/api/mcp/auth_callback`, or an https host on or under `chatgpt.com` or
-  `openai.com`, no user info, port or fragment) whose query carries exactly one `iss` equal to `https://<public host>`.
-  Any other redirect, including a 302 from `GET /authorize`, 303 or 307, becomes a 502.
+  an exception. 1xx is refused (502 above). The only 3xx passed is a 302 from `POST /authorize` whose `Location` has the
+  shape of a provider callback (`https://claude.ai/api/mcp/auth_callback` exactly, or any https path on a host on or
+  under `chatgpt.com` or `openai.com`; no user info, port or fragment) and exactly one `iss` equal to
+  `https://<public host>`. Any other redirect, including a 302 from `GET /authorize`, 303 or 307, becomes a 502.
+- **Redirect trust boundary:** the Worker checks that shape only. It does not know which callback each client
+  registered, so an unregistered https path under `chatgpt.com` would pass the Worker. The edge is what enforces the
+  exact registered redirect URI for each client (RFC 6749 4.1.2.1) before it ever answers 302. The Worker keeps no list
+  of registered callbacks, and none should be added without a reviewed contract.
 - **Rate shield (optional):** key = route + first 16 hex of SHA-256(Authorization) for `/mcp`, route alone for OAuth
   paths; coarse, per location. The hash input is never logged or stored; the edge's per-seat limits remain the real ones.
 - **Logging:** Workers observability off or limited to route, method, status, duration bucket and a random request ID.
@@ -293,7 +301,7 @@ automatic retries. What this design relies on, from N8:
 - Worker module written as a plain ES module with a `fetch(request, env)` handler and no Cloudflare packages, so it runs
   under `node --test` with Node 22's `Request`/`Response` and a fake `env.EDGE.fetch`. No wrangler install needed for
   these tests.
-- Done in `ops/connector-ingress-worker/worker.test.mjs` (18 tests, C2 + C2.1); the list below is what they cover.
+- Done in `ops/connector-ingress-worker/worker.test.mjs` (23 tests, C2 + C2.1 + C2.2); the list below is what they cover.
 - Route-table and redirect-target parity with the edge (`EDGE_PATHS`, `CLAUDE_HOSTED_REDIRECT_URI`,
   `OPENAI_REDIRECT_DOMAINS`); 404/405 without a subrequest; query refused
   except `GET /authorize`; header allowlist (every dropped header, including spoofed `x-forwarded-proto` and `cf-*`);
@@ -303,7 +311,11 @@ automatic retries. What this design relies on, from N8:
   hop-by-hop headers and Connection nominations; raw paths where visible; bodies on GET/DELETE; URL and query bounds;
   204/205/304 bodyless and 1xx refused; 12 refused redirect shapes; the deadline against five stalls (inbound body
   stall, inbound overflow whose cancel never settles, a binding ignoring `AbortSignal`, a stalled response body,
-  response overflow whose cancel never settles) with a 10 ms deadline racing 60 ms.
+  response overflow whose cancel never settles) with a 10 ms deadline racing 60 ms; no late effects after the deadline
+  (a POST whose declared bytes arrive without end of stream, where the cancel ends the pending read; stalled bodyless GET
+  and DELETE; a binding answer after the 502, with and without a cancel that never settles: no call after 408, the late
+  body unread, cancelled once and unlocked); and the redirect trust boundary (an unregistered chatgpt.com path passes
+  the Worker's shape check, which is the edge's to refuse).
 - End-to-end offline: the fake `EDGE` forwards into the real connector edge over a temp Unix socket through a test copy
   of session A's adapter contract (once it exists), so OAuth discovery, authorize, token and an MCP `initialize` and
   `tools/list` pass through unchanged, with fictional clients and pairing.
@@ -335,7 +347,7 @@ Each step stops traffic by itself; do them in order and confirm after each:
 
 ## 11. Minimal next step
 
-**Done in C-ext2 and C2.1 (source only):** `ops/connector-ingress-worker/worker.mjs` with `worker.test.mjs` implements section 3.1
+**Done in C-ext2, C2.1 and C2.2 (source only):** `ops/connector-ingress-worker/worker.mjs` with `worker.test.mjs` implements section 3.1
 (without the optional rate shield and source-range checks, which stay out until a live need is shown), default off,
 no imports, no deployment file; offline tests include the real edge and gateway behind a fake VPC binding. What follows
 is what remains. These tests prove the Worker's own logic under Node only, not behavior on Cloudflare and not any
