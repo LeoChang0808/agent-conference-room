@@ -64,6 +64,7 @@ COPY cloudflare-room/src/office-meeting-mcp.mjs cloudflare-room/src/office-meeti
 COPY cloudflare-room/src/office-room-meeting-thread-pg.mjs cloudflare-room/src/office-room-meeting-thread-pg.mjs
 COPY ops/seat-test-runtime/meeting.mjs ops/seat-test-runtime/meeting.mjs
 COPY cloudflare-room/src/office-meeting-status.mjs cloudflare-room/src/office-meeting-status.mjs
+COPY cloudflare-room/src/office-account-meeting-status-pg.mjs cloudflare-room/src/office-account-meeting-status-pg.mjs
 COPY cloudflare-room/src/office-meeting-view.mjs cloudflare-room/src/office-meeting-view.mjs
 COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
 COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs

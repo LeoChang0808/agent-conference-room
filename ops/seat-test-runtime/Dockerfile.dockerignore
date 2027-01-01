@@ -49,6 +49,7 @@
 !cloudflare-room/src/office-room-meeting-thread-pg.mjs
 !ops/seat-test-runtime/meeting.mjs
 !cloudflare-room/src/office-meeting-status.mjs
+!cloudflare-room/src/office-account-meeting-status-pg.mjs
 !cloudflare-room/src/office-meeting-view.mjs
 !cloudflare-room/src/office-quota-model.mjs
 !cloudflare-room/src/office-quota-pg.mjs
