@@ -31,14 +31,9 @@ limits = { connectTimeoutMs ≤ 5000, timeoutMs ≤ 10000, maxRequestBytes = 262
 - **時間：** 連線加 TLS 握手 ≤ `connectTimeoutMs`，整個交換 ≤ `min(timeoutMs, limits.timeoutMs)`；`signal` 中止立刻結束。都回 `timeout`。
 - **`maxInFlight`** 從連線開始算到 socket 真的 `close` 為止，不是 promise 結束就算；對方不理會關閉時，名額一直被占著（有測試）。
 
-## 需要改 G2 的地方（沒改，交給 G session）
+## 與 G2 的銜接
 
-1. **`postSigned` 把 transport 丟出的 `blocked_address` 和 `response_too_large` 變成 `unreachable`。** 現在 catch 只保留 `timeout` 和 `tls`。所以 socket 連到別的位址、header 太大，G2 看到的是 `unreachable`（仍然不送、照樣重試，只是原因不精確）。建議 `src/office-mcp-events-delivery.mjs` 的 `postSigned` catch 改成：
-   ```js
-   return { reason: ["timeout", "tls", "blocked_address", "response_too_large"].includes(error?.reason) ? error.reason : "unreachable" };
-   ```
-   body 超過上限那條路不受影響（transport 回 cap + 1 bytes，G2 自己判斷）。
-2. **G2 的 13 個 delivery cases 沒辦法換 transport 重跑。** `test/contracts/mcp-events-delivery-cases.mjs` 裡每個 case 都用 `harness(backend())`，固定用 `mockTransport()`。建議讓 case 的參數多一個 `transport` 工廠：`run({ backend, transport })`，每個 `harness(backend(), …)` 多傳 `transport: transport?.()`，而 mock 的 `sent`／`script` 由一個包住真 transport 的 adapter 提供。這裡改用 G2 的 `createDestinationGuard`、`createCallbackVerifier`、`postSigned` 加上這個 transport 做端對端測試（驗證 challenge、簽章涵蓋線上 bytes、redirect、太大、TLS、204）。
+G session 的 transport hooks（6cc3002）之後：`postSigned` 保留 transport 的 `blocked_address` 與 `response_too_large`，G2 的 delivery cases 接受 `run({ backend, transport })`。這裡的測試用一個 adapter（`g3Transport`，有 mock 的 `post`、`sent`、`script`）把 G2 的每個 delivery case 都改走這個 transport：每次 POST 都是記憶體上的真 TLS，伺服端照 mock 的 script（echo、狀態碼、hang、lost、函式）回應。
 
 ## 未做、未定
 
@@ -49,7 +44,7 @@ limits = { connectTimeoutMs ≤ 5000, timeoutMs ≤ 10000, maxRequestBytes = 262
 ## 測試
 
 ```sh
-node --test test/office-mcp-events-transport.test.mjs   # 17，需要 openssl；不開 port、不連網路
+node --test test/office-mcp-events-transport.test.mjs   # 36（17 個 G3 自己的，加上 G2 的 19 個 delivery case 走 G3 transport）；需要 openssl；不開 port、不連網路
 ```
 
 測試開始時用 openssl 在暫存目錄產生一次性的 CA 與四張憑證（正確名稱、錯誤名稱、過期、自簽），結束就刪掉，從不寫進專案目錄或 commit。TLS 跑在 `duplexPair()` 的記憶體串流上：伺服端是 `TLSSocket({ isServer: true })`，客戶端是 `tls.connect({ socket })`，測試自己的 connect 包裝加上測試 CA 和模擬的 `remoteAddress`。

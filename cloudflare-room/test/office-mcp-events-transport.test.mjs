@@ -12,6 +12,8 @@ import { duplexPair } from "node:stream";
 import test, { after, before } from "node:test";
 import tls from "node:tls";
 import { createCallbackVerifier, createDestinationGuard, postSigned, signWebhook } from "../src/office-mcp-events-delivery.mjs";
+import { createMemoryEventsBackend } from "../src/office-mcp-events-store.mjs";
+import { CASES as G2_CASES } from "./contracts/mcp-events-delivery-cases.mjs";
 import { createPinnedHttpsTransport, createPublicResolver, normalizeAddress, RESOLVER_LIMIT_BOUNDS,
   TRANSPORT_LIMIT_BOUNDS } from "../src/office-mcp-events-transport.mjs";
 
@@ -389,8 +391,10 @@ test("end to end with G2: verification over real TLS, and G2's mapping of redire
   assert.deepEqual(await post(memory({ leaf: "wrong" }).connect), { reason: "tls" });
   assert.deepEqual(await post(memory({ serve: answer("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n") }).connect),
     { status: 204, body: Buffer.alloc(0) });
-  // G2's postSigned turns any thrown reason other than timeout and tls into unreachable (see the doc's interface note).
-  assert.deepEqual(await post(memory({ remote: "10.0.0.7" }).connect), { reason: "unreachable" });
+  // A socket that ends up at another address: G2's postSigned keeps the transport's reason.
+  assert.deepEqual(await post(memory({ remote: "10.0.0.7" }).connect), { reason: "blocked_address" });
+  assert.deepEqual(await post(memory({ serve: answer("HTTP/1.1 200 OK\r\nx-pad: " + "a".repeat(LIMITS.maxHeaderBytes) + "\r\n\r\n") }).connect),
+    { reason: "response_too_large" });
 });
 
 test("normalizeAddress", () => {
@@ -401,3 +405,37 @@ test("normalizeAddress", () => {
   assert.equal(normalizeAddress("example.net"), null);
   assert.equal(normalizeAddress(undefined), null);
 });
+
+/**
+ * G3's transport with the mock's test surface ({ post, sent, script }) for G2's delivery cases: every post goes
+ * over real TLS on an in-memory pair, and the server answers the way the mock's script step says
+ * ("echo", a status code, "hang", "lost", or a function of the request returning { status, body }).
+ */
+function g3Transport() {
+  const sent = [], script = [];
+  return {
+    sent, script,
+    post(request) {
+      const entry = { ...request, body: Buffer.from(request.body) };
+      sent.push(entry);
+      const step = script.shift() ?? "echo";
+      const serve = async (server, wire) => {
+        if (step === "hang") return;
+        if (step === "lost") return server.end();
+        let response;
+        if (step === "echo") {
+          const parsed = JSON.parse(wire.body.toString());
+          response = { status: 200, body: Buffer.from(parsed.type === "verification" ? JSON.stringify({ challenge: parsed.challenge }) : "{}") };
+        } else if (typeof step === "function") response = await step(entry);
+        else response = { status: step, body: Buffer.from("{}") };
+        if (server.destroyed) return;
+        server.end(Buffer.concat([Buffer.from(`HTTP/1.1 ${response.status} X\r\ncontent-length: ${response.body.length}\r\n\r\n`), response.body]));
+      };
+      return transportFor(memory({ serve }).connect, { limits: { ...LIMITS, timeoutMs: 10000, connectTimeoutMs: 5000, maxInFlight: 16 } })
+        .post(request);
+    },
+  };
+}
+for (const [name, run] of G2_CASES) {
+  test("G2 delivery case over G3's transport: " + name, () => run({ backend: createMemoryEventsBackend, transport: g3Transport }));
+}
