@@ -80,7 +80,11 @@ export async function startAccountRelay({ socketPath, targetPort, maxConnections
     open.add(pair);
     const end = () => { open.delete(pair); client.destroy(); upstream.destroy(); };
     client.on("error", end).on("close", end);
-    upstream.on("error", end).on("close", end);
+    upstream.on("error", end).on("close", hadError => {
+      // A graceful upstream EOF is already propagated by pipe(). Destroying the
+      // downstream here discards its buffered writes when the peer is slow.
+      if (hadError || !upstream.readableEnded) end();
+    });
     client.setTimeout(LIMITS.timeoutMs, end);
     client.pipe(upstream).pipe(client);
   });
@@ -157,6 +161,8 @@ export function createPreviewHandler({ enabled, port, upstream, limits = LIMITS 
       }
       out.connection = "close";
       res.writeHead(response.statusCode, out);
+      response.on("aborted", () => fail(502));
+      response.on("error", () => fail(502));
       response.pipe(res);
       response.on("end", () => { done = true; });
     });

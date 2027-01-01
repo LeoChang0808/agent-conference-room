@@ -349,6 +349,42 @@ test("relay to Account: the relay dials only the Account server's own loopback p
   assert.deepEqual(attempts, [{ path: relaySocket }, { host: "127.0.0.1", port: ACCOUNT }]);
 });
 
+test("large Account response reaches a slow preview client intact after upstream EOF", { timeout: 10000 }, async () => {
+  const dir = scratch(), body = Buffer.alloc(1024 * 1024, 0x5a);
+  const inner = join(dir, "inner", "http.sock"), frontPath = join(dir, "front", "preview.sock");
+  const account = createServer((req, res) => {
+    res.writeHead(200, { "Content-Length": body.length, Connection: "close" });
+    res.end(body);
+  });
+  await listenOnSocket(account, inner);
+  const relayPath = join(dir, "relay", "http.sock");
+  const relay = await startAccountRelay({ socketPath: relayPath, targetPort: ACCOUNT, connect: () => createConnection({ path: inner }) });
+  const front = createPreviewServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: relayPath, port: ACCOUNT } }));
+  await listenOnSocket(front, frontPath);
+  try {
+    const received = await new Promise((resolve, reject) => {
+      const req = request({ socketPath: frontPath, path: "/", headers: { Host: HOST }, agent: false, timeout: 5000 }, res => {
+        const chunks = [];
+        res.on("data", chunk => chunks.push(chunk));
+        res.on("aborted", () => reject(new Error("truncated response")));
+        res.on("error", reject);
+        res.on("end", () => resolve(Buffer.concat(chunks)));
+        res.pause();
+        setTimeout(() => res.resume(), 150);
+      });
+      req.on("timeout", () => req.destroy(new Error("response timed out")));
+      req.on("error", reject);
+      req.end();
+    });
+    assert.deepEqual(received, body);
+  } finally {
+    front.closeAllConnections();
+    await new Promise(resolve => front.close(resolve));
+    await relay.close();
+    await new Promise(resolve => account.close(resolve));
+  }
+});
+
 test("relay to Account: shutdown ends open connections at once, removes the socket, and the preview then answers 502", async () => {
   const dir = scratch();
   const c = await chain(dir);
