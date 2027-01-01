@@ -1,0 +1,152 @@
+// Package M: the edge-only core link. A second Unix socket on core, separate from the core link the gateway uses
+// (link.mjs), for the external connector edge (ops/connector-edge, uid 65532). Off unless AI_OFFICE_EDGE_LINK_ENABLED
+// is exactly "true" (compose.edge-link.json); there is no TCP listener and no fallback to one.
+//
+// What keeps it apart from the core link:
+//   - its own volume and directory: owned by core, group AI_OFFICE_EDGE_LINK_GID (never core's own group, which every
+//     runtime container shares, and never root's), mode 0710 (setgid allowed): the edge's group may pass through but
+//     not list or write. The socket is 0660 in that group. Anything else at the path, or any other mode, stops core.
+//   - its own signing key (office-edge-link-key.mjs): never the core link key, bound to core's tenant and room, with
+//     the HMAC key derived from that binding, so a request signed for another tenant or room does not verify here.
+//   - its own Host (core.edge-link), nonce caches, in-flight bounds and handler instances.
+//   - a route allowlist: the seat gate path, and the events path only when core runs MCP Events. Any other path is
+//     a fixed 404. On the events path core inspects the bearer itself and accepts only the Dot seat, on the first
+//     inspection and on every recheck G1 asks for.
+// Everything behind it is the core's existing handlers: the P1 "test-seat" gate with the room lock and checkpoint
+// decides every operation (revocation, expiry, epoch), and events keep their transaction recheck.
+import { createServer } from "node:http";
+import { chmod, chown, lstat, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { createCoreSeatGateHandler, createCoreSeatGateNodeListener, CORE_SEAT_GATE_PATH } from "../../cloudflare-room/src/office-core-seat-gate.mjs";
+import { createCoreEventsHandler, createCoreLinkRouter, CORE_EVENTS_PATH } from "../../cloudflare-room/src/office-mcp-events-core.mjs";
+import { EDGE_LINK_HOST, edgeLinkIdentity, readEdgeLinkKeyFile, sameSecret } from "../../cloudflare-room/src/office-edge-link-key.mjs";
+import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
+import { readOwnerFile } from "./files.mjs";
+import { GATE_LIMITS } from "./layout.mjs";
+
+export const EDGE_LINK_FLAG = "AI_OFFICE_EDGE_LINK_ENABLED";
+export const EDGE_LINK_GID = "AI_OFFICE_EDGE_LINK_GID";
+// Values for this Test runtime, not approved production limits; smaller than the gateway's link.
+export const EDGE_LINK_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 8, callTimeoutMs: 10000, clockSkewMs: 5000,
+  maxNonces: 4096 });
+export const EDGE_LINK_EVENTS_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 4, callTimeoutMs: 10000, clockSkewMs: 5000,
+  maxNonces: 4096 });
+
+const coded = code => Object.assign(new Error(code), { code });
+const closeServer = server => new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections?.(); });
+
+/** Where the edge link lives in the core container (root "/" there; tests pass a temporary directory). */
+export function edgeLinkPaths(root = "/") {
+  return Object.freeze({
+    dir: join(root, "edge-link"),                      // volume ai-office-edge-link (memory), shared with the edge only
+    socket: join(root, "edge-link/core.sock"),
+    key: join(root, "secrets/edge-link/key.json"),     // core's copy of the edge link key (read-only bind, owner 999, 0600)
+  });
+}
+
+/** null when off; { gid } when AI_OFFICE_EDGE_LINK_ENABLED is exactly "true". Any other value of the flag is refused. */
+export function edgeLinkSettings(env = {}) {
+  if (env[EDGE_LINK_FLAG] === undefined) {
+    if (env[EDGE_LINK_GID] !== undefined) throw coded("E_EDGE_LINK_SETTINGS");
+    return null;
+  }
+  if (env[EDGE_LINK_FLAG] !== "true") throw coded("E_EDGE_LINK_SETTINGS");
+  const text = env[EDGE_LINK_GID];
+  if (typeof text !== "string" || !/^[1-9][0-9]{0,9}$/.test(text) || Number(text) > 2147483646) throw coded("E_EDGE_LINK_GID");
+  return Object.freeze({ gid: Number(text) });
+}
+
+/**
+ * The directory: a real directory owned by core, in the edge group, mode 0710 (the setgid bit may be set). The
+ * group is never core's own primary group or root's.
+ */
+async function checkDirectory(dir, gid, ids) {
+  if (gid === 0 || gid === ids.gid) throw coded("E_EDGE_LINK_GID");
+  const info = await lstat(dir).catch(() => null);
+  if (!info || !info.isDirectory() || info.uid !== ids.uid || info.gid !== gid || (info.mode & 0o777) !== 0o710 ||
+    (info.mode & 0o5000) !== 0) throw coded("E_EDGE_LINK_UNSAFE");
+}
+
+/** Listens on the edge socket: a leftover socket of core's is replaced, anything else stops the start; 0660, edge group. */
+export async function listenOnEdgeLink(server, socketPath, gid, ids = processIds()) {
+  await checkDirectory(dirname(socketPath), gid, ids);
+  const existing = await lstat(socketPath).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+  if (existing) {
+    if (!existing.isSocket() || existing.uid !== ids.uid) throw coded("E_SOCKET_PATH_TAKEN");
+    await unlink(socketPath);
+  }
+  const previous = process.umask(0o117);
+  try {
+    await new Promise((resolve, reject) => server.once("error", reject).listen(socketPath, resolve));
+  } finally {
+    process.umask(previous);
+  }
+  try {
+    const made = await lstat(socketPath);
+    if (made.gid !== gid) await chown(socketPath, -1, gid); // a setgid directory already gave it the group
+    await chmod(socketPath, 0o660);
+    const info = await lstat(socketPath);
+    if (!info.isSocket() || info.uid !== ids.uid || info.gid !== gid || (info.mode & 0o777) !== 0o660) throw coded("E_EDGE_LINK_UNSAFE");
+  } catch (error) {
+    await closeServer(server);
+    throw error.code === "E_EDGE_LINK_UNSAFE" ? error : coded("E_EDGE_LINK_UNSAFE");
+  }
+}
+
+const processIds = () => ({ uid: process.getuid(), gid: process.getgid() });
+
+/**
+ * The router behind the edge socket: the seat gate, and the events path only with an events route. Both use the
+ * edge link identity and Host, and their own nonce caches and bounds.
+ */
+export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log = () => {} }) {
+  const seatGate = createCoreSeatGateHandler({ enabled: true, killSwitch, openStore, checkpoint, now, sleep, ...room,
+    gateLimits: GATE_LIMITS, identity, allowedHost: EDGE_LINK_HOST, limits: EDGE_LINK_LIMITS,
+    log: entry => log({ link: "edge", path: "seat-gate", ...entry }) });
+  const routes = { [CORE_SEAT_GATE_PATH]: seatGate };
+  if (eventsRoute) {
+    const gate = createSeatCredentialTaskGate({ openStore, ...room, now, limits: GATE_LIMITS.limits,
+      requestsPerMinute: GATE_LIMITS.requestsPerMinute, cursorTtlMs: GATE_LIMITS.cursorTtlMs, enabled: true, profile: "test-seat",
+      checkpoint });
+    // Only the Dot seat's events go over the edge link; the check runs on each inspection, rechecks included.
+    const dotOnly = async bearer => {
+      const seen = await gate.inspect(bearer);
+      if (seen?.seat !== "dot") throw coded("E_FORBIDDEN");
+      return seen;
+    };
+    routes[CORE_EVENTS_PATH] = createCoreEventsHandler({ enabled: true, killSwitch, identity, allowedHost: EDGE_LINK_HOST,
+      limits: EDGE_LINK_EVENTS_LIMITS, inspect: dotOnly, route: eventsRoute, now, sleep,
+      log: entry => log({ link: "edge", path: "events", ...entry }) });
+  }
+  return createCoreLinkRouter(routes);
+}
+
+/**
+ * Core side: reads core's copy of the edge link key (refused if it is the core link key), checks its binding
+ * against core's own room and, with events, core's tenant, and listens on the edge socket.
+ * `tenant` is the events tenant when events run, else null (the key's tenant is then taken; the room still binds).
+ */
+export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, tenant = null, openStore,
+  checkpoint, eventsRoute = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds() }) {
+  if (!settings) throw coded("E_EDGE_LINK_OFF");
+  if (dirname(paths.socket) === dirname(linkSocket) || paths.dir !== dirname(paths.socket)) throw coded("E_EDGE_LINK_SHARED");
+  const key = await readEdgeLinkKeyFile(paths.key, { owner: ids.uid });
+  // Never the core link key: not its key ID, not its secret.
+  try {
+    const link = JSON.parse(readOwnerFile(linkSecret));
+    const linkKey = Buffer.from(String(link.secret), "base64url");
+    const shared = link.keyId === key.keyId || sameSecret(linkKey, key.secret);
+    linkKey.fill(0);
+    if (shared) throw coded("E_EDGE_LINK_KEY_SHARED");
+  } catch (error) {
+    key.secret.fill(0);
+    throw error.code === "E_EDGE_LINK_KEY_SHARED" ? error : coded("E_EDGE_LINK_KEY_UNSAFE");
+  }
+  const expected = { tenant: tenant ?? key.binding.tenant, officeId: room.officeId, roomId: room.roomId };
+  const identity = edgeLinkIdentity(key, expected);
+  const handler = createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log });
+  const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
+    createCoreSeatGateNodeListener(handler, { maxBodyBytes: EDGE_LINK_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
+  await listenOnEdgeLink(server, paths.socket, settings.gid, ids);
+  return Object.freeze({ socketPath: paths.socket, binding: expected, events: Boolean(eventsRoute), close: () => closeServer(server) });
+}
