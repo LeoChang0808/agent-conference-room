@@ -8,7 +8,10 @@ import { createAccountLogout } from "../src/office-account-logout.mjs";
 import { createAccountReadRepository } from "../src/office-account-read.mjs";
 import { createAccountSessionRefresh } from "../src/office-account-refresh.mjs";
 import { bootstrapOwner, consumeOwnerClaim, issueOwnerClaim, revokeOwnerSessions } from "../src/office-account-owner-bootstrap.mjs";
-import { runOwnerCommand } from "../src/office-account-owner-cli.mjs";
+import { checkClaimOut, runOwnerCommand, writeClaimFile } from "../src/office-account-owner-cli.mjs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createPortableAccountServer } from "../src/portable-account-server.mjs";
 import { NOW } from "./contracts/account-read-cases.mjs";
 import { SCOPE, call, seedHttp } from "./support/account-http.mjs";
@@ -126,9 +129,34 @@ test("the owner steps and the operator surface refuse bad input before touching 
   assert.deepEqual(await consumeOwnerClaim({ pool, environment: "test", accountOfficeId: "office-acct-a", code: "short", now }),
     { status: "unknown" }, "A malformed code never reaches the database");
   const err = [];
-  for (const args of [[], ["claim", "issue", "9", "--account-office", "office-acct-a"], ["claim", "issue", "2"],
+  for (const args of [[], ["claim", "issue", "9", "--account-office", "office-acct-a", "--out", "/x"], ["claim", "issue", "2"],
+    ["claim", "issue", "2", "--account-office", "office-acct-a"],
     ["bootstrap", "--account-office", "office-acct-a"], ["session", "revoke"], ["login"]]) {
     assert.equal(await runOwnerCommand(args, { pool, stdout: { write() {} }, stderr: { write: text => err.push(text) } }), 2, JSON.stringify(args));
   }
   assert.ok(err.every(line => line.startsWith("usage:")));
+});
+
+test("the claim file is new, 0600, in an owner-only directory, never through a link", () => {
+  const root = mkdtempSync(join(tmpdir(), "owner-claim-"));
+  const dir = join(root, "out");
+  mkdirSync(dir, { mode: 0o700 });
+  const file = join(dir, "owner.code");
+  assert.equal(checkClaimOut(file), file);
+  writeClaimFile(file, "c".repeat(43));
+  assert.equal(lstatSync(file).mode & 0o777, 0o600);
+  assert.equal(readFileSync(file, "utf8"), "c".repeat(43) + "\n");
+  const code = path => { try { checkClaimOut(path); return "ok"; } catch (error) { return error.code; } };
+  assert.equal(code(file), "E_OUT_EXISTS");
+  assert.throws(() => writeClaimFile(file, "d".repeat(43)), { code: "E_OUT_EXISTS" });
+  assert.equal(readFileSync(file, "utf8"), "c".repeat(43) + "\n", "Never overwritten");
+  symlinkSync(join(root, "elsewhere"), join(dir, "link.code"));
+  assert.equal(code(join(dir, "link.code")), "E_OUT_EXISTS", "A dangling link counts as taken");
+  for (const path of ["relative.code", dir + "/a/../b.code", dir + "/", join(root, "missing", "x.code")]) assert.equal(code(path), "E_OUT_UNSAFE", path);
+  const open = join(root, "open");
+  mkdirSync(open, { mode: 0o700 });
+  chmodSync(open, 0o750);
+  assert.equal(code(join(open, "x.code")), "E_OUT_UNSAFE", "A directory readable by the group is refused");
+  symlinkSync(dir, join(root, "dirlink"));
+  assert.equal(code(join(root, "dirlink", "y.code")), "E_OUT_UNSAFE", "A linked directory is refused");
 });

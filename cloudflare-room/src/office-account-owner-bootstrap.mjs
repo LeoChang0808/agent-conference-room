@@ -13,9 +13,13 @@
 //                           and one owner. No identity row, session or grant.
 //   issueOwnerClaim         a 5-minute, single-use code for a 1-8 hour session.
 //                           Earlier unused codes are retired. Digest only.
-//   consumeOwnerClaim       exact one use: the winner creates the session (token
-//                           and CSRF digests only) and gets the raw values once.
+//   consumeOwnerClaim       exact one use, under the same lock as issue and revoke,
+//                           with the clock read after the lock: the winner creates
+//                           the session (token and CSRF digests only) and gets the
+//                           raw values once. A revoke never returns while a session
+//                           it raced with stays live.
 //   revokeOwnerSessions     revokes every session and unused code of the owner.
+//   retireOwnerClaims       retires unused codes only (a claim file that failed to write).
 
 import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -140,9 +144,12 @@ export async function bootstrapOwner({ pool, environment, accountOfficeId, accou
 }
 
 // The office's one live owner: unrevoked membership and account. Anything else is refused.
+// FOR SHARE holds the owner's rows until commit, so a concurrent revocation of
+// the membership or account waits for this transaction and then takes effect.
 const OWNER = `SELECT m.account_id FROM account_synthetic.account_memberships m
   JOIN account_synthetic.accounts a ON a.environment = m.environment AND a.account_id = m.account_id
-  WHERE m.environment = $1 AND m.office_id = $2 AND m.role = 'owner' AND m.revoked_at IS NULL AND a.revoked_at IS NULL`;
+  WHERE m.environment = $1 AND m.office_id = $2 AND m.role = 'owner' AND m.revoked_at IS NULL AND a.revoked_at IS NULL
+  FOR SHARE OF m, a`;
 
 /** A single-use code, valid 5 minutes, for one session of `hours` (1 to 8). Returns { code, expiresAt, hours }. */
 export async function issueOwnerClaim({ pool, environment, accountOfficeId, hours, now, random = randomBytes } = {}) {
@@ -180,6 +187,10 @@ export async function consumeOwnerClaim({ pool, environment, accountOfficeId, co
   accountScope(accountOfficeId);
   if (typeof code !== "string" || !CODE.test(code)) return { status: "unknown" };
   return transaction(pool, async client => {
+    // The same lock as issue and revoke, taken before the clock is read: a revoke
+    // either finishes before this starts or waits for this session and revokes it,
+    // and a code that expired while waiting is refused.
+    await client.query(LOCK);
     const at = now();
     // The row lock makes the first committed UPDATE the only winner.
     const { rows: claims } = await client.query(`UPDATE ${TABLE} SET consumed_at = $4
@@ -212,5 +223,18 @@ export async function revokeOwnerSessions({ pool, environment, accountOfficeId, 
     const claims = await client.query(`UPDATE ${TABLE} SET consumed_at = $3
       WHERE environment = $1 AND office_id = $2 AND consumed_at IS NULL RETURNING 1`, [environment, accountOfficeId, at]);
     return { sessions: sessions.rows.length, claims: claims.rows.length };
+  });
+}
+
+/** Retires every unused code of the office without touching sessions (a failed claim file write). Returns { claims }. */
+export async function retireOwnerClaims({ pool, environment, accountOfficeId, now } = {}) {
+  validPool(pool);
+  validClock(now);
+  accountScope(accountOfficeId);
+  return transaction(pool, async client => {
+    await client.query(LOCK);
+    const claims = await client.query(`UPDATE ${TABLE} SET consumed_at = $3
+      WHERE environment = $1 AND office_id = $2 AND consumed_at IS NULL RETURNING 1`, [environment, accountOfficeId, now()]);
+    return { claims: claims.rows.length };
   });
 }

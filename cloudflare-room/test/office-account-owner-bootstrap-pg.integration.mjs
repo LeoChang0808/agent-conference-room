@@ -14,6 +14,7 @@ import { createPgAccountReadSource } from "../src/office-account-read-pg.mjs";
 import { createAccountReadRepository } from "../src/office-account-read.mjs";
 import { createPgAccountRefreshStore } from "../src/office-account-refresh-pg.mjs";
 import { createAccountSessionRefresh } from "../src/office-account-refresh.mjs";
+import { stat } from "node:fs/promises";
 import { bootstrapOwner, consumeOwnerClaim, issueOwnerClaim, migrateOwnerBootstrap, revokeOwnerSessions }
   from "../src/office-account-owner-bootstrap.mjs";
 import { runOwnerCommand } from "../src/office-account-owner-cli.mjs";
@@ -71,8 +72,25 @@ test("owner-only local bootstrap on a real PostgreSQL", async t => {
   });
 
   const pool = await database("office_seat_test", BOTH);
-  const out = [], err = [];
-  const cli = (...args) => runOwnerCommand(args, { pool, now, stdout: { write: text => out.push(text) }, stderr: { write: text => err.push(text) } });
+  const out = [], err = [], everything = [];
+  // Every channel the process could print on is captured during a command: its
+  // own stdout and stderr, the process streams and the console.
+  const cli = async (...args) => {
+    const saved = { out: process.stdout.write, err: process.stderr.write,
+      console: Object.fromEntries(["log", "info", "warn", "error", "debug", "trace"].map(name => [name, console[name]])) };
+    process.stdout.write = (chunk, ...rest) => { everything.push(String(chunk)); return saved.out.call(process.stdout, chunk, ...rest); };
+    process.stderr.write = (chunk, ...rest) => { everything.push(String(chunk)); return saved.err.call(process.stderr, chunk, ...rest); };
+    for (const name of Object.keys(saved.console)) console[name] = (...parts) => { everything.push(parts.join(" ")); };
+    try {
+      return await runOwnerCommand(args, { pool, now, stdout: { write: text => { out.push(text); everything.push(text); } },
+        stderr: { write: text => { err.push(text); everything.push(text); } } });
+    } finally {
+      process.stdout.write = saved.out;
+      process.stderr.write = saved.err;
+      Object.assign(console, saved.console);
+    }
+  };
+  const outDir = await mkdtemp(join(directory, "claims-"));
 
   await t.test("bootstrap makes exactly one office and one owner, once, with no identity or session", async () => {
     assert.equal(await cli("migrate"), 0);
@@ -98,11 +116,29 @@ test("owner-only local bootstrap on a real PostgreSQL", async t => {
   });
 
   await t.test("a claim code works once, only for this office, only within five minutes, and stores digests only", async () => {
-    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE), 0);
-    const code = out.map(line => /^claim ([A-Za-z0-9_-]{43})\n$/.exec(line)?.[1]).find(Boolean);
-    assert.ok(code);
-    assert.equal(out.filter(line => line.includes(code)).length, 1, "The code is printed on exactly one line");
+    // An unsafe --out is refused before any code exists.
+    const claimsBefore = (await query(pool, "SELECT count(*)::text AS n FROM account_synthetic.account_session_claims")).rows[0].n;
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE, "--out", "relative/file"), 1);
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE, "--out", join(directory, "a.code")), 0, "The test directory is owner-only");
+    await rm(join(directory, "a.code"));
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE, "--out", join(tmpdir(), "shared.code")), 1, "/tmp is open to others");
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE), 2);
+    err.splice(0);
     out.splice(0);
+    const file = join(outDir, "owner.code");
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE, "--out", file), 0);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    const code = (await readFile(file, "utf8")).trim();
+    assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(await cli("claim", "issue", "2", "--account-office", OFFICE, "--out", file), 1, "An existing file is never overwritten");
+    assert.equal((await readFile(file, "utf8")).trim(), code);
+    assert.ok(everything.length > 0 && everything.every(text => !text.includes(code)), "The code never reached stdout, stderr or the console");
+    assert.ok(out.some(line => line.includes(file) && line.includes("0600")));
+    // The refused attempts issued nothing beyond the one successful code (and the one later retired by it).
+    assert.equal((await query(pool, "SELECT count(*)::text AS n FROM account_synthetic.account_session_claims")).rows[0].n,
+      String(Number(claimsBefore) + 2));
+    out.splice(0);
+    err.splice(0);
     const stored = JSON.stringify((await query(pool, "SELECT * FROM account_synthetic.account_session_claims")).rows);
     assert.ok(!stored.includes(code) && stored.includes(sha(code)));
     assert.deepEqual(await consumeOwnerClaim({ pool, environment: "test", accountOfficeId: "office-acct-b", code, now }), { status: "unknown" });
@@ -177,5 +213,66 @@ test("owner-only local bootstrap on a real PostgreSQL", async t => {
     assert.equal((await read(lastToken)).status, 401);
     clock.value = NOW;
     assert.deepEqual(await revokeOwnerSessions({ pool, ...env, now }), { sessions: 1, claims: 0 });
+  });
+  await t.test("races: a revoke never returns while a claimed session stays live; expiry and owner revocation while waiting", async () => {
+    const holder = async sql => {
+      const client = await pool.connect();
+      await client.query("BEGIN");
+      await client.query(sql);
+      return { release: async () => { await client.query("COMMIT"); client.release(); } };
+    };
+    const waiting = async count => {
+      for (let i = 0; i < 400; i++) {
+        const { rows } = await query(pool, `SELECT count(*)::text AS n FROM pg_catalog.pg_stat_activity
+          WHERE datname = pg_catalog.current_database() AND wait_event_type = 'Lock'`);
+        if (Number(rows[0].n) >= count) return;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      throw new Error("The expected lock waits did not appear");
+    };
+    const live = async () => (await query(pool, `SELECT count(*)::text AS n FROM account_synthetic.account_sessions
+      WHERE revoked_at IS NULL`)).rows[0].n;
+    const newSessions = async () => (await query(pool, "SELECT count(*)::text AS n FROM account_synthetic.account_sessions")).rows[0].n;
+    clock.value = NOW;
+    assert.equal(await live(), "0");
+
+    // 1. The claim row is held, so consume waits holding the owner lock; revoke then waits for consume.
+    const first = await issueOwnerClaim({ pool, ...env, hours: 1, now });
+    const row = await holder(`SELECT 1 FROM account_synthetic.account_session_claims WHERE claim_hash = '${sha(first.code)}' FOR UPDATE`);
+    const order = [];
+    const consuming = consumeOwnerClaim({ pool, ...env, code: first.code, now }).then(result => { order.push("consume"); return result; });
+    await waiting(1);
+    const revoking = revokeOwnerSessions({ pool, ...env, now }).then(result => { order.push("revoke"); return result; });
+    await waiting(2);
+    await row.release();
+    const [claimed, revoked] = await Promise.all([consuming, revoking]);
+    assert.equal(claimed.status, "claimed");
+    assert.deepEqual(order, ["consume", "revoke"]);
+    assert.equal(revoked.sessions, 1, "The revoke saw and revoked the session claimed while it waited");
+    assert.equal(await live(), "0", "No session survives the revoke");
+
+    // 2. The code expires while consume waits for the lock: the clock is read after the lock.
+    const second = await issueOwnerClaim({ pool, ...env, hours: 1, now });
+    const lock = await holder("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:owner-bootstrap'))");
+    const before = await newSessions();
+    clock.value = NOW + 1000;
+    const late = consumeOwnerClaim({ pool, ...env, code: second.code, now });
+    await waiting(1);
+    clock.value = NOW + 300_000;
+    await lock.release();
+    assert.deepEqual(await late, { status: "unknown" });
+    assert.equal(await newSessions(), before);
+
+    // 3. The owner's membership is revoked while consume waits: no session.
+    clock.value = NOW;
+    const third = await issueOwnerClaim({ pool, ...env, hours: 1, now });
+    const lock3 = await holder("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:owner-bootstrap'))");
+    const pending = consumeOwnerClaim({ pool, ...env, code: third.code, now });
+    await waiting(1);
+    await query(pool, "UPDATE account_synthetic.account_memberships SET revoked_at = $1 WHERE office_id = $2", [NOW, OFFICE]);
+    await lock3.release();
+    assert.deepEqual(await pending, { status: "unknown" });
+    assert.equal(await newSessions(), before);
+    await assert.rejects(issueOwnerClaim({ pool, ...env, hours: 1, now }), { code: "E_NO_OWNER" });
   });
 });
