@@ -23,14 +23,21 @@
 // link, or its directory is not the person's own and closed to others).
 //
 // `owner claim issue` never reads the claim code from any output. It runs the
-// owner-claim service (Docker logging off) under a fresh container name; the
-// operator there writes the code once to /claims/claim in that container's own
-// anonymous volume. This tool copies that one file with `docker cp` into a new
-// 0700 directory beside --out, writes the code once to --out (0600, O_EXCL,
-// never through a link), and then removes exactly that container and its
-// anonymous volume (`docker rm -v <name>`, never -f), so no copy of the code is
-// left in Docker. If anything fails after the code was issued, it is not
-// delivered; issuing a new code retires it, and it expires in 5 minutes anyway.
+// owner-claim service (Docker logging off) under a fresh container name and a
+// fresh nonce label; the operator there writes the code once to /claims/claim in
+// that container's own anonymous volume. A container that already has the name
+// is refused before anything is issued, and left as it is. After the run, the
+// container is used only if `docker container inspect` shows exactly the new
+// one: that name, this compose project, the owner-claim service, a one-off run
+// and this run's nonce; from then on it is named only by its full ID. This tool
+// copies /claims/claim with `docker cp <id>` into a new 0700 directory beside
+// --out, reads it, removes that container and its anonymous volume
+// (`docker rm -v <id>`, never -f) and checks that the ID is gone, and only then
+// writes the code once to --out (0600, O_EXCL, never through a link). Any other
+// container is never copied from or removed. If the cleanup fails, nothing is
+// written and the ID is named (the ID is not a secret); if anything fails after
+// the code was issued, it is not delivered; issuing a new code retires it, and it
+// expires in 5 minutes anyway.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync, writeSync,
@@ -43,6 +50,7 @@ export const DEFAULT_PROJECT = "ai-office-seat-test";
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SERVICES = ["postgres", "core", "mcp-gateway"];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const CLAIM_LABEL = "ai-office.owner-claim-nonce";
 const TITLE = /^(?!-)[^\0-\x1f\x7f]{1,200}$/u;
 
 /** The docker argv for one command, or null for anything else. Pure, so it is tested without Docker. */
@@ -91,9 +99,9 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
         rest[5] === "--title" && ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4]) && TITLE.test(rest[6])) return operator(["owner", ...rest]);
       if (rest.length === 5 && rest[0] === "claim" && rest[1] === "issue" && /^[1-8]$/.test(rest[2]) && rest[3] === "--out" &&
         isAbsolute(rest[4])) {
-        const container = `${project}-owner-claim-${random(6).toString("hex")}`;
-        return Object.assign([[...base, "--profile", "owner-claim", "run", "--name", container, "-T", "owner-claim",
-          "owner", "claim", "issue", rest[2]]], { claim: { out: rest[4], container } });
+        const container = `${project}-owner-claim-${random(6).toString("hex")}`, nonce = random(16).toString("hex");
+        return Object.assign([[...base, "--profile", "owner-claim", "run", "--name", container, "--label", `${CLAIM_LABEL}=${nonce}`,
+          "-T", "owner-claim", "owner", "claim", "issue", rest[2]]], { claim: { out: rest[4], container, project, nonce } });
       }
       return null;
     default: return null;
@@ -158,42 +166,85 @@ export function readClaimCopy(path) {
   }
 }
 
+const INSPECT = ["container", "inspect", "--format", "{{.Id}} {{.Name}} {{json .Config.Labels}}"];
+
+/** One container by name or ID: { id, name, labels }, or null when there is none (or it cannot be read). */
+function inspectContainer(spawn, ref) {
+  const result = spawn("docker", [...INSPECT, ref], { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", maxBuffer: 65536 });
+  if (result.status !== 0) return null;
+  const match = /^([0-9a-f]{64}) (\S+) (\{.*\}|null)\n?$/.exec(String(result.stdout ?? ""));
+  if (!match) return { id: null, name: null, labels: {} };
+  let labels;
+  try { labels = JSON.parse(match[3]) ?? {}; } catch { labels = {}; }
+  return { id: match[1], name: match[2], labels };
+}
+
+/** The ID of the container this run created, or null: exact name, project, service, one-off run and nonce. */
+function ownClaimContainer(info, { container, project, nonce }) {
+  const labels = info?.labels ?? {};
+  return info?.id && info.name === "/" + container && labels["com.docker.compose.project"] === project &&
+    labels["com.docker.compose.service"] === "owner-claim" && labels["com.docker.compose.oneoff"] === "True" &&
+    labels[CLAIM_LABEL] === nonce ? info.id : null;
+}
+
+/** Removes the verified container and its anonymous volume by ID, and confirms it is gone. */
+function removeClaimContainer(spawn, id) {
+  const removed = spawn("docker", ["rm", "-v", id], { stdio: ["ignore", "ignore", "inherit"] });
+  return removed.status === 0 && inspectContainer(spawn, id) === null;
+}
+
 /** owner claim issue: the code moves only file to file (see the header); every output line is checked to hold no code. */
 function runClaim(steps, { spawn, stdout, stderr }) {
-  const { out, container } = steps.claim;
+  const { out } = steps.claim;
+  const refuse = (line, status = 1) => { stderr.write(line + "\n"); return status; };
   try {
     checkOut(out);
   } catch (error) {
-    stderr.write(`refused ${error.code}\n`);
-    return 1;
+    return refuse(`refused ${error.code}`);
   }
-  let status = 1, delivered = false;
+  if (inspectContainer(spawn, steps.claim.container) !== null) {
+    return refuse("refused E_CLAIM_CONTAINER_EXISTS; a container already has this name; nothing was issued and it was left as it is");
+  }
+  let code = null;
   try {
     const run = spawn("docker", steps[0], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 65536 });
     for (const line of String(run.stdout ?? "").split("\n").filter(Boolean)) if (!OPAQUE_RUN.test(line)) stdout.write(line + "\n");
-    if (run.status !== 0) return run.status || 1;
-    const dir = mkdtempSync(join(dirname(out), ".owner-claim-"));
-    const copy = join(dir, "claim");
-    try {
-      const copied = spawn("docker", ["cp", `${container}:/claims/claim`, copy], { stdio: ["ignore", "ignore", "inherit"] });
-      if (copied.status === 0) {
-        writeBearer(out, readClaimCopy(copy));
-        delivered = true;
-        status = 0;
+    const info = inspectContainer(spawn, steps.claim.container);
+    const id = ownClaimContainer(info, steps.claim);
+    if (!id) {
+      if (info !== null) refuse("refused E_CLAIM_CONTAINER_MISMATCH; the container with this name is not the one this run created; " +
+        "it was not read or removed");
+      return run.status === 0 ? refuse("refused E_CLAIM_NOT_DELIVERED; issue a new one") : run.status || 1;
+    }
+    if (run.status === 0) {
+      const dir = mkdtempSync(join(dirname(out), ".owner-claim-"));
+      const copy = join(dir, "claim");
+      try {
+        const copied = spawn("docker", ["cp", `${id}:/claims/claim`, copy], { stdio: ["ignore", "ignore", "inherit"] });
+        if (copied.status === 0) code = readClaimCopy(copy);
+      } catch {
+        code = null;
+      } finally {
+        try { unlinkSync(copy); } catch { /* never created */ }
+        rmdirSync(dir);
       }
-    } finally {
-      try { unlinkSync(copy); } catch { /* never created */ }
-      rmdirSync(dir);
+    }
+    if (!removeClaimContainer(spawn, id)) {
+      code = null;
+      return refuse(`refused E_CLAIM_CLEANUP_FAILED; nothing was written; container ${id} may still hold the code: ` +
+        `remove it with docker rm -v ${id}, then issue a new code, which retires this one`);
+    }
+    if (run.status !== 0) return run.status || 1;
+    if (code === null) return refuse("refused E_CLAIM_NOT_DELIVERED; the code was not written anywhere you can use; issue a new one");
+    try {
+      writeBearer(out, code);
+    } catch {
+      return refuse("refused E_OUT_UNSAFE; the code was not written; issue a new one");
     }
   } catch {
-    status = 1;
+    return refuse("refused E_CLAIM_NOT_DELIVERED; issue a new one");
   } finally {
-    // Exactly the container this command named, and its anonymous /claims volume; never -f.
-    spawn("docker", ["rm", "-v", container], { stdio: ["ignore", "ignore", "inherit"] });
-  }
-  if (!delivered) {
-    stderr.write("refused E_CLAIM_NOT_DELIVERED; the code was not written anywhere you can use; issue a new one\n");
-    return status || 1;
+    code = null;
   }
   stdout.write(`claim code written once to ${out} (0600); it is not shown here; it works once, within 5 minutes\n`);
   return 0;

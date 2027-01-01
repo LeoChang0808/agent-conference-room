@@ -140,9 +140,10 @@ test("the host operator maps each command to one fixed docker argv and nothing e
     { composeFile: file }), [[...operatorRun, "owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a",
     "--title", "Leo's office"]]);
   const claim = composeArgs(["owner", "claim", "issue", "2", "--out", "/home/o/claim"], { composeFile: file, random: n => Buffer.alloc(n, 0xab) });
-  assert.deepEqual([...claim], [[...base, "--profile", "owner-claim", "run", "--name", "ai-office-seat-test-owner-claim-abababababab", "-T",
-    "owner-claim", "owner", "claim", "issue", "2"]]);
-  assert.deepEqual(claim.claim, { out: "/home/o/claim", container: "ai-office-seat-test-owner-claim-abababababab" });
+  assert.deepEqual([...claim], [[...base, "--profile", "owner-claim", "run", "--name", "ai-office-seat-test-owner-claim-abababababab",
+    "--label", "ai-office.owner-claim-nonce=" + "ab".repeat(16), "-T", "owner-claim", "owner", "claim", "issue", "2"]]);
+  assert.deepEqual(claim.claim, { out: "/home/o/claim", container: "ai-office-seat-test-owner-claim-abababababab", project: "ai-office-seat-test",
+    nonce: "ab".repeat(16) });
   for (const bad of [["owner"], ["owner", "migrate", "x"], ["owner", "claim", "issue", "9", "--out", "/o"], ["owner", "claim", "issue", "0", "--out", "/o"],
     ["owner", "claim", "issue", "2"], ["owner", "claim", "issue", "2", "--out", "rel"], ["owner", "claim", "issue", "2", "--account-office", "x"],
     ["owner", "session", "revoke", "--account-office", "x"], ["owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a"],
@@ -427,56 +428,125 @@ test("seat issue writes a (fake) bearer once to a new owner-only file and never 
   assert.deepEqual(readdirSync(dir), ["dot.bearer"]);
 });
 
-test("owner claim issue copies the (fake) code file to one new owner-only file, prints no code, removes its one container", () => {
+test("owner claim issue copies the (fake) code from only the container it created, then removes only that one", () => {
   const dir = join(scratch(), "owner");
   mkdirSync(dir, { mode: 0o700 });
   const CODE = "C".repeat(43);
+  const NAME = "ai-office-seat-test-owner-claim-010101010101", NONCE = "01".repeat(16);
+  const OURS = "a".repeat(64), FOREIGN = "f".repeat(64);
   const args = out => composeArgs(["owner", "claim", "issue", "2", "--out", out], { composeFile: "/c.json", random: n => Buffer.alloc(n, 1) });
-  const NAME = "ai-office-seat-test-owner-claim-010101010101";
-  // A fake docker: run prints the operator's line (and here, as a trap, a code-like line); cp writes the file it was given.
-  const fakeDocker = ({ run = 0, cp = 0, content = CODE + "\n", printed = "" } = {}) => {
-    const calls = [];
+  // A fake Docker with state: containers by ID; compose run refuses a taken name, as Docker does.
+  const fakeDocker = ({ run = 0, create = true, labels = {}, foreign = false, appearsAtRun = false, cp = 0, content = CODE + "\n",
+    rm = 0, rmLeaves = false, printed = "" } = {}) => {
+    const calls = [], containers = new Map();
+    const add = (id, extra) => containers.set(id, { id, name: "/" + NAME, labels: extra });
+    if (foreign) add(FOREIGN, { "com.docker.compose.project": "someone-else", "com.docker.compose.service": "owner-claim" });
+    const find = ref => containers.get(ref) ?? [...containers.values()].find(c => c.name === "/" + ref);
     const spawn = (cmd, argv, options) => {
       calls.push([cmd, argv, options]);
-      if (argv[0] === "compose") return { status: run, stdout: "claim for office-acct-a written once to /claims/claim (0600)\n" + printed };
-      if (argv[0] === "cp" && cp === 0) writeFileSync(argv[2], content, { mode: 0o600 });
-      return { status: argv[0] === "cp" ? cp : 0 };
+      if (argv[0] === "compose") {
+        if (appearsAtRun) add(FOREIGN, { "com.docker.compose.project": "ai-office-seat-test" });
+        if (find(NAME)) return { status: 1, stdout: "" };
+        if (create) {
+          const nonce = argv[argv.indexOf("--label") + 1].split("=")[1];
+          add(OURS, { "com.docker.compose.project": argv[4], "com.docker.compose.service": "owner-claim", "com.docker.compose.oneoff": "True",
+            "ai-office.owner-claim-nonce": nonce, ...labels });
+        }
+        return { status: run, stdout: "claim for office-acct-a written once to /claims/claim (0600)\n" + printed };
+      }
+      if (argv[0] === "container") {
+        const found = find(argv.at(-1));
+        return found ? { status: 0, stdout: `${found.id} ${found.name} ${JSON.stringify(found.labels)}\n` } : { status: 1, stdout: "" };
+      }
+      if (argv[0] === "cp") {
+        if (cp === 0 && containers.has(argv[1].split(":")[0])) writeFileSync(argv[2], content, { mode: 0o600 });
+        return { status: cp };
+      }
+      if (argv[0] === "rm") {
+        if (rm === 0 && !rmLeaves) containers.delete(argv[2]);
+        return { status: rm };
+      }
+      throw new Error("unexpected docker call " + argv.join(" "));
     };
-    return { spawn, calls };
+    return { spawn, calls, containers, kinds: () => calls.map(call => call[1][0]) };
   };
-  const out = join(dir, "claim.txt");
-  const ok = fakeDocker({ printed: CODE + "\n" });
-  const stdout = sink(), stderr = sink();
-  assert.equal(runSteps(args(out), { spawn: ok.spawn, stdout, stderr }), 0);
-  assert.deepEqual(ok.calls.map(call => call[1][0]), ["compose", "cp", "rm"]);
-  assert.deepEqual(ok.calls[0][2].stdio, ["ignore", "pipe", "inherit"]);
-  assert.deepEqual(ok.calls[1][1].slice(0, 2), ["cp", NAME + ":/claims/claim"]);
-  assert.equal(dirname(dirname(ok.calls[1][1][2])), dir, "The copy lands in a new directory beside --out");
-  assert.deepEqual(ok.calls[2][1], ["rm", "-v", NAME]);
-  assert.equal(readFileSync(out, "utf8"), CODE + "\n");
-  assert.equal(lstatSync(out).mode & 0o777, 0o600);
-  assert.equal(stdout.text().includes(CODE) || stderr.text().includes(CODE), false, "No output line holds the code");
-  assert.match(stdout.text(), /claim code written once to /);
+  const attempt = (name, options) => {
+    const target = join(dir, name), docker = fakeDocker(options), stdout = sink(), stderr = sink();
+    const status = runSteps(args(target), { spawn: docker.spawn, stdout, stderr });
+    assert.equal((stdout.text() + stderr.text()).includes(CODE), false, name + ": no output line holds the code");
+    return { status, target, docker, stdout: stdout.text(), stderr: stderr.text() };
+  };
+
+  const ok = attempt("claim.txt", { printed: CODE + "\n" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(ok.docker.kinds(), ["container", "compose", "container", "cp", "rm", "container"]);
+  assert.deepEqual(ok.docker.calls[0][1].slice(-1), [NAME], "The name is checked before anything is issued");
+  assert.deepEqual(ok.docker.calls[1][2].stdio, ["ignore", "pipe", "inherit"]);
+  assert.deepEqual(ok.docker.calls[3][1].slice(0, 2), ["cp", OURS + ":/claims/claim"], "Copied by the verified ID, not the name");
+  assert.equal(dirname(dirname(ok.docker.calls[3][1][2])), dir, "The copy lands in a new directory beside --out");
+  assert.deepEqual(ok.docker.calls[4][1], ["rm", "-v", OURS], "Removed by the verified ID, never -f");
+  assert.deepEqual(ok.docker.calls[5][1].slice(-1), [OURS], "and confirmed gone");
+  assert.equal(ok.docker.containers.size, 0);
+  assert.equal(readFileSync(ok.target, "utf8"), CODE + "\n");
+  assert.equal(lstatSync(ok.target).mode & 0o777, 0o600);
+  assert.match(ok.stdout, /claim code written once to /);
   assert.deepEqual(readdirSync(dir), ["claim.txt"], "The copy and its directory are gone");
 
   const again = fakeDocker();
-  assert.equal(runSteps(args(out), { spawn: again.spawn, stdout: sink(), stderr: sink() }), 1);
+  assert.equal(runSteps(args(ok.target), { spawn: again.spawn, stdout: sink(), stderr: sink() }), 1);
   assert.equal(again.calls.length, 0, "An existing --out is refused before anything is issued");
-  for (const [name, options, expected] of [["run-fails", { run: 1 }, ["compose", "rm"]], ["cp-fails", { cp: 1 }, ["compose", "cp", "rm"]],
-    ["bad-content", { content: "not a code\n" }, ["compose", "cp", "rm"]], ["two-lines", { content: CODE + "\n" + CODE + "\n" }, ["compose", "cp", "rm"]]]) {
-    const target = join(dir, name);
-    const run = fakeDocker(options);
-    const err = sink();
-    assert.equal(runSteps(args(target), { spawn: run.spawn, stdout: sink(), stderr: err }), 1, name);
-    assert.deepEqual(run.calls.map(call => call[1][0]), expected, name);
-    assert.deepEqual(run.calls.at(-1)[1], ["rm", "-v", NAME], name);
-    assert.equal(existsSync(target), false, name);
-    assert.equal(err.text().includes(CODE), false, name);
+
+  // A container that already has the name: refused before issuing, never read or removed.
+  const taken = attempt("taken", { foreign: true });
+  assert.equal(taken.status, 1);
+  assert.deepEqual(taken.docker.kinds(), ["container"]);
+  assert.match(taken.stderr, /^refused E_CLAIM_CONTAINER_EXISTS;/);
+  assert.ok(taken.docker.containers.has(FOREIGN));
+  // One that takes the name between the check and the run: the run fails, and the other container is left alone.
+  const raced = attempt("raced", { appearsAtRun: true });
+  assert.notEqual(raced.status, 0);
+  assert.deepEqual(raced.docker.kinds(), ["container", "compose", "container"]);
+  assert.match(raced.stderr, /E_CLAIM_CONTAINER_MISMATCH/);
+  assert.ok(raced.docker.containers.has(FOREIGN));
+
+  // The new container's labels must all match: otherwise nothing is copied or removed.
+  for (const [name, labels] of [["project", { "com.docker.compose.project": "ai-office-other" }],
+    ["service", { "com.docker.compose.service": "operator" }], ["oneoff", { "com.docker.compose.oneoff": "False" }],
+    ["nonce", { "ai-office.owner-claim-nonce": "00".repeat(16) }]]) {
+    const mismatch = attempt("mismatch-" + name, { labels });
+    assert.equal(mismatch.status, 1, name);
+    assert.deepEqual(mismatch.docker.kinds(), ["container", "compose", "container"], name);
+    assert.match(mismatch.stderr, /^refused E_CLAIM_CONTAINER_MISMATCH;/m, name);
+    assert.equal(mismatch.docker.containers.size, 1, name);
+  }
+
+  // Failures after the new container exists: it is still removed by ID, and nothing is written.
+  for (const [name, options, kinds] of [
+    ["run-fails", { run: 1 }, ["container", "compose", "container", "rm", "container"]],
+    ["run-fails-early", { run: 1, create: false }, ["container", "compose", "container"]],
+    ["cp-fails", { cp: 1 }, ["container", "compose", "container", "cp", "rm", "container"]],
+    ["bad-content", { content: "not a code\n" }, ["container", "compose", "container", "cp", "rm", "container"]],
+    ["two-lines", { content: CODE + "\n" + CODE + "\n" }, ["container", "compose", "container", "cp", "rm", "container"]]]) {
+    const failed = attempt(name, options);
+    assert.notEqual(failed.status, 0, name);
+    assert.deepEqual(failed.docker.kinds(), kinds, name);
+    assert.equal(failed.docker.containers.size, 0, name);
+    assert.equal(existsSync(failed.target), false, name);
+  }
+
+  // A cleanup that fails, or reports success but leaves the container: fail closed, nothing written, the ID named.
+  for (const [name, options] of [["rm-fails", { rm: 1 }], ["rm-leaves", { rmLeaves: true }]]) {
+    const stuck = attempt(name, options);
+    assert.equal(stuck.status, 1, name);
+    assert.match(stuck.stderr, new RegExp(`^refused E_CLAIM_CLEANUP_FAILED; nothing was written; container ${OURS} `), name);
+    assert.equal(existsSync(stuck.target), false, name);
+    assert.ok(stuck.docker.containers.has(OURS), name);
+    assert.equal(stuck.docker.calls.filter(call => call[1][0] === "rm").length, 1, name + ": one removal, never forced");
   }
   assert.deepEqual(readdirSync(dir), ["claim.txt"]);
   // The copy is read without following a link.
   const link = join(dir, "link");
-  symlinkSync(out, link);
+  symlinkSync(ok.target, link);
   assert.throws(() => readClaimCopy(link), { code: "ELOOP" });
 });
 
