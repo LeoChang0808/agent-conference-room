@@ -23,7 +23,7 @@ import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 import { startCluster } from "../../cloudflare-room/test/support/pg-test-cluster.mjs";
 import { ACCOUNT, LIMITS, ROOM, cookieOf, hashOf, seatRoom, seedAccounts } from "../../cloudflare-room/test/support/test-seat-board-harness.mjs";
 import { accountText, startAccount } from "./account.mjs";
-import { ACCOUNT_FUNCTIONS, ACCOUNT_ROLE, migrateRole } from "./db-roles.mjs";
+import { ACCOUNT_FUNCTIONS, ACCOUNT_ROLE, checkSessionRole, migrateRole } from "./db-roles.mjs";
 import { ownerDirectory, writeOwnerFile } from "./files.mjs";
 import { layout } from "./layout.mjs";
 
@@ -180,6 +180,51 @@ test("the Account service wires the owner meeting status only behind its flag an
       await query(su, undo);
     }
     assert.equal(await refused(ON), "started", "restored, it starts again");
+  });
+
+  await t.test("B6.1: role drift after the migration refuses to start: memberships either way, in any mode, and attributes", async () => {
+    await query(su, "CREATE ROLE qa_account_child NOLOGIN");
+    await query(su, "CREATE ROLE qa_account_parent NOLOGIN");
+    const member = `REVOKE ${ACCOUNT_ROLE} FROM qa_account_child`, parent = `REVOKE qa_account_parent FROM ${ACCOUNT_ROLE}`;
+    const drift = [
+      // Leo's independent finding: a child role given seat_account inherits EXECUTE; migrateRole refuses it, boot must too.
+      [`GRANT ${ACCOUNT_ROLE} TO qa_account_child WITH INHERIT TRUE`, member],
+      [`GRANT ${ACCOUNT_ROLE} TO qa_account_child WITH INHERIT FALSE, SET TRUE`, member],
+      [`GRANT ${ACCOUNT_ROLE} TO qa_account_child WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, member],
+      // seat_account made a member of another role, in each mode (the account-member drift).
+      [`GRANT qa_account_parent TO ${ACCOUNT_ROLE} WITH INHERIT TRUE`, parent],
+      [`GRANT qa_account_parent TO ${ACCOUNT_ROLE} WITH INHERIT FALSE, SET TRUE`, parent],
+      [`GRANT qa_account_parent TO ${ACCOUNT_ROLE} WITH INHERIT FALSE, SET FALSE`, parent],
+      [`ALTER ROLE ${ACCOUNT_ROLE} INHERIT`, `ALTER ROLE ${ACCOUNT_ROLE} NOINHERIT`],
+      [`ALTER ROLE ${ACCOUNT_ROLE} CREATEDB`, `ALTER ROLE ${ACCOUNT_ROLE} NOCREATEDB`],
+      [`ALTER ROLE ${ACCOUNT_ROLE} CREATEROLE`, `ALTER ROLE ${ACCOUNT_ROLE} NOCREATEROLE`],
+      [`ALTER ROLE ${ACCOUNT_ROLE} BYPASSRLS`, `ALTER ROLE ${ACCOUNT_ROLE} NOBYPASSRLS`],
+      [`ALTER ROLE ${ACCOUNT_ROLE} REPLICATION`, `ALTER ROLE ${ACCOUNT_ROLE} NOREPLICATION`],
+      [`ALTER ROLE ${ACCOUNT_ROLE} CONNECTION LIMIT 7`, `ALTER ROLE ${ACCOUNT_ROLE} CONNECTION LIMIT 6`]];
+    for (const [change, undo] of drift) {
+      await query(su, change);
+      assert.equal(await refused(ON), "E_MEETING_STATUS_UNAVAILABLE", change);
+      const off = await start(BASE);
+      try { assert.equal(off.meetingStatus, false, "default off still starts as before: " + change); } finally { await off.close(); }
+      await query(su, undo);
+    }
+    // A chain through the child (qa_account_parent -> qa_account_child -> seat_account): the direct link already refuses.
+    await query(su, "GRANT qa_account_child TO qa_account_parent");
+    await query(su, drift[0][0]);
+    assert.equal(await refused(ON), "E_MEETING_STATUS_UNAVAILABLE", "indirect");
+    await query(su, member);
+    await query(su, "REVOKE qa_account_child FROM qa_account_parent");
+    // The check is on the connection's own role: any other session user reads as not the session role.
+    assert.deepEqual(await checkSessionRole({ pool: su, role: ACCOUNT_ROLE }), { safe: false, reason: "not_session_role" });
+    // Reads only: nothing was changed by the refusals, and the exact role starts and serves again.
+    const { rows } = await query(su, `SELECT count(*)::int AS n FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r
+      ON r.oid IN (m.member, m.roleid) WHERE r.rolname = '${ACCOUNT_ROLE}'`);
+    assert.equal(Number(rows[0].n), 0);
+    const again = await start(ON);
+    try {
+      assert.equal(again.meetingStatus, true);
+      assert.equal((await call(again.origin, `/api/task-requests/${mine}/meeting`, cookieOf("owner-a"))).status, 200);
+    } finally { await again.close(); }
     assert.equal(await refused({ ...ON, AI_OFFICE_TASK_TRIAGE: "false" }), "E_MEETING_STATUS_UNAVAILABLE", "granted, but without Dot's decisions");
   });
 });

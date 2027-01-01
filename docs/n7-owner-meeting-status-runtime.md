@@ -11,6 +11,11 @@ It builds on B5 (`n7-owner-meeting-status-sql.md`) and its B5.1 security fix.
   an operator adds that override on purpose.
 - With it on, the service refuses to start (`E_MEETING_STATUS_UNAVAILABLE`) unless all of these hold, checked on its own
   `seat_account` pool before it listens:
+  0. (B6.1) The connection is exactly `seat_account` (session and current user), and the role still meets the invariant
+     the role migration keeps (`checkSessionRole` in `db-roles.mjs`, the same `safeRole` check `migrateRole` uses): no
+     role membership in either direction in any mode (INHERIT, SET or admin option), so none indirect; NOINHERIT; no
+     superuser, create-role, create-database, replication or RLS-bypass attribute; its exact connection limit. It only
+     reads the catalog, so drift after the migration (for example a child role given `seat_account`) refuses to start.
   1. Dot's decisions are on (`AI_OFFICE_TASK_TRIAGE`), since the owner route sits under the owner's task requests.
   2. `account_synthetic.read_owner_meeting_status(text,text,text,text,text,text)` exists in its exact reviewed shape,
      including B5.1's exact ACL (owner only, or owner plus `seat_account` `EXECUTE` without a grant option, and no default
@@ -51,5 +56,8 @@ needs it (the ops import-graph test reports it missing from the Dockerfile and `
   `search_path` and after `EXECUTE` is revoked; starting grants nothing. After the isolated grant step it serves the
   owner's own request (`unconfirmed`, then `stale` after a new seat generation), refuses another owner's request and a
   missing session, shows nothing private, and the owner board shows a meeting-linked v2 task.
+- B6.1 in the same file: a child role given `seat_account` (INHERIT, SET-only, admin-only), `seat_account` made a
+  member of another role (each mode), an indirect chain, and each attribute drift all refuse to start, while the default
+  off service still starts; the exact role starts and serves again afterwards.
 - `ops/seat-test-runtime/account-meeting-status.test.mjs`: the override's exact content, the flag absent from
   `compose.json`, the exact comparison, and no migration or grant in `account.mjs`.

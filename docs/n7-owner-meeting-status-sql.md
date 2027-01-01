@@ -44,7 +44,9 @@ One row, built field by field: `found, schema, agenda, phase, version, submitted
   criteria and evidence text 1 to 400, unresolved items 1 to 500, no control characters but tab and line feed; 3 to 9
   evidence entries covering all three seats; 1 to 6 workstreams with unique IDs, a verifier other than the owner, Codex
   only under Dot and at least one lead-owned; 1 to 8 criteria with unique IDs; exactly three unresolved entries in seat
-  order with 0 to 8 items), then rebuilt field by field. A malformed decision refuses the whole answer, so no extra or
+  order with 0 to 8 items), then rebuilt field by field. B6.1 adds consistency of the allowed fields themselves: a decision is stored exactly
+  when the phase is `decided`; an active phase's round holds fewer than three contributions; the version (and Dot's
+  `decidedAt`) is a positive integer of at most 9007199254740991. Anything inconsistent returns the same NULL. A malformed decision refuses the whole answer, so no extra or
   secret field can leave the function, even to a direct `seat_account` call.
 - `generationAdvanced`: for v2, the room's seat generation (numeric, in P1's own record for this room) is above the
   thread's pin. Only the boolean leaves, never either number.

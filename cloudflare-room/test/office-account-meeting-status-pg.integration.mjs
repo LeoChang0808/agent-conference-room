@@ -258,7 +258,7 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
   await t.test("B5.1: called directly as seat_account, the function itself refuses any malformed nested decision", async () => {
     const put = async value => query(su, `INSERT INTO office_synthetic.room_records VALUES ($1, $2, $3, $4, $5::json)
       ON CONFLICT (environment, office_id, room_id, record) DO UPDATE SET value = EXCLUDED.value`,
-    ["test", ROOM.officeId, ROOM.roomId, "meeting-thread:" + quiet, JSON.stringify(value)]);
+    ["test", ROOM.officeId, ROOM.roomId, "meeting-thread:" + quiet, JSON.stringify(value).replace('"__BEYOND_SAFE__"', "9007199254740993")]);
     const { rows: [stored] } = await query(su, "SELECT value::text AS t FROM office_synthetic.room_records WHERE record = $1 AND room_id = $2",
       ["meeting-thread:" + discussed, ROOM.roomId]);
     const envelope = JSON.parse(stored.t);
@@ -267,11 +267,17 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
     const withDecision = change => withThread({ decision: { ...good, ...change } });
     const ws = good.workstreams;
     const SECRET = "grant-seat-claude-SECRET";
+    const c = envelope.value.contributions;
+    const two = { ...c, proposal: { dot: c.proposal.dot, claude: c.proposal.claude } };
     // The faithful case first: the rebuilt decision equals the stored one, key for key.
     await put(withThread({}));
     const faithful = JSON.parse(await raw("owner-a", quiet));
     assert.deepEqual(faithful.decision, good);
     assert.equal(faithful.agenda, envelope.value.agenda);
+    // B6.1's consistent edges still answer: an active round with two in, and the largest safe version.
+    await put(withThread({ phase: "proposal", decision: null, contributions: two, version: 9007199254740991 }));
+    const active = JSON.parse(await raw("owner-a", quiet));
+    assert.deepEqual([active.phase, active.submitted, active.decision, active.version], ["proposal", ["dot", "claude"], null, 9007199254740991]);
     const cases = {
       "workstream grantRef": withDecision({ workstreams: [{ ...ws[0], grantRef: SECRET }, ws[1]] }),
       "acceptance grantRef": withDecision({ workstreams: [{ ...ws[0], acceptance: [{ ...ws[0].acceptance[0], grantRef: SECRET }] }, ws[1]] }),
@@ -309,6 +315,16 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
       "agenda 2001": withThread({ agenda: "a".repeat(2001) }),
       "agenda object": withThread({ agenda: { grantRef: SECRET } }),
       "version fraction": withThread({ version: 11.5 }),
+      // B6.1: consistency of the allowlisted fields themselves.
+      "proposal with a decision": withThread({ phase: "proposal", contributions: two }),
+      "awaiting decision with a decision": withThread({ phase: "awaiting_decision" }),
+      "decided without a decision": withThread({ decision: null }),
+      "proposal with all three in": withThread({ phase: "proposal", decision: null }),
+      "revision with all three in": withThread({ phase: "revision", decision: null }),
+      "version 2^53": withThread({ version: 9007199254740992 }),
+      "version beyond safe": withThread({ version: "__BEYOND_SAFE__" }),
+      "version 10^16": withThread({ version: 1e16 }),
+      "decidedAt 2^53": withDecision({ decidedAt: 9007199254740992 }),
     };
     for (const [name, value] of Object.entries(cases)) {
       await put(value);

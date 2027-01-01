@@ -13,6 +13,9 @@ test("the owner meeting status flag: one override, absent from the base compose 
   assert.equal([...source.matchAll(/AI_OFFICE_ACCOUNT_MEETING_STATUS/g)].length, 2, "named in the header and read once");
   assert.match(source, /if \(env\.AI_OFFICE_ACCOUNT_MEETING_STATUS === "true"\) \{/);
   assert.match(source, /checkOwnerMeetingStatusAccess\(\{ pool \}\)\)\.ready !== true\) throw coded\("E_MEETING_STATUS_UNAVAILABLE"\)/);
+  // B6.1: the role check runs first, and account.mjs takes only that read-only check from db-roles.mjs.
+  assert.match(source, /import \{ ACCOUNT_ROLE, checkSessionRole \} from "\.\/db-roles\.mjs";/);
+  assert.ok(source.indexOf("checkSessionRole({ pool, role: ACCOUNT_ROLE })") < source.indexOf("checkOwnerMeetingStatusAccess({ pool })"));
   // The service never migrates or grants the function itself.
-  for (const word of ["migrateOwnerMeetingStatus", "GRANT ", "OWNER_MEETING_STATUS_ROLE_ENTRY"]) assert.equal(source.includes(word), false, word);
+  for (const word of ["migrateOwnerMeetingStatus", "GRANT ", "OWNER_MEETING_STATUS_ROLE_ENTRY", "migrateRole", "updateHba"]) assert.equal(source.includes(word), false, word);
 });

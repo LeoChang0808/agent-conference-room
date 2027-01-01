@@ -204,6 +204,22 @@ function safeRole(row, role) {
     row.rolconnlimit === String(LIMITS[role]) && row.memberships === "0";
 }
 
+/**
+ * N7 B6.1, read-only, on the role's own connection: { safe: true } only when this session is exactly `role` (session and
+ * current user) and the role still meets the invariant migrateRole keeps (safeRole): no membership in either direction,
+ * so none indirect and no admin, INHERIT or SET option on any; NOINHERIT; no superuser, create-role, create-database,
+ * replication or RLS-bypass attribute; login; its exact connection limit. Otherwise { safe: false, reason }. Changes nothing.
+ */
+export async function checkSessionRole({ pool, role }) {
+  if (![CORE_ROLE, ACCOUNT_ROLE].includes(role)) throw new TypeError("Unknown role");
+  return within(pool, async client => {
+    const { rows: [who] } = await client.query("SELECT session_user::text AS session, current_user::text AS current");
+    if (who.session !== role || who.current !== role) return { safe: false, reason: "not_session_role" };
+    const row = await roleState(client, role);
+    return row && safeRole(row, role) ? { safe: true } : { safe: false, reason: "role_unsafe" };
+  });
+}
+
 const USER_SCHEMA = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
 
 /**

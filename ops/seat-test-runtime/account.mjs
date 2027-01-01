@@ -24,7 +24,8 @@
 // N7 B6: the owner's meeting status (office-account-meeting-status-pg.mjs) is off unless
 // AI_OFFICE_ACCOUNT_MEETING_STATUS is exactly "true" (only compose.account-meeting-status.json sets it) and Dot's
 // decisions are on. At start the service checks, on its own seat_account pool, that the reviewed function is in its exact
-// shape and that this role may EXECUTE it without a grant option; anything else refuses to start
+// shape and that this role may EXECUTE it without a grant option, after checking (B6.1) that the connection is exactly
+// seat_account and the role keeps db-roles.mjs's invariant (no memberships either way, exact attributes); anything else refuses to start
 // (E_MEETING_STATUS_UNAVAILABLE). This service never migrates or grants it: both are separate operator steps. With it on,
 // the owner board also opens meeting-linked v2 task records (the room codec's opt-in; no grant).
 //
@@ -49,6 +50,7 @@ import { checkOwnerMeetingStatusAccess, createPgOwnerMeetingStatusSource } from 
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { startAccountRelay } from "./account-preview.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
+import { ACCOUNT_ROLE, checkSessionRole } from "./db-roles.mjs";
 import { ACCOUNT_PORT, DATABASE, DB_ACCOUNT_USER, DB_HOST } from "./layout.mjs";
 
 const coded = code => Object.assign(new Error(code), { code });
@@ -196,6 +198,8 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
     let meetingStatus;
     if (env.AI_OFFICE_ACCOUNT_MEETING_STATUS === "true") {
       if (!taskRequestDecisions) throw coded("E_MEETING_STATUS_UNAVAILABLE");
+      // B6.1: first, this connection is exactly seat_account and the role is still as the role migration left it (no memberships).
+      if ((await checkSessionRole({ pool, role: ACCOUNT_ROLE })).safe !== true) throw coded("E_MEETING_STATUS_UNAVAILABLE");
       if ((await checkOwnerMeetingStatusAccess({ pool })).ready !== true) throw coded("E_MEETING_STATUS_UNAVAILABLE");
       meetingStatus = createPgOwnerMeetingStatusSource({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
         officeId: room.officeId, roomId: room.roomId, enabled: true });

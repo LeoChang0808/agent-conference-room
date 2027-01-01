@@ -52,7 +52,9 @@ const TEXT = (x, max) => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND 
 const ID_OK = x => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND (${x} #>> '{}') ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', false)`;
 const ONE_OF = (x, values) => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND (${x} #>> '{}') IN (${values.map(v => `'${v}'`).join(", ")}), false)`;
 const SEAT_OK = x => ONE_OF(x, ["dot", "claude", "grok"]);
-const INT_OK = x => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'number' AND (${x} #>> '{}') ~ '^[1-9][0-9]{0,15}$', false)`;
+// A positive safe integer (B6.1: at most 2^53 - 1, so JavaScript reads it exactly).
+const INT_OK = x => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'number' AND (${x} #>> '{}') ~ '^[1-9][0-9]{0,15}$'
+  AND (${x} #>> '{}')::numeric <= 9007199254740991, false)`;
 
 const BODY = `
 DECLARE
@@ -129,7 +131,9 @@ BEGIN
      OR NOT ${INT_OK("v_thread->'version'")}
      OR NOT ${TEXT("v_thread->'agenda'", 2000)}
      OR pg_catalog.jsonb_typeof(v_thread->'contributions') IS DISTINCT FROM 'object'
-     OR pg_catalog.jsonb_typeof(v_thread->'decision') IS NULL OR pg_catalog.jsonb_typeof(v_thread->'decision') NOT IN ('object', 'null') THEN
+     OR pg_catalog.jsonb_typeof(v_thread->'decision') IS NULL OR pg_catalog.jsonb_typeof(v_thread->'decision') NOT IN ('object', 'null')
+     -- B6.1: a decision is stored exactly when the phase is decided.
+     OR (v_phase = 'decided') IS DISTINCT FROM (pg_catalog.jsonb_typeof(v_thread->'decision') = 'object') THEN
     RETURN NULL;
   END IF;
   -- Dot's decision, checked and rebuilt field by field at every level: exact keys, types and bounds. Nothing of the stored
@@ -215,6 +219,10 @@ BEGIN
     SELECT COALESCE(pg_catalog.jsonb_agg(s.seat ORDER BY s.n), '[]'::jsonb) INTO v_submitted
       FROM (VALUES (1, 'dot'), (2, 'claude'), (3, 'grok')) AS s(n, seat)
       WHERE pg_catalog.jsonb_exists(v_round, s.seat);
+    -- B6.1: a round with all three contributions has moved on, so an active phase holds fewer than three.
+    IF pg_catalog.jsonb_array_length(v_submitted) >= 3 THEN
+      RETURN NULL;
+    END IF;
   END IF;
   -- A v2 pin below the room's current seat generation can never match again: stale for good. Only the comparison leaves.
   IF v_schema = 'ai-office.meeting-thread.v2' THEN
