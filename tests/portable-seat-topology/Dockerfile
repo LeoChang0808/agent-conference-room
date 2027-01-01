@@ -29,6 +29,9 @@ COPY tests/portable-seat-topology/role.mjs tests/portable-seat-topology/role.mjs
 COPY tests/portable-seat-topology/seat-flow.mjs tests/portable-seat-topology/seat-flow.mjs
 COPY tests/portable-seat-topology/sleep.mjs tests/portable-seat-topology/sleep.mjs
 COPY tests/portable-seat-topology/wiring.mjs tests/portable-seat-topology/wiring.mjs
+COPY cloudflare-room/src/office-core-seat-gate.mjs cloudflare-room/src/office-core-seat-gate.mjs
+COPY cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-seat-gate-client.mjs
+COPY cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/office-core-service-identity.mjs
 ENV HOME=/tmp TMPDIR=/tmp
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/node", "/runner/tests/portable-seat-topology/role.mjs"]

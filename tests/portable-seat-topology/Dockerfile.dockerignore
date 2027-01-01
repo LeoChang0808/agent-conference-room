@@ -22,3 +22,6 @@
 !tests/portable-seat-topology/seat-flow.mjs
 !tests/portable-seat-topology/sleep.mjs
 !tests/portable-seat-topology/wiring.mjs
+!cloudflare-room/src/office-core-seat-gate.mjs
+!cloudflare-room/src/office-core-seat-gate-client.mjs
+!cloudflare-room/src/office-core-service-identity.mjs

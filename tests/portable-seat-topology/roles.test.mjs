@@ -8,6 +8,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { readWhenReady, writeOnce } from "./handoff.mjs";
 import { fileKillSwitch } from "./kill-switch.mjs";
@@ -71,7 +72,7 @@ test("the kill switch is a file outside the database, and fails closed when unre
 
 test("package A is loaded only when all three of its modules are present", async () => {
   // The real tree is wired exactly when all three of A's modules are in it (at base 5916c4b, none are).
-  const repo = new URL("../../", import.meta.url).pathname;
+  const repo = fileURLToPath(new URL("../../", import.meta.url));
   assert.equal((await loadCoreAdapter()).wired, PENDING_A_MODULES.every(file => existsSync(join(repo, file))));
   assert.deepEqual(PENDING_A_MODULES, ["cloudflare-room/src/office-core-seat-gate.mjs",
     "cloudflare-room/src/office-core-seat-gate-client.mjs", "cloudflare-room/src/office-core-service-identity.mjs"]);
@@ -81,16 +82,16 @@ test("package A is loaded only when all three of its modules are present", async
     await mkdir(src);
     await writeFile(join(src, "office-core-seat-gate.mjs"), "export const part = 'gate';");
     await writeFile(join(src, "office-core-seat-gate-client.mjs"), "export const part = 'client';");
-    assert.equal((await loadCoreAdapter(new URL("file://" + src))).wired, false);
+    assert.equal((await loadCoreAdapter(pathToFileURL(src))).wired, false);
     await writeFile(join(src, "office-core-service-identity.mjs"), "export const part = 'identity';");
-    const loaded = await loadCoreAdapter(new URL("file://" + src));
+    const loaded = await loadCoreAdapter(pathToFileURL(src));
     assert.deepEqual([loaded.wired, loaded.gate.part, loaded.client.part, loaded.identity.part], [true, "gate", "client", "identity"]);
     // A broken module is an error, never taken for an absent one.
     const broken = join(dir, "broken") + "/";
     await mkdir(broken);
     for (const name of ["office-core-seat-gate.mjs", "office-core-seat-gate-client.mjs"]) await writeFile(join(broken, name), "export {};");
     await writeFile(join(broken, "office-core-service-identity.mjs"), "this is not javascript");
-    await assert.rejects(loadCoreAdapter(new URL("file://" + broken)), SyntaxError);
+    await assert.rejects(loadCoreAdapter(pathToFileURL(broken)), SyntaxError);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -137,7 +138,7 @@ test("the sleep used by the gateway never rejects", async () => {
 });
 
 test("the entry point refuses any unknown role and prints only usage", async () => {
-  const entry = new URL("./role.mjs", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("./role.mjs", import.meta.url));
   for (const args of [[], ["bogus"], ["core", "extra"], ["ready"], ["ready", "bogus"]]) {
     const result = await run(process.execPath, [entry, ...args]).then(() => ({ code: 0 }), error => error);
     assert.equal(result.code, 2, args.join(" "));
