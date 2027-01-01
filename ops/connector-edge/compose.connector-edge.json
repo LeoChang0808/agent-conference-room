@@ -16,12 +16,16 @@
         "CONNECTOR_EDGE_PUBLIC_HOST": "office-test.example.invalid",
         "CONNECTOR_EDGE_SOCKET": "/run/connector-edge/edge.sock",
         "CONNECTOR_EDGE_CONTROL": "/run/connector-edge-control",
-        "CONNECTOR_EDGE_CORE_URL": "http://runtime:8788",
-        "CONNECTOR_EDGE_SERVICE_KEY": "/run/connector-edge-key/service.json"
+        "CONNECTOR_EDGE_CORE_SOCKET": "/run/ai-office-edge-link/core.sock",
+        "CONNECTOR_EDGE_CORE_UID": "999",
+        "CONNECTOR_EDGE_CORE_GID": "${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID}",
+        "CONNECTOR_EDGE_SERVICE_KEY": "/run/connector-edge-key/key.json"
       },
-      "networks": ["core"],
+      "network_mode": "none",
+      "group_add": ["${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID}"],
       "volumes": [
         { "type": "volume", "source": "connector-edge-socket", "target": "/run/connector-edge" },
+        { "type": "volume", "source": "ai-office-edge-link", "target": "/run/ai-office-edge-link", "read_only": true },
         { "type": "bind", "source": "${CONNECTOR_EDGE_CONTROL_DIR:?set an owner-only control directory}", "target": "/run/connector-edge-control", "read_only": true },
         { "type": "bind", "source": "${CONNECTOR_EDGE_KEY_DIR:?set the owner-only service key directory}", "target": "/run/connector-edge-key", "read_only": true }
       ],
@@ -44,10 +48,10 @@
     }
   },
   "networks": {
-    "core": { "external": true, "name": "${CONNECTOR_EDGE_CORE_NETWORK:?name the runtime's internal core network}" },
     "tunnel-egress": { "driver": "bridge" }
   },
   "volumes": {
-    "connector-edge-socket": {}
+    "connector-edge-socket": {},
+    "ai-office-edge-link": { "external": true, "name": "ai-office-edge-link" }
   }
 }

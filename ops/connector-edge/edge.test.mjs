@@ -7,10 +7,11 @@ import { spawn } from "node:child_process";
 import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { sealPairing } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { newEdgeLinkKeyText } from "../../cloudflare-room/src/office-edge-link-key.mjs";
 import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 import { controlKillSwitch, loadEdgeConfig, main, readServiceIdentity, startConnectorEdge } from "./edge.mjs";
 
@@ -36,8 +37,8 @@ async function fixture() {
   const sockets = join(root, "s"), control = join(root, "control"), pairing = join(root, "pairing");
   for (const dir of [sockets, control, pairing]) await mkdir(dir, { mode: 0o700 });
   const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(sockets, "edge.sock"),
-    CONNECTOR_EDGE_CONTROL: control, CONNECTOR_EDGE_CORE_URL: "http://runtime:8788",
-    CONNECTOR_EDGE_SERVICE_KEY: join(root, "service.json") };
+    CONNECTOR_EDGE_CONTROL: control, CONNECTOR_EDGE_CORE_SOCKET: "/run/ai-office-edge-link/core.sock", CONNECTOR_EDGE_CORE_UID: "999",
+    CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_SERVICE_KEY: join(root, "service.json") };
   return { root, sockets, control, pairing, env, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
@@ -65,14 +66,23 @@ test("configuration: off unless exactly true, no TCP option, every path absolute
     const config = loadEdgeConfig(env);
     assert.equal(config.enabled, true);
     assert.equal(config.oauth, null);
+    for (const url of ["http://runtime:8788", "http://core.edge-link", ""]) {
+      assert.throws(() => loadEdgeConfig({ ...env, CONNECTOR_EDGE_CORE_URL: url }), { reason: "core_tcp" });
+      assert.throws(() => loadEdgeConfig({ CONNECTOR_EDGE_CORE_URL: url }), { reason: "core_tcp" }, "even while disabled");
+    }
+    assert.deepEqual([config.coreSocket, config.coreUid, config.coreGid], ["/run/ai-office-edge-link/core.sock", 999, 64532]);
+    for (const dir of [env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SOCKET), dirname(env.CONNECTOR_EDGE_SERVICE_KEY)]) {
+      assert.throws(() => loadEdgeConfig({ ...env, CONNECTOR_EDGE_CORE_SOCKET: join(dir, "core.sock") }), { reason: "core_socket_shared" });
+    }
     for (const extra of [{ CONNECTOR_EDGE_PORT: "8790" }, { CONNECTOR_EDGE_LISTEN: "0.0.0.0:8790" }, { CONNECTOR_EDGE_TCP: "1" }]) {
       assert.throws(() => loadEdgeConfig({ ...env, ...extra }), /E_EDGE_CONFIG/, JSON.stringify(extra));
       assert.throws(() => loadEdgeConfig({ ...extra }), /E_EDGE_CONFIG/, "even while disabled");
     }
     for (const bad of [{ CONNECTOR_EDGE_PUBLIC_HOST: "Office.example.invalid" }, { CONNECTOR_EDGE_PUBLIC_HOST: HOST + ":443" },
       { CONNECTOR_EDGE_SOCKET: "edge.sock" }, { CONNECTOR_EDGE_SOCKET: "/a/../edge.sock" }, { CONNECTOR_EDGE_SOCKET: "/" + "a".repeat(120) },
-      { CONNECTOR_EDGE_CONTROL: "control" }, { CONNECTOR_EDGE_SERVICE_KEY: undefined }, { CONNECTOR_EDGE_CORE_URL: "https://runtime:8788" },
-      { CONNECTOR_EDGE_CORE_URL: "http://runtime:8788/" }, { CONNECTOR_EDGE_CORE_URL: "http://runtime:8788/x" },
+      { CONNECTOR_EDGE_CONTROL: "control" }, { CONNECTOR_EDGE_SERVICE_KEY: undefined },
+      { CONNECTOR_EDGE_CORE_SOCKET: undefined }, { CONNECTOR_EDGE_CORE_SOCKET: "core.sock" }, { CONNECTOR_EDGE_CORE_SOCKET: "/" + "c".repeat(120) },
+      { CONNECTOR_EDGE_CORE_UID: undefined }, { CONNECTOR_EDGE_CORE_UID: "-1" }, { CONNECTOR_EDGE_CORE_GID: "0" }, { CONNECTOR_EDGE_CORE_GID: "x" },
       { CONNECTOR_EDGE_DUET_OAUTH: "1" }, { CONNECTOR_EDGE_DUET_OAUTH: "true" }, { CONNECTOR_EDGE_CLIENT_ID: "aioffice-duet-test" },
       { CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: "x", CONNECTOR_EDGE_PAIRING: "/p/pairing.json" }]) {
       assert.throws(() => loadEdgeConfig({ ...env, ...bad }), /E_EDGE_CONFIG/, JSON.stringify(bad));
@@ -186,29 +196,40 @@ test("control switch and service key file rules", async () => {
     assert.equal(controlKillSwitch(join(root, "missing"))(), true, "unreadable: stopped");
     assert.throws(() => controlKillSwitch("control"), TypeError);
     const key = join(root, "service.json");
-    const content = JSON.stringify({ keyId: "svc-connector-edge", secret: Buffer.alloc(32, 7).toString("base64url") });
+    const room = { tenant: "tenant-company-a", officeId: "office-test-company-a", roomId: "room-test-company-a" };
+    const content = newEdgeLinkKeyText(room, { random: size => Buffer.alloc(size, 7) });
     await writeFile(key, content, { mode: 0o600 });
     const identity = await readServiceIdentity(key);
-    assert.equal(identity.keyId, "svc-connector-edge");
+    assert.equal(identity.keyId, "svc-edge-link-070707070707");
     assert.ok(!JSON.stringify(identity).includes(Buffer.alloc(32, 7).toString("base64url")));
+    assert.equal((await readServiceIdentity(key, room)).keyId, identity.keyId);
+    await assert.rejects(readServiceIdentity(key, { ...room, tenant: "tenant-company-b" }), { reason: "service_key_room" });
     await chmod(key, 0o640);
     await assert.rejects(readServiceIdentity(key), { reason: "service_key" });
     await chmod(key, 0o600);
-    await writeFile(key, JSON.stringify({ keyId: "svc-x", secret: "c2hvcnQ", extra: 1 }));
-    await assert.rejects(readServiceIdentity(key), { reason: "service_key" });
+    await writeFile(key, JSON.stringify({ keyId: "svc-connector-edge", secret: Buffer.alloc(32, 7).toString("base64url") }));
+    await assert.rejects(readServiceIdentity(key), { reason: "service_key" }, "the core link key format is refused");
   } finally {
     await cleanup();
   }
 });
 
-test("compose: no published port, the edge only on the internal core network, the tunnel only on its own egress network", async () => {
+test("compose: no published port, the edge on no network at all (core only by its edge socket), the tunnel only on its own egress network", async () => {
   const compose = JSON.parse(await readFile(here("./compose.connector-edge.json"), "utf8"));
   const text = JSON.stringify(compose);
-  assert.doesNotMatch(text, /"ports"|"expose"|"network_mode"|"host"|TUNNEL_TOKEN|"privileged"/);
+  assert.doesNotMatch(text, /"ports"|"expose"|"host"|TUNNEL_TOKEN|"privileged"|CORE_URL|8788/);
   const edge = compose.services["connector-edge"], tunnel = compose.services.cloudflared;
-  assert.deepEqual(edge.networks, ["core"]);
+  assert.equal(edge.network_mode, "none");
+  assert.equal(edge.networks, undefined);
+  assert.equal(tunnel.network_mode, undefined);
   assert.deepEqual(tunnel.networks, ["tunnel-egress"]);
-  assert.equal(compose.networks.core.external, true);
+  assert.deepEqual(Object.keys(compose.networks), ["tunnel-egress"]);
+  assert.deepEqual(edge.group_add, ["${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID}"]);
+  assert.equal(edge.environment.CONNECTOR_EDGE_CORE_GID, edge.group_add[0]);
+  assert.deepEqual(edge.volumes.find(v => v.source === "ai-office-edge-link"),
+    { type: "volume", source: "ai-office-edge-link", target: "/run/ai-office-edge-link", read_only: true });
+  assert.deepEqual(compose.volumes["ai-office-edge-link"], { external: true, name: "ai-office-edge-link" });
+  assert.ok(!tunnel.volumes.some(v => v.source === "ai-office-edge-link"), "the tunnel never sees core's socket");
   assert.deepEqual(tunnel.profiles, ["tunnel-disabled"]);
   assert.deepEqual(edge.profiles, ["connector-edge"]);
   assert.equal(edge.environment.CONNECTOR_EDGE_ENABLED, "false");

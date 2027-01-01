@@ -40,7 +40,8 @@ async function fixture() {
   const dirs = {};
   for (const name of ["s", "control", "key", "dotpair", "claudepair", "dotcode", "claudecode"]) { dirs[name] = join(root, name); await mkdir(dirs[name], { mode: 0o700 }); }
   const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(dirs.s, "edge.sock"),
-    CONNECTOR_EDGE_CONTROL: dirs.control, CONNECTOR_EDGE_CORE_URL: "http://runtime:8788", CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "service.json"),
+    CONNECTOR_EDGE_CONTROL: dirs.control, CONNECTOR_EDGE_CORE_SOCKET: "/run/ai-office-edge-link/core.sock",
+    CONNECTOR_EDGE_CORE_UID: "999", CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "service.json"),
     CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: DOT_CLIENT, CONNECTOR_EDGE_DOT_REDIRECT_URI: DOT_REDIRECT,
     CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"), CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.dotcode, "code.json"),
     CONNECTOR_EDGE_TENANT: "tenant-company-a",

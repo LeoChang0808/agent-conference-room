@@ -5,7 +5,9 @@ This folder runs the edge from `cloudflare-room/EXTERNAL-TEST-CONNECTOR.md` as a
 | File | What it is |
 |---|---|
 | `edge.mjs` | Process entry: reads `CONNECTOR_EDGE_*`, refuses to start unless `CONNECTOR_EDGE_ENABLED` is exactly `true`, listens on **one Unix socket only** (0600, in an owner-only directory), never on TCP |
-| `compose.connector-edge.json` | Two services under profiles that nothing starts: `connector-edge` (internal `core` network only) and `cloudflared` (its own egress network only, no token) |
+| `compose.connector-edge.json` | Two services under profiles that nothing starts: `connector-edge` (no network at all; core only through core's edge link socket) and `cloudflared` (its own egress network only, no token) |
+| `link-key.mjs` | Operator command that makes the edge link key once, as a core copy and an edge copy (package M) |
+| `core-link.test.mjs`, `link-key.test.mjs` | The edge end to end over core's edge link socket, and the key command |
 | `edge.test.mjs` | Offline tests over a real Unix socket in a temp directory, with a fake seat gate |
 | `pair.mjs` | Operator pairing command bound to the edge's own settings (Claude or Dot) |
 | `dot.test.mjs`, `dot-oauth.env.example` | Dot client settings tests and a fictional example |
@@ -17,9 +19,9 @@ This folder runs the edge from `cloudflare-room/EXTERNAL-TEST-CONNECTOR.md` as a
 - **The edge has no TCP listener.** Its only way in is `/run/connector-edge/edge.sock` (mode 0600, directory 0700, owned by uid 65532).
 - **Only the tunnel can open that socket.** The socket volume is mounted into exactly two containers, `connector-edge` and `cloudflared`, both running as uid 65532. No other service mounts it (a test enforces this).
 - **The tunnel cannot reach anything else.** `cloudflared` is only on `tunnel-egress`, its own bridge network for the outbound connection to Cloudflare. It is not on `core` or `db`.
-- **The edge cannot reach the internet.** `connector-edge` is only on the runtime's internal `core` network (external reference), where it talks to the core seat gate with the signed service identity. It has no database credential and is not on `db`.
+- **The edge cannot reach the internet, or core over TCP.** `connector-edge` runs with `network_mode: none`. It reaches core only through core's edge link socket (`/run/ai-office-edge-link/core.sock`, package M, see `ops/seat-test-runtime/EDGE-LINK.md`): owned by core (uid 999), group `AI_OFFICE_EDGE_LINK_GID` (the edge joins it with `group_add`), socket 0660 in a 0710 directory, mounted read-only. It signs with the edge link key, never the core link key, and has no database credential. There is no TCP setting to fall back to: `CONNECTOR_EDGE_CORE_URL` is refused.
 - **The hop is a Unix socket, not TLS.** TLS ends at the Cloudflare edge; cloudflared reaches Cloudflare outbound over TLS/QUIC on 7844; the last hop is a local socket, so nothing crosses a network in the clear. No `noTLSVerify` anywhere.
-- No `ports`, `expose`, `network_mode`, `privileged` or token environment variable. Both services are read-only, drop all capabilities, `no-new-privileges`, `restart: "no"`.
+- No `ports`, `expose`, `privileged` or token environment variable; the only `network_mode` is the edge's `none`. Both services are read-only, drop all capabilities, `no-new-privileges`, `restart: "no"`.
 
 ## Switches (all default off)
 
@@ -52,7 +54,8 @@ The named socket volume takes its owner and mode from the image's mount point wh
 FROM node:22-bookworm-slim
 WORKDIR /app
 COPY cloudflare-room/src/office-connector-edge.mjs cloudflare-room/src/office-mcp-gateway.mjs \
-     cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/
+     cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-service-identity.mjs \
+     cloudflare-room/src/office-edge-link-key.mjs cloudflare-room/src/office-mcp-events-core-client.mjs cloudflare-room/src/
 COPY ops/connector-edge/edge.mjs ops/connector-edge/
 RUN install -d -o 65532 -g 65532 -m 0700 /run/connector-edge
 USER 65532:65532
@@ -62,9 +65,10 @@ The four modules import only Node built-ins. The base image tag is a suggestion 
 
 ## Values the runtime owner sets
 
-- `CONNECTOR_EDGE_CORE_URL`: the core seat-gate address on the core network (the compose file uses the seat topology's `http://runtime:8788` as a placeholder).
+- `CONNECTOR_EDGE_CORE_SOCKET`, `CONNECTOR_EDGE_CORE_UID`, `CONNECTOR_EDGE_CORE_GID`: core's edge link socket, its owner (999) and the edge link group. Before it listens, the edge checks that this process is in that group and that the socket and its directory have exactly that owner, group and mode; a missing socket refuses the start (`core_socket_missing`) and later fails each call closed.
+- `AI_OFFICE_EDGE_LINK_GID`: the edge link group ID for compose (not 999, not 0), the same value as core's override.
 - `CONNECTOR_EDGE_CORE_NETWORK`: the runtime's internal core network name.
-- `CONNECTOR_EDGE_KEY_DIR`: holds `service.json` `{"keyId","secret"}` (owner-only, one link), the same service identity the core adapter verifies.
+- `CONNECTOR_EDGE_KEY_DIR`: holds `key.json`, the edge's copy of the edge link key from `link-key.mjs` (0600, one link, owned by 65532). It is bound to one tenant and Test room; with the Dot client it must be the Dot room (`service_key_room` otherwise).
 - `CONNECTOR_EDGE_CONTROL_DIR`, `CONNECTOR_EDGE_TUNNEL_DIR`: owner-only directories on the operator host.
 - For stage 2 only: `CONNECTOR_EDGE_DUET_OAUTH=true`, `CONNECTOR_EDGE_CLIENT_ID`, `CONNECTOR_EDGE_PAIRING`, `CONNECTOR_EDGE_PAIRING_CODE` (see pairing codes below), plus a read-write owner-only bind for the pairing directory (the edge removes the pairing after use). Duet also needs the seat gate's `inspect` to return `expiresAt`; until then the edge refuses every Duet sign-in.
 
@@ -91,7 +95,7 @@ Pairing codes are file-only. The code goes to `CONNECTOR_EDGE_DOT_PAIRING_CODE` 
 ## Shortest realistic first Test (after Leo's approvals)
 
 1. Runtime up (Dot's existing seat-test runtime), Grok seat issued for 2–4 hours.
-2. Build this image, write `service.json`, start `connector-edge` with `CONNECTOR_EDGE_ENABLED=true`, write `run` into the control directory.
+2. Make the edge link key with `link-key.mjs` (core and edge copies), start core with `compose.edge-link.json`, build this image, start `connector-edge` with `CONNECTOR_EDGE_ENABLED=true`, write `run` into the control directory.
 3. Start `cloudflared` with the approved tunnel credentials and the stage 1 ingress.
 4. Leo adds the Grok custom connector with `Authorization: Bearer <bearer>`; Dot creates one Test task for Grok.
 5. Stop: write `kill`, stop `cloudflared`.

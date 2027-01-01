@@ -4,8 +4,11 @@
 // as the same user with the socket volume mounted: the tunnel connector
 // (cloudflared, `service: unix:/run/connector-edge/edge.sock`). Nothing is
 // published on the host. The gateway behind the edge asks the core seat gate
-// over the internal core network with the signed service identity; it has no
-// database credential.
+// (and, for the Dot seat, core's MCP Events) over the edge-only core link: a
+// Unix socket that core owns, in a group this process belongs to, signed with
+// the edge link key (office-edge-link-key.mjs). There is no TCP option and no
+// fallback: the edge joins no network, and a missing core socket refuses the
+// start and then each call. It has no database credential.
 //
 // Environment (all read once at start; anything missing or malformed refuses to start):
 //   CONNECTOR_EDGE_ENABLED     exactly "true" to start at all; otherwise the process exits without listening
@@ -13,8 +16,12 @@
 //   CONNECTOR_EDGE_SOCKET      absolute socket path, in a directory owned by this user with mode 0700
 //   CONNECTOR_EDGE_CONTROL     absolute control directory: the edge runs only while it holds a file "run"
 //                              and no file "kill" (read on every request; unreadable counts as stopped)
-//   CONNECTOR_EDGE_CORE_URL    http://<core host>:<port> on the core network
-//   CONNECTOR_EDGE_SERVICE_KEY absolute path of the service key file {"keyId","secret"} (owner-only)
+//   CONNECTOR_EDGE_CORE_SOCKET absolute path of core's edge link socket (package M)
+//   CONNECTOR_EDGE_CORE_UID    the user that owns it (core: 999)
+//   CONNECTOR_EDGE_CORE_GID    its group: the edge link group, which this process must belong to
+//   CONNECTOR_EDGE_SERVICE_KEY absolute path of the edge's copy of the edge link key (owner-only 0600), bound to the
+//                              Test room; with the Dot client it must be the Dot room below
+//   (CONNECTOR_EDGE_CORE_URL is refused: there is no TCP path to core)
 //   CONNECTOR_EDGE_DUET_OAUTH  exactly "true" to add the Claude Duet pairing front; then also
 //   CONNECTOR_EDGE_CLIENT_ID   the pre-registered client ID, and
 //   CONNECTOR_EDGE_PAIRING     absolute pairing file path (owner 0600, owner-only directory)
@@ -28,15 +35,16 @@
 //   CONNECTOR_EDGE_TENANT, CONNECTOR_EDGE_OFFICE_ID, CONNECTOR_EDGE_ROOM_ID
 //                              the Test room this edge's gateway serves (server-selected); the Dot client is bound to it
 import { randomBytes } from "node:crypto";
-import { constants as FS, promises as fs, readdirSync } from "node:fs";
-import { createServer } from "node:http";
+import { promises as fs, readdirSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnectorEdge, createFilePairingStore, OPENAI_REDIRECT_DOMAINS } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { overlapDirs } from "../../cloudflare-room/src/office-connector-pairing-cli.mjs";
 import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-seat-gate-client.mjs";
-import { createServiceIdentity } from "../../cloudflare-room/src/office-core-service-identity.mjs";
+import { EDGE_LINK_HOST, edgeLinkIdentity, readEdgeLinkKeyFile } from "../../cloudflare-room/src/office-edge-link-key.mjs";
+import { createCoreEventsClient } from "../../cloudflare-room/src/office-mcp-events-core-client.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 
 // First-Test values, well inside each module's bounds. Not a production policy.
@@ -46,13 +54,14 @@ export const EDGE_GATEWAY_LIMITS = Object.freeze({ maxBodyBytes: 16384, requests
 export const EDGE_OAUTH_LIMITS = Object.freeze({ pendingTtlMs: 600000, codeTtlMs: 60000, maxPending: 4, maxAttempts: 3,
   requestsPerMinute: 30, maxFormBytes: 2048, callTimeoutMs: 5000 });
 export const EDGE_CLIENT_LIMITS = Object.freeze({ timeoutMs: 4500, maxOutstanding: 16, maxResponseBytes: 65536 });
+export const EDGE_EVENTS_CLIENT_LIMITS = Object.freeze({ timeoutMs: 4500, maxOutstanding: 4, maxResponseBytes: 65536 });
 export const EDGE_LISTENER_LIMITS = Object.freeze({ maxBodyBytes: 16384, bodyTimeoutMs: 5000, maxHeaderCount: 48 });
 export const BEARER_PATTERN = /^aot_[A-Za-z0-9_-]{43}$/;
 
 const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const CLIENT_ID = /^[A-Za-z0-9._-]{8,64}$/;
 const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTOR_EDGE_SOCKET", "CONNECTOR_EDGE_CONTROL",
-  "CONNECTOR_EDGE_CORE_URL", "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
+  "CONNECTOR_EDGE_CORE_SOCKET", "CONNECTOR_EDGE_CORE_UID", "CONNECTOR_EDGE_CORE_GID", "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
   "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
@@ -68,6 +77,8 @@ const usage = reason => Object.assign(new TypeError("E_EDGE_CONFIG"), { code: "E
  * name, a port, or a malformed value is refused: there is no TCP option.
  */
 export function loadEdgeConfig(env) {
+  // No TCP path to core, in any form: the old address setting is refused outright.
+  if (env.CONNECTOR_EDGE_CORE_URL !== undefined) throw usage("core_tcp");
   const names = Object.keys(env).filter(name => name.startsWith("CONNECTOR_EDGE_"));
   const unknown = names.find(name => !KNOWN.includes(name));
   if (unknown) throw usage("unknown:" + unknown);
@@ -78,10 +89,13 @@ export function loadEdgeConfig(env) {
     if (!absolute(env[name])) throw usage(name);
   }
   if (Buffer.byteLength(env.CONNECTOR_EDGE_SOCKET) > 100) throw usage("socket_length");
-  let core;
-  try { core = new URL(env.CONNECTOR_EDGE_CORE_URL); } catch { throw usage("core_url"); }
-  if (core.protocol !== "http:" || core.pathname !== "/" || core.search || core.hash || core.username ||
-    env.CONNECTOR_EDGE_CORE_URL.endsWith("/")) throw usage("core_url");
+  const coreSocket = env.CONNECTOR_EDGE_CORE_SOCKET;
+  if (!absolute(coreSocket) || Buffer.byteLength(coreSocket) > 100) throw usage("core_socket");
+  const ids = ["CONNECTOR_EDGE_CORE_UID", "CONNECTOR_EDGE_CORE_GID"].map(name => {
+    if (!/^(0|[1-9][0-9]{0,9})$/.test(env[name] ?? "") || Number(env[name]) > 2147483646) throw usage(name === "CONNECTOR_EDGE_CORE_UID" ? "core_uid" : "core_gid");
+    return Number(env[name]);
+  });
+  if (ids[1] === 0) throw usage("core_gid");
   const { oauth, dot } = oauthSettings(env);
   // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
@@ -89,8 +103,11 @@ export function loadEdgeConfig(env) {
     if (edgeDirs.includes(dirname(settings.pairingPath))) throw usage("pairing_dir_shared");
     if (settings.codePath && edgeDirs.some(dir => overlapDirs(dir, dirname(settings.codePath)))) throw usage("code_dir_shared");
   }
+  // Core's socket directory is core's alone: never inside or around one of this edge's own directories.
+  const ownDirs = [...edgeDirs, ...[oauth, dot].filter(Boolean).flatMap(item => [item.pairingPath, item.codePath].filter(Boolean).map(dirname))];
+  if (ownDirs.some(dir => overlapDirs(dir, dirname(coreSocket)))) throw usage("core_socket_shared");
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
-    controlDir: env.CONNECTOR_EDGE_CONTROL, coreUrl: env.CONNECTOR_EDGE_CORE_URL, serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
+    controlDir: env.CONNECTOR_EDGE_CONTROL, coreSocket, coreUid: ids[0], coreGid: ids[1], serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
     oauth, dot });
 }
 
@@ -167,26 +184,46 @@ async function ownerOnlyDirectory(dir, reason = "socket_dir") {
   if (!stat || !stat.isDirectory() || (stat.mode & 0o077) !== 0 || (uid() !== null && stat.uid !== uid())) throw usage(reason);
 }
 
-/** Reads the service key file: a regular owner-only file with one link, {"keyId","secret": base64url of 32 bytes}. */
-export async function readServiceIdentity(path) {
-  const handle = await fs.open(path, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
-  let parsed;
+/**
+ * Reads the edge's copy of the edge link key (owner-only 0600, one link, owned by this user) and derives the link
+ * identity for `room` (the Dot room when the Dot client runs; otherwise the key's own binding).
+ */
+export async function readServiceIdentity(path, room) {
+  let key;
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || (uid() !== null && stat.uid !== uid()) ||
-      stat.size > 512) throw usage("service_key");
-    parsed = JSON.parse(await handle.readFile("utf8"));
-  } finally {
-    await handle.close();
+    key = await readEdgeLinkKeyFile(path);
+  } catch {
+    throw usage("service_key");
   }
-  if (parsed === null || typeof parsed !== "object" || Object.keys(parsed).sort().join() !== "keyId,secret" ||
-    typeof parsed.secret !== "string") throw usage("service_key");
-  const secret = Buffer.from(parsed.secret, "base64url");
   try {
-    return createServiceIdentity({ keyId: parsed.keyId, secret });
-  } finally {
-    secret.fill(0);
+    return edgeLinkIdentity(key, room ?? key.binding);
+  } catch {
+    throw usage("service_key_room");
   }
+}
+
+/**
+ * Core's edge link socket, checked before anything listens: a socket owned by the configured core user, in the
+ * configured group, mode 0660, in a directory of that owner and group that nobody else may write or list. This
+ * process must belong to the group. Missing: core_socket_missing. Otherwise: core_group or core_socket_unsafe.
+ */
+export async function checkCoreSocket({ coreSocket, coreUid, coreGid }) {
+  const groups = typeof process.getgroups === "function" ? process.getgroups() : [];
+  if (typeof process.getgid === "function" && process.getgid() !== coreGid && !groups.includes(coreGid)) throw usage("core_group");
+  const dir = await fs.lstat(dirname(coreSocket)).catch(() => null);
+  if (!dir) throw usage("core_socket_missing");
+  if (!dir.isDirectory() || dir.uid !== coreUid || dir.gid !== coreGid || (dir.mode & 0o027) !== 0) throw usage("core_socket_unsafe");
+  const socket = await fs.lstat(coreSocket).catch(() => null);
+  if (!socket) throw usage("core_socket_missing");
+  if (!socket.isSocket() || socket.uid !== coreUid || socket.gid !== coreGid || (socket.mode & 0o777) !== 0o660) throw usage("core_socket_unsafe");
+}
+
+/** A node:http transport that always dials core's edge socket: never a host or port. */
+export function coreSocketTransport(socketPath) {
+  return (options, callback) => {
+    const { hostname, port, ...rest } = options;
+    return request({ ...rest, socketPath, agent: false, setHost: false }, callback);
+  };
 }
 
 /** Resolves at the deadline or when the signal aborts. */
@@ -204,7 +241,7 @@ export function sleep(ms, signal) {
  * injected (tests); otherwise the signed core client is built from the config.
  * Returns { server, socketPath, close() }.
  */
-export async function startConnectorEdge(config, { gate, now = Date.now, log = () => {} } = {}) {
+export async function startConnectorEdge(config, { gate, events: injectedEvents, now = Date.now, log = () => {} } = {}) {
   if (config?.enabled !== true) throw usage("disabled");
   const socketDir = dirname(config.socketPath);
   await ownerOnlyDirectory(socketDir);
@@ -229,10 +266,20 @@ export async function startConnectorEdge(config, { gate, now = Date.now, log = (
     if (settings.codePath && await fs.readdir(dirname(settings.codePath)).then(() => true, () => false)) throw usage("code_dir_visible");
   }
   const killSwitch = controlKillSwitch(config.controlDir);
-  const seatGate = gate ?? createCoreSeatGateClient({ enabled: true, baseUrl: config.coreUrl,
-    identity: await readServiceIdentity(config.serviceKeyPath), limits: EDGE_CLIENT_LIMITS, now, random: size => randomBytes(size) });
+  let seatGate = gate, events = injectedEvents;
+  if (!seatGate) {
+    await checkCoreSocket(config);
+    const identity = await readServiceIdentity(config.serviceKeyPath, config.dot ? { ...config.dot.room } : undefined);
+    const transport = coreSocketTransport(config.coreSocket);
+    seatGate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity, limits: EDGE_CLIENT_LIMITS, now,
+      random: size => randomBytes(size), transport });
+    // Core's MCP Events go over the same link for the Dot seat only (core checks the seat itself as well).
+    if (config.dot) events = createCoreEventsClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity,
+      limits: EDGE_EVENTS_CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
+  }
   const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: seatGate, allowedHost: config.publicHost,
-    bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }) });
+    bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
+    ...(events ? { events } : {}) });
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),
