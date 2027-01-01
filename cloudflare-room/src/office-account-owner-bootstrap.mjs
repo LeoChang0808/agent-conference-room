@@ -7,17 +7,21 @@
 // caller mounts the claim handler with an explicit option.
 //
 //   migrateOwnerBootstrap   creates account_synthetic.account_session_claims
-//                           (schema/office-account-owner-bootstrap-postgres.sql)
+//                           (schema/office-account-owner-bootstrap-postgres.sql) and the
+//                           SECURITY DEFINER function account_synthetic.consume_owner_claim,
+//                           EXECUTE revoked from PUBLIC; checks both exactly on later runs
 //   bootstrapOwner          one transaction: refuses if any Account office or
 //                           account exists; adds one office, its workspace room
 //                           and one owner. No identity row, session or grant.
-//   issueOwnerClaim         a 5-minute, single-use code for a 1-8 hour session.
-//                           Earlier unused codes are retired. Digest only.
-//   consumeOwnerClaim       exact one use, under the same lock as issue and revoke,
-//                           with the clock read after the lock: the winner creates
-//                           the session (token and CSRF digests only) and gets the
-//                           raw values once. A revoke never returns while a session
-//                           it raced with stays live.
+//   issueOwnerClaim         a 5-minute, single-use code for a 1-8 hour session, timed
+//                           by the database clock. Earlier unused codes are retired.
+//                           Digest only.
+//   consumeOwnerClaim       calls the function, which the least-privilege account role
+//                           may EXECUTE without any right on the claim, session, account
+//                           or membership tables. Inside it: the owner lock, then the
+//                           database clock, exact one use, the live owner held FOR SHARE,
+//                           and the session from the caller's digests. No caller time.
+//                           A revoke never returns while a session it raced with is live.
 //   revokeOwnerSessions     revokes every session and unused code of the owner.
 //   retireOwnerClaims       retires unused codes only (a claim file that failed to write).
 
@@ -31,6 +35,53 @@ const HOUR = 3_600_000;
 export const CLAIM_MS = 300_000;
 const CODE = /^[A-Za-z0-9_-]{43}$/;
 const LOCK = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:owner-bootstrap'))";
+// The database's own clock in ms, read where it is used (after the lock), never a caller's.
+const DB_NOW = "(pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.clock_timestamp()) * 1000))::bigint";
+export const CONSUME_FUNCTION = "account_synthetic.consume_owner_claim";
+const CONSUME_SIGNATURE = `${CONSUME_FUNCTION}(p_environment text, p_office_id text, p_claim_hash text, p_token_hash text, p_csrf_hash text)`;
+// The only way the least-privilege account role can claim: SECURITY DEFINER, owned by the
+// migrating (operator) role, search_path pinned, EXECUTE revoked from PUBLIC. It takes the
+// owner lock first, then reads the database clock itself, consumes exactly one unused,
+// unexpired code of this office, checks the office's one live owner (rows held FOR SHARE)
+// and inserts the session from the caller's digests. It returns the session length in ms,
+// or NULL for every refusal. A caller cannot choose the time, the account or the lifetime.
+const CONSUME_BODY = `
+DECLARE
+  v_now bigint;
+  v_account text;
+  v_ms bigint;
+  v_owners integer;
+BEGIN
+  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:owner-bootstrap'));
+  v_now := ${DB_NOW};
+  IF p_environment IS DISTINCT FROM 'test' OR p_office_id IS NULL OR p_claim_hash IS NULL OR p_token_hash IS NULL OR p_csrf_hash IS NULL
+     OR p_claim_hash !~ '^[0-9a-f]{64}$' OR p_token_hash !~ '^[0-9a-f]{64}$' OR p_csrf_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN NULL;
+  END IF;
+  UPDATE account_synthetic.account_session_claims SET consumed_at = v_now
+    WHERE environment = p_environment AND claim_hash = p_claim_hash AND office_id = p_office_id
+      AND consumed_at IS NULL AND expires_at > v_now
+    RETURNING account_id, session_ms INTO v_account, v_ms;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  PERFORM 1 FROM account_synthetic.account_memberships m
+    JOIN account_synthetic.accounts a ON a.environment = m.environment AND a.account_id = m.account_id
+    WHERE m.environment = p_environment AND m.office_id = p_office_id AND m.role = 'owner'
+      AND m.revoked_at IS NULL AND a.revoked_at IS NULL AND m.account_id = v_account
+    FOR SHARE OF m, a;
+  GET DIAGNOSTICS v_owners = ROW_COUNT;
+  IF v_owners <> 1 OR (SELECT count(*) FROM account_synthetic.account_memberships
+      WHERE environment = p_environment AND office_id = p_office_id AND role = 'owner' AND revoked_at IS NULL) <> 1 THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO account_synthetic.account_sessions (environment, token_hash, account_id, csrf_hash, expires_at, idle_expires_at)
+    VALUES (p_environment, p_token_hash, v_account, p_csrf_hash, v_now + v_ms, v_now + v_ms);
+  RETURN v_ms;
+END
+`;
+const CONSUME_DDL = `CREATE FUNCTION ${CONSUME_SIGNATURE} RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+  SET search_path = pg_catalog, pg_temp AS $consume$${CONSUME_BODY}$consume$`;
 const COLUMNS = "account_id:text:C:t,claim_hash:text::t,consumed_at:bigint::f,created_at:bigint::t,environment:text::t," +
   "expires_at:bigint::t,office_id:text:C:t,session_ms:bigint::t";
 const CONSTRAINTS = [
@@ -92,7 +143,42 @@ async function shape(client) {
   return row.columns === COLUMNS && typeof row.constraints === "string" && row.constraints.split("\n").sort().join("\n") === CONSTRAINTS;
 }
 
-/** Creates the claims table once, or confirms its exact reviewed shape. { status: "created" | "present" }. */
+/**
+ * The consume function exactly as reviewed: one function of that name, this body, SECURITY
+ * DEFINER, pinned search_path, owned by the claims table's owner, returning bigint, and no
+ * EXECUTE for PUBLIC. Grants to named roles are left to the role migration.
+ */
+async function functionShape(client) {
+  const { rows } = await client.query(`SELECT p.prosrc, p.prosecdef::text AS definer, p.provolatile::text AS volatile,
+      pg_catalog.array_to_string(p.proconfig, '|') AS config, pg_catalog.format_type(p.prorettype, NULL) AS returns,
+      pg_catalog.pg_get_function_identity_arguments(p.oid) AS args, l.lanname,
+      (p.proowner = c.relowner)::text AS same_owner,
+      pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_execute
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    CROSS JOIN (SELECT relowner FROM pg_catalog.pg_class WHERE oid = '${TABLE}'::regclass) c
+    WHERE n.nspname = 'account_synthetic' AND p.proname = 'consume_owner_claim'`);
+  if (rows.length === 0) return "absent";
+  const [row] = rows;
+  return rows.length === 1 && row.prosrc === CONSUME_BODY && row.definer === "true" && row.volatile === "v" &&
+    row.config === "search_path=pg_catalog, pg_temp" && row.returns === "bigint" && row.lanname === "plpgsql" &&
+    row.args === "p_environment text, p_office_id text, p_claim_hash text, p_token_hash text, p_csrf_hash text" &&
+    row.same_owner === "true" && row.public_execute === "false" ? "current" : "unexpected";
+}
+async function ensureFunction(client) {
+  const state = await functionShape(client);
+  if (state === "unexpected") fail("E_UNEXPECTED_SHAPE");
+  if (state === "present" || state === "current") return "present";
+  await client.query(CONSUME_DDL);
+  await client.query(`REVOKE ALL ON FUNCTION ${CONSUME_FUNCTION}(text, text, text, text, text) FROM PUBLIC`);
+  if (await functionShape(client) !== "current") fail("E_UNEXPECTED_SHAPE");
+  return "created";
+}
+
+/**
+ * Creates the claims table and the consume function once, or confirms their exact reviewed shape.
+ * { status: "created" | "present" | "upgraded" } ("upgraded": the table was there, the function was added).
+ */
 export async function migrateOwnerBootstrap({ pool } = {}) {
   validPool(pool);
   const statement = (await readFile(SCHEMA, "utf8")).replace(/^\s*--.*$/gm, "").trim();
@@ -104,10 +190,11 @@ export async function migrateOwnerBootstrap({ pool } = {}) {
     if (found.accounts !== "true") fail("E_PREREQUISITE");
     if (found.claims === "true") {
       if (!(await shape(client))) fail("E_UNEXPECTED_SHAPE");
-      return { status: "present" };
+      return { status: await ensureFunction(client) === "created" ? "upgraded" : "present" };
     }
     await client.query(statement);
     if (!(await shape(client))) fail("E_UNEXPECTED_SHAPE");
+    await ensureFunction(client);
     return { status: "created" };
   });
 }
@@ -152,9 +239,8 @@ const OWNER = `SELECT m.account_id FROM account_synthetic.account_memberships m
   FOR SHARE OF m, a`;
 
 /** A single-use code, valid 5 minutes, for one session of `hours` (1 to 8). Returns { code, expiresAt, hours }. */
-export async function issueOwnerClaim({ pool, environment, accountOfficeId, hours, now, random = randomBytes } = {}) {
+export async function issueOwnerClaim({ pool, environment, accountOfficeId, hours, random = randomBytes } = {}) {
   validPool(pool);
-  validClock(now);
   if (environment !== "test" || !Number.isSafeInteger(hours) || hours < 1 || hours > 8 || typeof random !== "function") {
     throw new TypeError("The Test environment and 1 to 8 hours are required");
   }
@@ -163,14 +249,15 @@ export async function issueOwnerClaim({ pool, environment, accountOfficeId, hour
     await client.query(LOCK);
     const { rows: owners } = await client.query(OWNER, [environment, accountOfficeId]);
     if (owners.length !== 1) fail("E_NO_OWNER");
-    const at = now();
-    // Only the newest code can be claimed.
-    await client.query(`UPDATE ${TABLE} SET consumed_at = $3 WHERE environment = $1 AND office_id = $2 AND consumed_at IS NULL`,
-      [environment, accountOfficeId, at]);
+    // Only the newest code can be claimed. Codes are timed by the database clock, as consume is.
+    await client.query(`UPDATE ${TABLE} SET consumed_at = ${DB_NOW} WHERE environment = $1 AND office_id = $2 AND consumed_at IS NULL`,
+      [environment, accountOfficeId]);
     const code = opaque(random);
-    await client.query(`INSERT INTO ${TABLE} (environment, claim_hash, office_id, account_id, session_ms, created_at, expires_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)`, [environment, digest(code), accountOfficeId, owners[0].account_id, hours * HOUR, at, at + CLAIM_MS]);
-    return { code, expiresAt: at + CLAIM_MS, hours };
+    const { rows: [row] } = await client.query(`INSERT INTO ${TABLE}
+      (environment, claim_hash, office_id, account_id, session_ms, created_at, expires_at)
+      SELECT $1, $2, $3, $4, $5, t.now, t.now + ${CLAIM_MS} FROM (SELECT ${DB_NOW} AS now) t RETURNING expires_at::text AS expires_at`,
+    [environment, digest(code), accountOfficeId, owners[0].account_id, hours * HOUR]);
+    return { code, expiresAt: Number(row.expires_at), hours };
   });
 }
 
@@ -180,32 +267,20 @@ export async function issueOwnerClaim({ pool, environment, accountOfficeId, hour
  * every other outcome (unknown, used, expired, another office, no live owner)
  * is { status: "unknown" }. Only digests are stored.
  */
-export async function consumeOwnerClaim({ pool, environment, accountOfficeId, code, now, random = randomBytes } = {}) {
+export async function consumeOwnerClaim({ pool, environment, accountOfficeId, code, random = randomBytes } = {}) {
   validPool(pool);
-  validClock(now);
   if (environment !== "test") throw new TypeError("The Test environment is required");
   accountScope(accountOfficeId);
   if (typeof code !== "string" || !CODE.test(code)) return { status: "unknown" };
-  return transaction(pool, async client => {
-    // The same lock as issue and revoke, taken before the clock is read: a revoke
-    // either finishes before this starts or waits for this session and revokes it,
-    // and a code that expired while waiting is refused.
-    await client.query(LOCK);
-    const at = now();
-    // The row lock makes the first committed UPDATE the only winner.
-    const { rows: claims } = await client.query(`UPDATE ${TABLE} SET consumed_at = $4
-      WHERE environment = $1 AND claim_hash = $2 AND office_id = $3 AND consumed_at IS NULL AND expires_at > $4
-      RETURNING account_id, session_ms::text AS session_ms`, [environment, digest(code), accountOfficeId, at]);
-    if (claims.length !== 1) return { status: "unknown" };
-    const { rows: owners } = await client.query(OWNER, [environment, accountOfficeId]);
-    if (owners.length !== 1 || owners[0].account_id !== claims[0].account_id) return { status: "unknown" };
-    const sessionMs = Number(claims[0].session_ms);
-    const token = opaque(random), csrf = opaque(random);
-    await client.query(`INSERT INTO account_synthetic.account_sessions
-      (environment, token_hash, account_id, csrf_hash, expires_at, idle_expires_at) VALUES ($1, $2, $3, $4, $5, $5)`,
-    [environment, digest(token), claims[0].account_id, digest(csrf), at + sessionMs]);
-    return { status: "claimed", token, csrf, maxAgeSeconds: sessionMs / 1000 };
+  const token = opaque(random), csrf = opaque(random);
+  // Everything that decides happens inside the function, under the owner lock and the database clock.
+  const sessionMs = await transaction(pool, async client => {
+    const { rows } = await client.query(`SELECT ${CONSUME_FUNCTION}($1, $2, $3, $4, $5)::text AS session_ms`,
+      [environment, accountOfficeId, digest(code), digest(token), digest(csrf)]);
+    return rows.length === 1 && rows[0].session_ms !== null ? Number(rows[0].session_ms) : null;
   });
+  if (!Number.isSafeInteger(sessionMs) || sessionMs < HOUR || sessionMs > 8 * HOUR || sessionMs % HOUR !== 0) return { status: "unknown" };
+  return { status: "claimed", token, csrf, maxAgeSeconds: sessionMs / 1000 };
 }
 
 /** Revokes every live session and unused code of the office's owner(s). Returns { sessions, claims }. */
