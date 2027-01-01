@@ -44,10 +44,10 @@ export const RESERVED_PORTS = Object.freeze([8787, 18765, 8765]);
 const LIMITS = Object.freeze({ maxBodyBytes: 65536, maxHeaderBytes: 16384, timeoutMs: 15000, maxConnections: 16 });
 // Request headers passed upstream. Everything else (Forwarded, X-Forwarded-*, hop-by-hop) is dropped.
 const PASS_REQUEST = new Set(["accept", "accept-language", "content-type", "content-length", "cookie", "user-agent",
-  "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "x-office-request", "x-office-csrf", "if-none-match"]);
+  "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "x-account-claim", "x-account-csrf", "if-none-match"]);
 const HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer"]);
 // Headers that must appear at most once; a repeat is ambiguous, so the request is refused rather than guessed at.
-const SINGLE = ["host", "origin", "content-length", "content-type", "cookie", "sec-fetch-site", "x-office-request", "x-office-csrf"];
+const SINGLE = ["host", "origin", "content-length", "content-type", "cookie", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "x-account-claim", "x-account-csrf"];
 // Origin-form only: one leading slash, visible ASCII path and query characters, well-formed percent escapes.
 const PATH = /^\/(?!\/)(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*$/;
 const MAX_PATH = 2048;

@@ -139,10 +139,15 @@ test("only the exact loopback Host and Origin pass; Host and Origin are rewritte
     assert.equal(first.headers.cookie, "__Host-office-account-test=abc");
     for (const dropped of ["x-forwarded-for", "forwarded", "x-forwarded-host", "origin"]) assert.equal(first.headers[dropped], undefined, dropped);
     const post = await send(w.frontSocket, { method: "POST", path: "/auth/logout", body: "{}", headers: { host: HOST, origin: ORIGIN,
-      "content-type": "application/json", "content-length": "2", "sec-fetch-site": "same-origin", "x-office-csrf": "c" } });
+      "content-type": "application/json", "content-length": "2", "sec-fetch-site": "same-origin", "x-account-csrf": "c" } });
     assert.equal(post.status, 200);
     assert.equal(w.account.seen[1].headers.origin, `http://127.0.0.1:${ACCOUNT}`);
     assert.equal(w.account.seen[1].body, "{}");
+    assert.equal(w.account.seen[1].headers["x-account-csrf"], "c");
+    const claim = await send(w.frontSocket, { method: "POST", path: "/auth/local-claim", body: "{}", headers: { host: HOST, origin: ORIGIN,
+      "content-type": "application/json", "content-length": "2", "sec-fetch-site": "same-origin", "sec-fetch-dest": "empty", "x-account-claim": "1" } });
+    assert.equal(claim.status, 200);
+    assert.equal(w.account.seen[2].headers["x-account-claim"], "1");
     // Plain refusals through a normal client: no body is sent with any of them.
     const seenBefore = w.account.seen.length;
     for (const [label, req, status] of [
@@ -182,6 +187,8 @@ test("raw framing attacks are refused before the relay: ambiguous, chunked, Expe
       ["two Hosts", head("GET /account HTTP/1.1", [H, H]), [400]],
       ["two Hosts, one foreign", head("GET /account HTTP/1.1", [H, "Host: 127.0.0.1:18791"]), [400]],
       ["two Origins", head("POST /auth/logout HTTP/1.1", [H, O, O, "Content-Length: 0"]), [400]],
+      ...["X-Account-Claim", "X-Account-CSRF", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User"].map(name =>
+        [`two ${name}`, head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 0", `${name}: a`, `${name}: b`]), [400]]),
       ["no Host", head("GET /account HTTP/1.1", []), [400]],
       ["HTTP/1.0", head("GET /account HTTP/1.0", [H]), [400]],
       ["Expect 100-continue", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Expect: 100-continue"]), [417]],

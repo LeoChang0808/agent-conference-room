@@ -17,7 +17,7 @@
 ## 轉接層的規則
 
 - 先檢查請求格式，有任何模糊就拒絕，而且一律在碰到 relay 之前：
-  - Host、Origin、Content-Length、Content-Type、Cookie、Sec-Fetch-Site、x-office-request、x-office-csrf 只能各出現一次（重複 400）。
+  - Host、Origin、Content-Length、Content-Type、Cookie、Sec-Fetch-Site／Mode／Dest／User、x-account-claim、x-account-csrf 只能各出現一次（重複 400）。
   - 任何 `Transfer-Encoding`（包括 chunked、和 Content-Length 同時出現）400。
   - `Expect`（包括 `100-continue`）417：server 在送出 100 Continue 之前就回絕，handler 本身也會拒絕。
   - 只收 HTTP/1.1；GET、HEAD 帶非零 body 400；Content-Length 必須是不含正負號、不以 0 開頭的十進位數。
