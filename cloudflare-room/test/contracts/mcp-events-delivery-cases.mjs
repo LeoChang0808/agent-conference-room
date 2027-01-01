@@ -1,6 +1,8 @@
 // G2 scenarios: verification, post-commit emission, signed delivery, retries, leases,
 // revocation, kill switch, replay and tenant isolation. Run on the memory backend and
 // on a real PostgreSQL. The resolver and the HTTPS transport are mocks: nothing is sent.
+// Each case takes { backend, transport }: `transport`, when given, is a factory for another transport with the
+// mock's test surface ({ post, sent, script }), for example G3's pinned transport over in-memory TLS.
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import {
@@ -130,8 +132,8 @@ export function receive({ headers, body }, { secret, nowSec, toleranceSec = 300,
 }
 
 export const CASES = [
-  ["the destination guard resolves at connection time and pins only public answers", async () => {
-    const h = harness({ transaction: async () => null });
+  ["the destination guard resolves at connection time and pins only public answers", async ({ transport } = {}) => {
+    const h = harness({ transaction: async () => null }, { transport: transport?.() });
     assert.deepEqual(await h.guard.check(CALLBACK), { ok: true, address: "203.0.114.10", family: 4, port: 443,
       servername: "receiver.example.net", host: "receiver.example.net", path: "/mcp-events/cbG2" });
     assert.equal((await h.guard.check("https://v6.example.net/x")).family, 6);
@@ -142,8 +144,8 @@ export const CASES = [
       assert.equal((await h.guard.check(bad)).reason, "blocked_address", bad);
     }
   }],
-  ["the verifier sends a signed one-use challenge and needs an exact echo", async ({ backend }) => {
-    const h = harness(backend());
+  ["the verifier sends a signed one-use challenge and needs an exact echo", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     const secret = newSecret();
     assert.deepEqual(await h.verifier.verify({ subscriptionId: "sub_x", url: CALLBACK, secret }), { ok: true });
     assert.deepEqual(await h.verifier.verify({ subscriptionId: "sub_x", url: CALLBACK, secret }), { ok: true });
@@ -175,8 +177,8 @@ export const CASES = [
     assert.deepEqual(await h.verifier.verify({ subscriptionId: "sub_x", url: "https://rebind.example.net/x", secret }), { ok: false, reason: "blocked_address" });
     assert.equal(h.transport.sent.length, sentBefore, "nothing is sent to a refused address");
   }],
-  ["a committed completion is delivered once, signed, and counts only as a receipt", async ({ backend }) => {
-    const h = harness(backend());
+  ["a committed completion is delivered once, signed, and counts only as a receipt", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     const sub = (await h.subscribe()).result;
     assert.equal(posts(h.transport, "verify").length, 1);
     const first = await h.commit("task-g1", "evt-office-1");
@@ -206,8 +208,8 @@ export const CASES = [
     assert.equal(posts(h.transport).length, 1);
     assert.deepEqual(h.authorityCalls, [{ owner: h.events.owner }, { owner: h.events.owner }], "once before the lookup, once just before the POST");
   }],
-  ["only committed completions emit; duplicates keep the same event; unmatched events queue nothing", async ({ backend }) => {
-    const h = harness(backend());
+  ["only committed completions emit; duplicates keep the same event; unmatched events queue nothing", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe({ arguments: { taskId: "task-only" } });
     assert.deepEqual(await h.emitter.emit({ taskId: "task-only", officeEventId: "evt-office-x" }), { emitted: false, reason: "not_committed" });
     assert.deepEqual(await h.emitter.emit({ taskId: "../x", officeEventId: "y" }), { emitted: false, reason: "invalid" });
@@ -225,8 +227,8 @@ export const CASES = [
     h.setKill(true);
     assert.deepEqual(await h.commit("task-only", "evt-office-3"), { emitted: false, reason: "off" });
   }],
-  ["failures retry with the same event id and a new timestamp and signature; a lost ACK is sent again", async ({ backend }) => {
-    const h = harness(backend());
+  ["failures retry with the same event id and a new timestamp and signature; a lost ACK is sent again", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe();
     const { eventId } = await h.commit("task-r1", "evt-office-r1");
     const worker = h.worker();
@@ -255,8 +257,8 @@ export const CASES = [
     assert.equal(new Set(sent.map(entry => entry.body.toString())).size, 1, "the exact same body every time");
     for (const entry of sent) assert.ok(signatureValid(entry.headers["webhook-signature"], h.secret, eventId, entry.headers["webhook-timestamp"], entry.body));
   }],
-  ["410 suspends the subscription, 413 stops that event, and bounded attempts end as dead", async ({ backend }) => {
-    const h = harness(backend());
+  ["410 suspends the subscription, 413 stops that event, and bounded attempts end as dead", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     const sub = (await h.subscribe()).result;
     const worker = h.worker();
     await h.commit("task-s1", "evt-office-1");
@@ -284,9 +286,9 @@ export const CASES = [
     await worker.runOnce();
     assert.equal(posts(h.transport).length, 2 + DELIVERY_LIMITS.maxAttempts);
   }],
-  ["revocation, expiry, unsubscribe and the kill switch are rechecked at delivery", async ({ backend }) => {
+  ["revocation, expiry, unsubscribe and the kill switch are rechecked at delivery", async ({ backend, transport }) => {
     let active = false;
-    const h = harness(backend(), { authorityActive: () => active });
+    const h = harness(backend(), { transport: transport?.(),  authorityActive: () => active });
     await h.subscribe();
     await h.commit("task-k1", "evt-office-1");
     await h.worker().runOnce();
@@ -296,7 +298,7 @@ export const CASES = [
     h.setKill(true);
     assert.deepEqual(await h.worker().runOnce(), { claimed: 0, off: true });
     h.setKill(false);
-    const killing = harness(backend(), { tenant: TENANT_B, authorityActive: () => { killing.setKill(true); return true; } });
+    const killing = harness(backend(), { transport: transport?.(),  tenant: TENANT_B, authorityActive: () => { killing.setKill(true); return true; } });
     await killing.subscribe();
     await killing.commit("task-k2", "evt-office-9");
     await killing.worker().runOnce();
@@ -314,8 +316,8 @@ export const CASES = [
     assert.equal((await h.deliveries()).find(d => d.seq === 3).lastReason, "expired");
     assert.equal(posts(h.transport).length, 0, "nothing was delivered");
   }],
-  ["a stale lease cannot write over the worker that took the delivery over", async ({ backend }) => {
-    const h = harness(backend());
+  ["a stale lease cannot write over the worker that took the delivery over", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe();
     await h.commit("task-l1", "evt-office-1");
     let release;
@@ -333,8 +335,8 @@ export const CASES = [
     const sent = posts(h.transport);
     assert.equal(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"], "the receiver can drop the duplicate by webhook-id");
   }],
-  ["during a secret rotation each delivery is signed with both keys", async ({ backend }) => {
-    const h = harness(backend());
+  ["during a secret rotation each delivery is signed with both keys", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe();
     const next = newSecret(40);
     await h.subscribe({ secret: next });
@@ -350,8 +352,8 @@ export const CASES = [
     await h.worker().runOnce();
     assert.equal(posts(h.transport)[1].headers["webhook-signature"].split(" ").length, 1, "the old key ends with the rotation");
   }],
-  ["a refresh with a cursor replays undelivered events once, or reports truncation", async ({ backend }) => {
-    const h = harness(backend());
+  ["a refresh with a cursor replays undelivered events once, or reports truncation", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe({ arguments: { taskId: "task-other" } });
     for (const n of [1, 2, 3]) await h.commit("task-p" + n, "evt-office-" + n);
     const late = (await h.subscribe()).result;
@@ -375,11 +377,11 @@ export const CASES = [
     assert.equal(truncated.truncated, true);
     assert.equal(decodeCursor(truncated.cursor).seq, 9);
   }],
-  ["tenants never share subscriptions, events, deliveries, secrets or workers", async ({ backend }) => {
+  ["tenants never share subscriptions, events, deliveries, secrets or workers", async ({ backend, transport }) => {
     const shared = backend();
     const clock = { now: 1_800_000_000_000 };
-    const a = harness(shared, { clock });
-    const b = harness(shared, { tenant: TENANT_B, clock });
+    const a = harness(shared, { transport: transport?.(),  clock });
+    const b = harness(shared, { transport: transport?.(),  tenant: TENANT_B, clock });
     const subA = (await a.subscribe()).result;
     const subB = (await b.subscribe()).result;
     assert.notEqual(subA.id, subB.id);
@@ -411,7 +413,7 @@ export const CASES = [
     assert.throws(() => b.secretBox.open(recordA.secrets[0].sealed, subA.id));
   }],
 
-  ["a change during the DNS lookup stops the send", async ({ backend }) => {
+  ["a change during the DNS lookup stops the send", async ({ backend, transport }) => {
     const mutations = {
       unsubscribe: h => h.unsubscribe(),
       resubscribe: async h => { await h.unsubscribe(); await h.subscribe(); },
@@ -424,7 +426,7 @@ export const CASES = [
     for (const [name, mutate] of Object.entries(mutations)) {
       const flags = { active: true };
       let hold = null;
-      const h = harness(backend(), { tenant: name === "kill" ? TENANT_B : TENANT_A, authorityActive: () => flags.active,
+      const h = harness(backend(), { transport: transport?.(),  tenant: name === "kill" ? TENANT_B : TENANT_A, authorityActive: () => flags.active,
         resolveHook: () => hold?.wait() });
       // A shared PostgreSQL keeps records between iterations: start each one empty.
       await backend().transaction(async tx => {
@@ -453,9 +455,9 @@ export const CASES = [
       }
     }
   }],
-  ["a rotation during the DNS lookup signs with the secret that is current at the send", async ({ backend }) => {
+  ["a rotation during the DNS lookup signs with the secret that is current at the send", async ({ backend, transport }) => {
     let hold = null;
-    const h = harness(backend(), { resolveHook: () => hold?.wait() });
+    const h = harness(backend(), { transport: transport?.(),  resolveHook: () => hold?.wait() });
     await h.subscribe();
     const { eventId } = await h.commit("task-rot2", "evt-office-1");
     hold = gate();
@@ -471,9 +473,9 @@ export const CASES = [
     assert.ok(signatureValid(sent.headers["webhook-signature"], next, eventId, sent.headers["webhook-timestamp"], sent.body), "signed with the new key");
     assert.equal(sent.headers["webhook-signature"].split(" ").length, 2, "and with the old key during the rotation window");
   }],
-  ["a delayed authority answer is followed by a fresh read of the subscription", async ({ backend }) => {
+  ["a delayed authority answer is followed by a fresh read of the subscription", async ({ backend, transport }) => {
     const slow = gate();
-    const h = harness(backend(), { authorityActive: n => (n === 2 ? slow.wait().then(() => true) : true) });
+    const h = harness(backend(), { transport: transport?.(),  authorityActive: n => (n === 2 ? slow.wait().then(() => true) : true) });
     await h.subscribe();
     await h.commit("task-a1", "evt-office-1");
     const run = h.worker().runOnce();
@@ -484,10 +486,10 @@ export const CASES = [
     assert.equal(posts(h.transport).length, 0);
     assert.equal((await h.deliveries())[0].lastReason, "unsubscribed");
   }],
-  ["after the pre-send check the request is in flight: one POST, and it never touches a newer generation", async ({ backend }) => {
+  ["after the pre-send check the request is in flight: one POST, and it never touches a newer generation", async ({ backend, transport }) => {
     let release;
     const flags = { active: true };
-    const h = harness(backend(), { authorityActive: () => flags.active });
+    const h = harness(backend(), { transport: transport?.(),  authorityActive: () => flags.active });
     const sub = (await h.subscribe()).result;
     await h.commit("task-f1", "evt-office-1");
     h.transport.script.push(() => new Promise(resolve => { release = resolve; }));
@@ -510,8 +512,8 @@ export const CASES = [
     assert.equal(posts(h.transport).length, 1, "nothing new after the revocation");
     assert.equal((await h.deliveries()).find(d => d.seq === 2).lastReason, "revoked");
   }],
-  ["a delivery queued before a resubscribe is never sent after it", async ({ backend }) => {
-    const h = harness(backend());
+  ["a delivery queued before a resubscribe is never sent after it", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     const first = (await h.subscribe()).result;
     await h.commit("task-e1", "evt-office-1");
     await h.unsubscribe();
@@ -528,11 +530,11 @@ export const CASES = [
     await h.worker().runOnce();
     assert.equal(posts(h.transport).length, 1, "the new epoch gets new events");
   }],
-  ["receiver guards: signature, timestamp, replay, subscription and tenant crossover", async ({ backend }) => {
+  ["receiver guards: signature, timestamp, replay, subscription and tenant crossover", async ({ backend, transport }) => {
     const shared = backend();
     const clock = { now: START };
-    const a = harness(shared, { clock });
-    const b = harness(shared, { tenant: TENANT_B, clock });
+    const a = harness(shared, { transport: transport?.(),  clock });
+    const b = harness(shared, { transport: transport?.(),  tenant: TENANT_B, clock });
     const subA = (await a.subscribe()).result;
     const subB = (await b.subscribe()).result;
     const { eventId } = await a.commit("task-g1", "evt-office-1");
@@ -561,8 +563,8 @@ export const CASES = [
     assert.equal(posts(b.transport).length, 0);
     assert.equal(JSON.parse(retried.body).eventId, eventId);
   }],
-  ["non-matching events send nothing, and nothing here starts a Dot run", async ({ backend }) => {
-    const h = harness(backend());
+  ["non-matching events send nothing, and nothing here starts a Dot run", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
     await h.subscribe({ arguments: { taskId: "task-mine" } });
     assert.equal((await h.commit("task-other", "evt-office-1")).matched, 0);
     assert.equal((await h.emitter.emit({ taskId: "task-mine", officeEventId: "evt-office-uncommitted" })).reason, "not_committed");
@@ -584,9 +586,9 @@ export const CASES = [
     assert.ok(deliveries.every(d => ["acknowledged"].includes(d.state) && !("started" in d) && !("accepted" in d) && !("woken" in d)));
     assert.equal(prefixes.size, 9);
   }],
-  ["a worker whose lease ran out during the DNS lookup sends nothing", async ({ backend }) => {
+  ["a worker whose lease ran out during the DNS lookup sends nothing", async ({ backend, transport }) => {
     let hold = null;
-    const h = harness(backend(), { resolveHook: () => hold?.wait() });
+    const h = harness(backend(), { transport: transport?.(),  resolveHook: () => hold?.wait() });
     await h.subscribe();
     await h.commit("task-lease", "evt-office-1");
     hold = gate();

@@ -136,7 +136,8 @@ export async function postSigned({ transport, guard, url, headers, body, prepare
       return { status: response.status, body: response.body };
     }, { sleep, timeoutMs: limits.timeoutMs });
   } catch (error) {
-    return { reason: error?.reason === "timeout" ? "timeout" : error?.reason === "tls" ? "tls" : "unreachable" };
+    // A transport may throw with one of the known reasons; anything else is "unreachable".
+    return { reason: ["timeout", "tls", "blocked_address", "response_too_large"].includes(error?.reason) ? error.reason : "unreachable" };
   }
 }
 

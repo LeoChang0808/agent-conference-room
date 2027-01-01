@@ -22,3 +22,23 @@ test("only globally reachable unicast addresses are public", () => {
     assert.equal(isPublicAddress(address), false, address);
   }
 });
+
+test("the case runner takes a transport factory and keeps the mock as the default", async () => {
+  const { mockTransport } = await import("./contracts/mcp-events-delivery-cases.mjs");
+  let made = 0;
+  const [, run] = CASES.find(([name]) => name.startsWith("a committed completion"));
+  await run({ backend: createMemoryEventsBackend, transport: () => { made++; return mockTransport(); } });
+  assert.equal(made, 1);
+});
+
+test("a transport that throws a known reason keeps it", async () => {
+  const { postSigned, createDestinationGuard } = await import("../src/office-mcp-events-delivery.mjs");
+  const guard = createDestinationGuard({ resolve: async () => [{ address: "8.8.8.8", family: 4 }] });
+  const limits = { timeoutMs: 1000, maxResponseBytes: 16 };
+  const sleep = (ms, signal) => new Promise(resolve => signal?.addEventListener("abort", resolve, { once: true }));
+  for (const reason of ["blocked_address", "response_too_large", "tls", "timeout", "anything-else"]) {
+    const transport = { post: async () => { throw Object.assign(new Error("x"), { reason }); } };
+    const answer = await postSigned({ transport, guard, url: "https://a.example.net/x", headers: {}, body: Buffer.from("{}"), limits, sleep });
+    assert.equal(answer.reason, reason === "anything-else" ? "unreachable" : reason);
+  }
+});
