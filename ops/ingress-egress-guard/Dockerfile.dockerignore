@@ -2,6 +2,7 @@
 !ops/
 !ops/connector-edge/
 !ops/connector-edge/egress-policy.proposal.nft
+!ops/connector-edge/egress-policy.local-dns.proposal.nft
 !ops/ingress-egress-guard/
 !ops/ingress-egress-guard/Dockerfile
 !ops/ingress-egress-guard/Dockerfile.dockerignore

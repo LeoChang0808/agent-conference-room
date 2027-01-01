@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { policyDigest } from "./policy-digest.mjs";
 
-const nft = "/usr/sbin/nft", policy = "/guard/policy.nft";
+const nft = "/usr/sbin/nft";
 if (process.env.AI_OFFICE_EGRESS_GUARD_SYNTHETIC !== "true") {
   process.stdout.write("egress_guard_disabled\n");
   process.exit(0);
@@ -14,6 +14,15 @@ if (process.getuid() !== 0) {
   process.stderr.write("egress_guard_refused_uid\n");
   process.exit(1);
 }
+// No local resolver exception outside the explicitly enabled synthetic one-shot profile.
+const localDnsFlag = process.env.AI_OFFICE_EGRESS_GUARD_LOCAL_DNS_SYNTHETIC ?? "false";
+const oneShot = process.env.AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC === "true";
+if (!["false", "true"].includes(localDnsFlag) || (localDnsFlag === "true" && !oneShot)) {
+  process.stderr.write("egress_guard_refused_profile\n");
+  process.exit(1);
+}
+const profile = localDnsFlag === "true" ? "local-dns" : "baseline";
+const policy = profile === "local-dns" ? "/guard/policy.local-dns.nft" : "/guard/policy.nft";
 const run = args => {
   const r = spawnSync(nft, args, { encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 });
   if (r.status !== 0) throw Error(`nft ${args[0]} failed`);
@@ -64,24 +73,25 @@ try {
     }
     assert.deepEqual(signatures.sort(), ["DOCKER_OUTPUT:tcp", "DOCKER_OUTPUT:udp", "DOCKER_POSTROUTING:tcp", "DOCKER_POSTROUTING:udp", "OUTPUT", "POSTROUTING"]);
   }
+  const policyHash = createHash("sha256").update(readFileSync(policy)).digest("hex");
+  if (profile === "local-dns") assert.equal(policyHash, "6d36f0897a0241b420e6d3066ffb60bfbe0fa699daa20e0765910d583326c0ea");
   run(["-c", "-f", policy]);
   run(["-f", policy]);
   const installed = JSON.parse(run(["-j", "list", "table", "inet", "ai_office_ingress"]));
   const chains = installed.nftables.filter(x => x.chain).map(x => x.chain);
   assert.deepEqual(chains.map(c => c.name).sort(), ["forward", "input", "output"]);
   assert.ok(chains.every(c => c.policy === "drop"));
-  for (const name of ["local_deny4", "resolver4", "tunnel4"]) {
+  for (const name of profile === "local-dns" ? ["local_deny4"] : ["local_deny4", "resolver4", "tunnel4"]) {
     const set = installed.nftables.find(x => x.set?.name === name)?.set;
     assert.ok(set); assert.deepEqual(set.elem ?? [], []);
   }
-  const policyHash = createHash("sha256").update(readFileSync(policy)).digest("hex");
   process.stdout.write(`egress_guard_synthetic_loaded ${policyHash}\n`);
-  if (process.env.AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC === "true") {
+  if (oneShot) {
     // A separate unprivileged holder already owns this disposable namespace, with no dependents.
     // Verify the pinned installed policy, exit, and leave no running process with NET_ADMIN.
     // Never flush/delete the table on exit. Stop/recreate the holder and every dependent for a new policy.
-    const digest = policyDigest(installed);
-    assert.equal(digest, "c6bd893c4e4cd5cd1ec97e1fe1b29359b3e0212eaec42b9e81bcbe735b094767");
+    const digest = policyDigest(installed, profile);
+    assert.equal(digest, profile === "local-dns" ? "eefc7f751a7957111bef31ade93d9e7663e6855dab4c7b42a56fbd85230375ad" : "c6bd893c4e4cd5cd1ec97e1fe1b29359b3e0212eaec42b9e81bcbe735b094767");
     process.stdout.write(`egress_guard_one_shot_verified ${digest}\n`);
     process.exit(0);
   }

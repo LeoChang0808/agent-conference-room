@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
-export function policyDigest(value) {
+export function policyDigest(value, profile = "baseline") {
+  assert.ok(["baseline", "local-dns"].includes(profile));
   const items = value?.nftables?.filter(x => !x.metainfo);
   assert.ok(Array.isArray(items));
   const tables = items.filter(x => x.table).map(x => x.table);
@@ -17,8 +18,9 @@ export function policyDigest(value) {
   assert.deepEqual(chains.map(x => x.name).sort(), ["forward", "input", "output"]);
   assert.ok(chains.every(x => x.family === "inet" && x.table === "ai_office_ingress" && x.policy === "drop"));
   const sets = items.filter(x => x.set).map(x => x.set);
-  assert.deepEqual(sets.map(x => x.name).sort(), ["forbidden4", "local_deny4", "resolver4", "tunnel4"]);
-  for (const name of ["local_deny4", "resolver4", "tunnel4"]) assert.deepEqual(sets.find(x => x.name === name).elem ?? [], []);
+  const emptySets = profile === "local-dns" ? ["local_deny4"] : ["local_deny4", "resolver4", "tunnel4"];
+  assert.deepEqual(sets.map(x => x.name).sort(), ["forbidden4", ...emptySets].sort());
+  for (const name of emptySets) assert.deepEqual(sets.find(x => x.name === name).elem ?? [], []);
   const canonical = (obj, parent = "") => {
     if (Array.isArray(obj)) return obj.map(v => canonical(v));
     if (obj && typeof obj === "object") return Object.fromEntries(Object.keys(obj).sort().filter(k => k !== "handle" &&
@@ -30,5 +32,5 @@ export function policyDigest(value) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  process.stdout.write(policyDigest(JSON.parse(readFileSync(0, "utf8"))) + "\n");
+  process.stdout.write(policyDigest(JSON.parse(readFileSync(0, "utf8")), process.argv[2] ?? "baseline") + "\n");
 }
