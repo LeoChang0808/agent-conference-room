@@ -10,15 +10,27 @@
 // - forwards only six request headers, refuses transfer-encoding and joined duplicates, requires Content-Length on
 //   POST and reads at most 16 KiB (the edge listener's limit, as session A's relay); no body on GET/DELETE;
 // - calls env.EDGE.fetch (the single Workers VPC Service binding) once, to https://<public host><path>, with
-//   redirect "manual", a 15 s deadline and no retry;
+//   redirect "manual" and no retry; one finite 15 s deadline covers admission, the binding call and the response, even
+//   when the binding or a stream ignores AbortSignal, and no cancel is ever waited on;
 // - returns the edge's status and body unchanged, buffered up to 256 KiB, with a fixed response header allowlist and
-//   no-store; a redirect only from /authorize; anything else from upstream (throw, timeout, redirect, over-long body)
-//   becomes a fixed 502, which says "outcome_unknown" for any request that may have changed state.
+//   no-store; 101/204/205/304 bodyless; the only redirect passed is the edge's OAuth 302 from POST /authorize to a
+//   provider callback carrying this host as `iss`; anything else from upstream (throw, timeout, redirect, over-long body)
+//   becomes a fixed 502, which says "outcome_unknown" for any request that may have changed state (every /authorize
+//   request included: GET creates a pending pairing challenge).
+// Paths: WHATWG URL parsing (in Node, and as far as known in Workers) removes dot segments and turns backslashes into
+// slashes before this code sees request.url, so the raw-path checks below only act where a runtime leaves the raw path
+// visible; they do not prove exact raw rejection. Whether Cloudflare normalizes before the Worker, and how, must be
+// confirmed live; the edge checks the exact path again behind the tunnel.
 // It holds no secret, reads no Authorization value (only passes it on), stores nothing, caches nothing and logs nothing.
 // Identity, grants, seats and OAuth stay with the edge and core.
 
 export const INGRESS_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxResponseBytes: 262144, deadlineMs: 15000,
-  maxHeaderValueLength: 4096 });
+  maxHeaderValueLength: 4096, maxQueryLength: 2048, maxUrlLength: 4096 });
+
+// The provider callbacks the edge can redirect to (office-connector-edge.mjs CLAUDE_HOSTED_REDIRECT_URI and
+// OPENAI_REDIRECT_DOMAINS), copied so this file stands alone; a test keeps them equal.
+export const INGRESS_REDIRECTS = Object.freeze({ claude: "https://claude.ai/api/mcp/auth_callback", openaiDomains: Object.freeze(["chatgpt.com", "openai.com"]) });
+const BODYLESS = [101, 204, 205, 304];
 
 // The edge's paths (office-connector-edge.mjs EDGE_PATHS), copied so this file stands alone; a test keeps them equal.
 export const INGRESS_PATHS = Object.freeze({
@@ -33,7 +45,12 @@ const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z
 // Request headers that go on; Host comes from the fixed URL. Everything else is dropped.
 const FORWARD = ["content-type", "content-length", "accept", "authorization", "mcp-session-id", "mcp-protocol-version"];
 // Headers a Fetch runtime joins with ", " when sent twice; a comma in them means a duplicate (or a bad value).
-const SINGLE = ["authorization", "content-length", "mcp-session-id", "mcp-protocol-version"];
+const SINGLE = ["authorization", "content-length", "content-type", "mcp-session-id", "mcp-protocol-version", "host"];
+// Hop-by-hop and proxy headers: refused outright (a client cannot nominate a header to be dropped or kept this way).
+const HOP = ["transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-connection", "proxy-authorization"];
+// The only Connection values accepted; any other token nominates a header as hop-by-hop and is refused.
+const CONNECTION = ["keep-alive", "close"];
+const RAW_PATH = /^\/[A-Za-z0-9._\/-]*$/;
 // Response headers that come back (session A's relay list).
 const RETURN = ["content-type", "cache-control", "pragma", "mcp-session-id", "www-authenticate", "allow", "location",
   "content-security-policy", "x-content-type-options", "x-frame-options", "referrer-policy"];
@@ -65,31 +82,40 @@ function fixed(status, error, extra = {}) {
   return new Response(JSON.stringify({ error }), { status, headers: { ...FIXED, ...extra } });
 }
 
-/** A request that may have changed state upstream: its lost answer is "outcome unknown", never "failed". */
+/**
+ * A request that may have changed state upstream: its lost answer is "outcome unknown", never "failed". Every method on
+ * /mcp and /token, and every /authorize request (GET stores a pending pairing challenge, POST spends it).
+ */
 function mayChangeState(method, path) {
-  return method === "DELETE" || method === "POST" && (path === INGRESS_PATHS.mcp || path === INGRESS_PATHS.token ||
-    path === INGRESS_PATHS.authorize);
+  return path === INGRESS_PATHS.mcp || path === INGRESS_PATHS.token || path === INGRESS_PATHS.authorize;
 }
 
-/** Reads at most `limit` bytes; null when the stream is longer. */
-async function readBounded(stream, limit) {
-  if (stream === null) return new Uint8Array(0);
+/** Cancels without waiting: a stream that ignores cancel must not hold the answer. */
+function drop(target) {
+  try { Promise.resolve(target?.cancel?.()).catch(() => {}); } catch {}
+}
+
+/** Reads at most `limit` bytes; null when the stream is longer. Registers its reader so a deadline can drop it. */
+async function readBounded(stream, limit, open) {
+  if (stream === null || stream === undefined) return new Uint8Array(0);
   const reader = stream.getReader();
+  open?.add(reader);
   const chunks = [];
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!(value instanceof Uint8Array)) throw new TypeError("Not bytes");
       total += value.byteLength;
       if (total > limit) {
-        await reader.cancel().catch(() => {});
+        drop(reader);
         return null;
       }
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock?.();
+    open?.delete(reader);
   }
   const out = new Uint8Array(total);
   let at = 0;
@@ -98,14 +124,34 @@ async function readBounded(stream, limit) {
 }
 
 /** The checks before anything leaves: [error response] or [null, path, search, headers, body]. */
-async function admit(request, settings) {
+async function admit(request, settings, open) {
   let url;
+  if (typeof request?.url !== "string" || request.url.length > INGRESS_LIMITS.maxUrlLength || request.url.includes("#")) {
+    return [fixed(400, "bad_request")];
+  }
   try { url = new URL(request.url); } catch { return [fixed(400, "bad_request")]; }
   if (url.protocol !== "https:") return [fixed(400, "https_required")];
+  if (HOP.some(name => request.headers.has(name))) return [fixed(400, "bad_request")];
+  const connection = request.headers.get("connection");
+  if (connection !== null && !connection.split(",").map(token => token.trim().toLowerCase()).every(token => CONNECTION.includes(token))) {
+    return [fixed(400, "bad_request")];
+  }
+  for (const name of SINGLE) {
+    const value = request.headers.get(name);
+    if (value !== null && value.includes(",")) return [fixed(400, "bad_request")];
+  }
   const hostHeader = request.headers.get("host");
   if (url.host !== settings.host || (hostHeader !== null && hostHeader !== settings.host)) return [fixed(421, "misdirected")];
   if (url.username || url.password) return [fixed(400, "bad_request")];
   const path = url.pathname;
+  // The path exactly as sent, where the runtime leaves it visible: no dot segments, empty segments, encoding, trailing
+  // slash or other characters, and the same as the parsed one.
+  const rawStart = request.url.indexOf("/", url.protocol.length + 2);
+  const rawEnd = request.url.indexOf("?");
+  const rawPath = rawStart === -1 ? "" : request.url.slice(rawStart, rawEnd === -1 ? undefined : rawEnd);
+  if (rawPath !== path || !RAW_PATH.test(rawPath) || rawPath.includes("//") || /\/\.\.?(\/|$)/.test(rawPath)) {
+    return [fixed(404, "not_found")];
+  }
   const methods = Object.hasOwn(settings.routes, path) ? settings.routes[path] : null;
   if (!methods) return [fixed(404, "not_found")];
   const method = request.method;
@@ -113,12 +159,12 @@ async function admit(request, settings) {
   // The raw request line can carry a "?" with nothing after it; URL drops it, so check the raw text too.
   const rawQuery = request.url.includes("?");
   if (rawQuery && !(path === INGRESS_PATHS.authorize && method === "GET")) return [fixed(404, "not_found")];
-  if (request.headers.has("transfer-encoding")) return [fixed(400, "bad_request")];
+  if (rawQuery && url.search.length - 1 > INGRESS_LIMITS.maxQueryLength) return [fixed(414, "uri_too_long")];
   const headers = new Headers();
   for (const name of FORWARD) {
     const value = request.headers.get(name);
     if (value === null) continue;
-    if (value.length > INGRESS_LIMITS.maxHeaderValueLength || SINGLE.includes(name) && value.includes(",")) {
+    if (value.length > INGRESS_LIMITS.maxHeaderValueLength) {
       return [fixed(400, "bad_request")];
     }
     headers.set(name, value);
@@ -129,12 +175,12 @@ async function admit(request, settings) {
     if (declared === null || !/^(0|[1-9][0-9]{0,5})$/.test(declared)) return [fixed(411, "length_required")];
     const length = Number(declared);
     if (length > INGRESS_LIMITS.maxBodyBytes) return [fixed(413, "body_too_large")];
-    body = await readBounded(request.body, INGRESS_LIMITS.maxBodyBytes);
+    body = await readBounded(request.body, INGRESS_LIMITS.maxBodyBytes, open);
     if (body === null) return [fixed(413, "body_too_large")];
     if (body.byteLength !== length) return [fixed(400, "bad_request")];
   } else {
     if (declared !== null && declared !== "0") return [fixed(400, "bad_request")];
-    const rest = await readBounded(request.body, 0);
+    const rest = await readBounded(request.body, 0, open);
     if (rest === null) return [fixed(400, "bad_request")];
     body = undefined;
     headers.delete("content-length");
@@ -143,26 +189,26 @@ async function admit(request, settings) {
 }
 
 /** The answer, or a fixed 502 (outcome unknown when the request may have changed state). */
-async function relay(settings, method, path, search, headers, body, options) {
+async function relay(settings, method, path, search, headers, body, state) {
   const failed = () => mayChangeState(method, path) ? fixed(502, "outcome_unknown") : fixed(502, "upstream_unavailable");
-  const signal = AbortSignal.timeout(options.deadlineMs ?? INGRESS_LIMITS.deadlineMs);
   let upstream;
   try {
+    state.sent = true;
     upstream = await settings.edge.fetch(new Request(`https://${settings.host}${path}${search}`,
-      { method, headers, body, redirect: "manual", signal }));
+      { method, headers, body, redirect: "manual", signal: state.controller.signal }));
   } catch {
     return failed();
   }
   if (!(upstream instanceof Response)) return failed();
   const status = upstream.status;
-  const redirect = status >= 300 && status < 400;
-  if (redirect && !(path === INGRESS_PATHS.authorize && upstream.headers.has("location"))) {
-    await upstream.body?.cancel().catch(() => {});
+  if (!Number.isInteger(status) || status < 200 || status > 599 ||
+    status >= 300 && status < 400 && status !== 304 && !trustedRedirect(settings, method, path, status, upstream.headers.get("location"))) {
+    drop(upstream.body);
     return failed();
   }
   let data;
   try {
-    data = await readBounded(upstream.body, INGRESS_LIMITS.maxResponseBytes);
+    data = await readBounded(upstream.body, INGRESS_LIMITS.maxResponseBytes, state.open);
   } catch {
     return failed();
   }
@@ -171,28 +217,69 @@ async function relay(settings, method, path, search, headers, body, options) {
   for (const name of RETURN) {
     const value = upstream.headers.get(name);
     if (value === null) continue;
-    if (name === "location" && path !== INGRESS_PATHS.authorize) continue;
+    if (name === "location" && !(status >= 300 && status < 400 && status !== 304)) continue;
     out.set(name, value);
   }
   out.set("cache-control", "no-store");
   if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
-  const empty = status === 204 || status === 304 || method === "HEAD";
-  return new Response(empty ? null : data, { status, headers: out });
+  if (BODYLESS.includes(status)) drop(upstream.body);
+  try {
+    return new Response(BODYLESS.includes(status) ? null : data, { status, headers: out });
+  } catch {
+    return failed();
+  }
 }
 
-/** One request through the ingress. `options.deadlineMs` exists for tests. */
-export async function handleIngress(request, env, options = {}) {
-  const settings = ingressSettings(env);
-  if (!settings) return fixed(503, "unavailable");
+/** The edge's one redirect: 302 from POST /authorize to a registered provider callback, with this host as `iss`. */
+function trustedRedirect(settings, method, path, status, location) {
+  if (status !== 302 || method !== "POST" || path !== INGRESS_PATHS.authorize || typeof location !== "string") return false;
+  let target;
+  try { target = new URL(location); } catch { return false; }
+  if (target.href !== location || target.protocol !== "https:" || target.username || target.password || target.port || target.hash) {
+    return false;
+  }
+  const callback = target.origin + target.pathname === INGRESS_REDIRECTS.claude ||
+    INGRESS_REDIRECTS.openaiDomains.some(domain => target.hostname === domain || target.hostname.endsWith("." + domain));
+  return callback && target.searchParams.getAll("iss").length === 1 && target.searchParams.get("iss") === `https://${settings.host}`;
+}
+
+async function run(request, settings, state) {
   let admitted;
   try {
-    admitted = await admit(request, settings);
+    admitted = await admit(request, settings, state.open);
   } catch {
     return fixed(400, "bad_request");
   }
   const [refusal, path, search, headers, body] = admitted;
   if (refusal) return refusal;
-  return relay(settings, request.method, path, search, headers, body, options);
+  state.mutating = mayChangeState(request.method, path);
+  return relay(settings, request.method, path, search, headers, body, state);
+}
+
+/**
+ * One request through the ingress, within one finite deadline for everything (admission, binding call, response).
+ * At the deadline the answer is fixed: 408 if nothing was sent, otherwise 502 (outcome_unknown for a request that may
+ * have changed state). Open readers and the binding call are cancelled without waiting. `options.deadlineMs` is for tests.
+ */
+export async function handleIngress(request, env, options = {}) {
+  const settings = ingressSettings(env);
+  if (!settings) return fixed(503, "unavailable");
+  const deadlineMs = options.deadlineMs ?? INGRESS_LIMITS.deadlineMs;
+  const state = { sent: false, mutating: true, open: new Set(), controller: new AbortController() };
+  let timer;
+  const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), deadlineMs); });
+  let answer;
+  try {
+    answer = await Promise.race([run(request, settings, state).catch(() => null), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (answer instanceof Response) return answer;
+  try { state.controller.abort(); } catch {}
+  for (const reader of state.open) drop(reader);
+  state.open.clear();
+  if (!state.sent) return fixed(408, "request_timeout");
+  return state.mutating ? fixed(502, "outcome_unknown") : fixed(502, "upstream_unavailable");
 }
 
 export default Object.freeze({ fetch: (request, env) => handleIngress(request, env) });

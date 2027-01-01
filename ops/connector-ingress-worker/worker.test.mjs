@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createConnectorEdge, createMemoryPairingStore, EDGE_PATHS } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { createOfficeMcpGateway, GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import worker, { handleIngress, INGRESS_LIMITS, INGRESS_PATHS, ingressRoutes, ingressSettings } from "./worker.mjs";
+import { CLAUDE_HOSTED_REDIRECT_URI, OPENAI_REDIRECT_DOMAINS } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import worker, { handleIngress, INGRESS_LIMITS, INGRESS_PATHS, INGRESS_REDIRECTS, ingressRoutes, ingressSettings } from "./worker.mjs";
 
 const HOST = "office-test.example.invalid";
 const ORIGIN = `https://${HOST}`;
@@ -36,7 +37,9 @@ test("the route table is the edge's: same paths, POST/DELETE on /mcp, OAuth path
   assert.deepEqual(ingressRoutes(false), { "/mcp": ["POST", "DELETE"] });
   assert.deepEqual(ingressRoutes(true), { "/mcp": ["POST", "DELETE"], [EDGE_PATHS.resourceMetadata]: ["GET"],
     [EDGE_PATHS.serverMetadata]: ["GET"], [EDGE_PATHS.authorize]: ["GET", "POST"], [EDGE_PATHS.token]: ["POST"] });
-  assert.deepEqual(INGRESS_LIMITS, { maxBodyBytes: 16384, maxResponseBytes: 262144, deadlineMs: 15000, maxHeaderValueLength: 4096 });
+  assert.deepEqual(INGRESS_LIMITS, { maxBodyBytes: 16384, maxResponseBytes: 262144, deadlineMs: 15000, maxHeaderValueLength: 4096,
+    maxQueryLength: 2048, maxUrlLength: 4096 });
+  assert.deepEqual(INGRESS_REDIRECTS, { claude: CLAUDE_HOSTED_REDIRECT_URI, openaiDomains: [...OPENAI_REDIRECT_DOMAINS] });
 });
 
 test("default off: anything but exactly right settings answers 503 with no subrequest", async () => {
@@ -140,10 +143,11 @@ test("responses: status and body unchanged, header allowlist, redirects only fro
   assert.equal(await response.text(), "{\"error\":\"x\"}");
   assert.deepEqual([...response.headers.keys()].sort(), ["cache-control", "content-type", "mcp-session-id", "www-authenticate",
     "x-content-type-options"]);
-  const redirect = fakeEdge(() => new Response(null, { status: 302, headers: { location: "https://claude.ai/api/mcp/auth_callback?code=c&state=s" } }));
+  const callback = `https://claude.ai/api/mcp/auth_callback?code=c&state=s&iss=${encodeURIComponent(ORIGIN)}`;
+  const redirect = fakeEdge(() => new Response(null, { status: 302, headers: { location: callback } }));
   const authorized = await handleIngress(post("/authorize", "request=r&pairing_code=p", { "content-type": "application/x-www-form-urlencoded" }), env(redirect));
   assert.equal(authorized.status, 302);
-  assert.equal(authorized.headers.get("location"), "https://claude.ai/api/mcp/auth_callback?code=c&state=s", "passed, not followed");
+  assert.equal(authorized.headers.get("location"), callback, "passed, not followed");
   assert.equal(redirect.calls.length, 1);
   const elsewhere = fakeEdge(() => new Response(null, { status: 307, headers: { location: "https://elsewhere.example.invalid/mcp" } }));
   const refused = await handleIngress(post("/mcp", INIT), env(elsewhere));
@@ -157,9 +161,10 @@ test("responses: status and body unchanged, header allowlist, redirects only fro
 test("lost answers: a throw, a timeout or an over-long body is a fixed 502; outcome unknown for writes; never retried", async () => {
   const writes = [post("/mcp", INIT), new Request(ORIGIN + "/mcp", { method: "DELETE" }),
     post("/token", "grant_type=x", { "content-type": "application/x-www-form-urlencoded" }),
-    post("/authorize", "request=r", { "content-type": "application/x-www-form-urlencoded" })];
-  const reads = [new Request(ORIGIN + EDGE_PATHS.serverMetadata), new Request(ORIGIN + EDGE_PATHS.resourceMetadata),
+    post("/authorize", "request=r", { "content-type": "application/x-www-form-urlencoded" }),
+    // GET /authorize stores a pending pairing challenge at the edge, so its lost answer is unknown too.
     new Request(ORIGIN + "/authorize?state=s")];
+  const reads = [new Request(ORIGIN + EDGE_PATHS.serverMetadata), new Request(ORIGIN + EDGE_PATHS.resourceMetadata)];
   const upstreams = {
     throws: () => { throw new TypeError("Network connection lost: tunnel down, secret detail"); },
     // AbortSignal.timeout's timer does not keep Node's event loop alive; a referenced timer stands in for the client.
@@ -233,4 +238,171 @@ test("the module imports nothing and has no deployment configuration beside it",
   assert.equal(/^\s*import\s/m.test(source), false);
   assert.equal(/console\./.test(source), false, "no logging");
   assert.deepEqual((await readdir(here)).sort(), ["worker.mjs", "worker.test.mjs"]);
+});
+
+// --- QA follow-up (Dot): finite whole deadline, single headers, hop-by-hop nominations, raw paths, bodies ---
+
+/** A request object as a runtime could hand it over, without Node's own URL normalization. */
+const raw = (url, method = "DELETE", headers = {}, body = null) => ({ url, method, headers: new Headers(headers), body });
+
+test("one finite deadline: a binding that ignores its signal, or streams that ignore cancel, still end in time", async () => {
+  const deadlineMs = 40;
+  const never = () => new Promise(() => {});
+  const stuckStream = () => new ReadableStream({ pull: () => never(), cancel: () => never() });
+  const cases = [
+    ["binding ignores abort", () => never(), post("/mcp", INIT), 502, "outcome_unknown"],
+    ["binding ignores abort (read)", () => never(), new Request(ORIGIN + EDGE_PATHS.serverMetadata), 502, "upstream_unavailable"],
+    ["response body never ends, ignores cancel", () => new Response(stuckStream(), { status: 200 }), new Request(ORIGIN + "/authorize?state=s"),
+      502, "outcome_unknown"],
+    ["redirect body ignores cancel", () => new Response(stuckStream(), { status: 302, headers: { location: "https://x.example.invalid/" } }),
+      new Request(ORIGIN + "/mcp", { method: "DELETE" }), 502, "outcome_unknown"],
+  ];
+  for (const [name, answer, request, status, error] of cases) {
+    const edge = fakeEdge(answer);
+    const started = Date.now();
+    const alive = setTimeout(() => {}, 2000);
+    const response = await handleIngress(request, env(edge), { deadlineMs });
+    clearTimeout(alive);
+    assert.ok(Date.now() - started < deadlineMs + 500, name + " ended in time");
+    assert.deepEqual([response.status, await json(response)], [status, { error }], name);
+    assert.equal(edge.calls.length, 1, name + ": one call, no retry");
+  }
+  // A request body that stalls during admission: nothing was sent, so 408 and no subrequest.
+  const edge = fakeEdge();
+  const stalled = raw(ORIGIN + "/mcp", "POST", { "content-length": "10", "content-type": "application/json" }, stuckStream());
+  const started = Date.now();
+  const response = await handleIngress(stalled, env(edge), { deadlineMs });
+  assert.ok(Date.now() - started < deadlineMs + 500);
+  assert.deepEqual([response.status, await json(response)], [408, { error: "request_timeout" }]);
+  assert.equal(edge.calls.length, 0);
+});
+
+test("single-instance headers (Content-Type and Host included), hop-by-hop and Connection nominations are refused", async () => {
+  const edge = fakeEdge();
+  const cases = [
+    post("/mcp", INIT, { "content-type": "application/json, text/plain" }),
+    post("/mcp", INIT, { "mcp-protocol-version": "2025-06-18, 2025-03-26" }),
+    raw(ORIGIN + "/mcp", "DELETE", { host: `${HOST}, other.example.invalid` }),
+    post("/mcp", INIT, { "content-type": "application/json, application/json" }),
+    post("/mcp", INIT, { connection: "Authorization", authorization: `Bearer ${BEARER}` }),
+    post("/mcp", INIT, { connection: "authorization" }),
+    post("/mcp", INIT, { connection: "keep-alive, mcp-session-id" }),
+    post("/mcp", INIT, { upgrade: "websocket" }),
+    post("/mcp", INIT, { te: "trailers" }),
+    post("/mcp", INIT, { trailer: "x" }),
+    post("/mcp", INIT, { "keep-alive": "timeout=5" }),
+    post("/mcp", INIT, { "proxy-authorization": "Basic x" }),
+    raw(ORIGIN + "/mcp", "DELETE", { "proxy-connection": "keep-alive" }),
+    raw(ORIGIN + "/mcp", "DELETE", { "transfer-encoding": "chunked" }),
+  ];
+  for (const request of cases) {
+    const response = await handleIngress(request, env(edge));
+    assert.equal(response.status, 400, JSON.stringify(Object.fromEntries(request.headers)));
+  }
+  assert.equal(edge.calls.length, 0);
+  assert.equal((await handleIngress(post("/mcp", INIT, { connection: "keep-alive" }), env(edge))).status, 200, "plain keep-alive is fine");
+  assert.equal(edge.calls.at(-1).headers.connection, undefined, "and is not forwarded");
+});
+
+// WHATWG Request construction already removes dot segments and backslashes before a Worker sees request.url; these
+// cases only show the checks where a runtime leaves the raw path visible (Cloudflare's behavior to be confirmed live).
+test("raw paths, where visible: dot segments, empty segments, encoding, fragments and stray characters never reach the binding", async () => {
+  const edge = fakeEdge();
+  for (const url of [`https://${HOST}/./mcp`, `https://${HOST}/x/../mcp`, `https://${HOST}//mcp`, `https://${HOST}/mc%70`,
+    `https://${HOST}/%2e/mcp`, `https://${HOST}/mcp/`, `https://${HOST}/mcp#frag`, `https://${HOST}/mcp;x`, `https://${HOST}/.well-known/../mcp`]) {
+    const response = await handleIngress(raw(url), env(edge));
+    assert.ok([400, 404].includes(response.status), url + " " + response.status);
+  }
+  assert.equal(edge.calls.length, 0);
+});
+
+test("no body on GET or DELETE, with or without a Content-Length", async () => {
+  const edge = fakeEdge();
+  const bytes = () => new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array([123, 125])); controller.close(); } });
+  for (const request of [raw(ORIGIN + "/mcp", "DELETE", {}, bytes()), raw(ORIGIN + "/mcp", "DELETE", { "content-length": "2" }, bytes()),
+    raw(ORIGIN + EDGE_PATHS.serverMetadata, "GET", {}, bytes()), raw(ORIGIN + "/authorize?state=s", "GET", { "content-length": "1" })]) {
+    assert.equal((await handleIngress(request, env(edge))).status, 400, request.method + " " + request.url);
+  }
+  assert.equal(edge.calls.length, 0);
+  assert.equal((await handleIngress(raw(ORIGIN + "/mcp", "DELETE", { "content-length": "0" }), env(edge))).status, 200);
+});
+
+test("the deadline holds in all five stall cases (10 ms deadline, 60 ms outer race), cancel never awaited", async () => {
+  const never = () => new Promise(() => {});
+  const stuck = () => new ReadableStream({ pull: () => never(), cancel: () => never() });
+  // Emits more than the limit, then stalls; its cancel never settles.
+  const overflowing = size => new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(size)); }, pull: () => never(),
+    cancel: () => never() });
+  const cases = [
+    ["inbound body stall", fakeEdge(), raw(ORIGIN + "/mcp", "POST", { "content-length": "10" }, stuck()), [408, 413]],
+    ["inbound overflow, cancel never settles", fakeEdge(), raw(ORIGIN + "/mcp", "POST", { "content-length": "100" },
+      overflowing(INGRESS_LIMITS.maxBodyBytes + 10)), [408, 413]],
+    ["binding ignores AbortSignal", fakeEdge(() => never()), post("/mcp", INIT), [502]],
+    ["response body stall", fakeEdge(() => new Response(stuck(), { status: 200 })), post("/mcp", INIT), [502]],
+    ["response overflow, cancel never settles", fakeEdge(() => new Response(overflowing(INGRESS_LIMITS.maxResponseBytes + 10), { status: 200 })),
+      post("/mcp", INIT), [502]],
+  ];
+  for (const [name, edge, request, statuses] of cases) {
+    const outer = new Promise(resolve => setTimeout(() => resolve("outer race won"), 60));
+    const winner = await Promise.race([handleIngress(request, env(edge), { deadlineMs: 10 }), outer]);
+    assert.ok(winner instanceof Response, name + ": " + winner);
+    assert.ok(statuses.includes(winner.status), name + " " + winner.status);
+    if (winner.status === 502) assert.deepEqual(await json(winner), { error: "outcome_unknown" });
+  }
+});
+
+test("GET /authorize: a query over 2 KiB is refused before the binding; a normal one passes", async () => {
+  const edge = fakeEdge(() => new Response("<form></form>", { status: 200, headers: { "content-type": "text/html" } }));
+  const long = await handleIngress(new Request(ORIGIN + "/authorize?state=" + "a".repeat(32 * 1024)), env(edge));
+  assert.equal(long.status, 400, "over the URL bound");
+  const justOver = await handleIngress(new Request(ORIGIN + "/authorize?s=" + "a".repeat(INGRESS_LIMITS.maxQueryLength)), env(edge));
+  assert.equal(justOver.status, 414);
+  assert.equal(edge.calls.length, 0);
+  assert.equal((await handleIngress(new Request(ORIGIN + "/authorize?s=" + "a".repeat(INGRESS_LIMITS.maxQueryLength - 2)), env(edge))).status, 200);
+});
+
+test("bodyless statuses: 205, 204 and 304 pass without a body or exception; 1xx is refused", async () => {
+  for (const status of [204, 205, 304]) {
+    const edge = fakeEdge(() => ({ __proto__: Response.prototype, status, headers: new Headers({ "content-type": "text/plain" }),
+      body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); } }) }));
+    const response = await handleIngress(new Request(ORIGIN + "/mcp", { method: "DELETE" }), env(edge));
+    assert.equal(response.status, status);
+    assert.equal(response.body, null);
+  }
+  const info = fakeEdge(() => ({ __proto__: Response.prototype, status: 103, headers: new Headers(), body: null }));
+  const refused = await handleIngress(new Request(ORIGIN + "/mcp", { method: "DELETE" }), env(info));
+  assert.deepEqual([refused.status, await json(refused)], [502, { error: "outcome_unknown" }]);
+});
+
+test("redirects: only the edge's 302 from POST /authorize to a registered callback with this host as iss", async () => {
+  const iss = encodeURIComponent(ORIGIN);
+  const form = () => post("/authorize", "request=r&pairing_code=p", { "content-type": "application/x-www-form-urlencoded" });
+  const passes = [`https://claude.ai/api/mcp/auth_callback?code=c&state=s&iss=${iss}`,
+    `https://chatgpt.com/connector_platform_oauth_redirect?code=c&state=s&iss=${iss}`];
+  for (const location of passes) {
+    const edge = fakeEdge(() => new Response(null, { status: 302, headers: { location } }));
+    const response = await handleIngress(form(), env(edge));
+    assert.deepEqual([response.status, response.headers.get("location")], [302, location]);
+  }
+  const refuses = [
+    [302, `https://claude.ai/api/mcp/other?code=c&iss=${iss}`],
+    [302, `https://claude.ai/api/mcp/auth_callback?code=c&iss=${encodeURIComponent("https://evil.example.invalid")}`],
+    [302, "https://claude.ai/api/mcp/auth_callback?code=c"],
+    [302, `https://claude.ai/api/mcp/auth_callback?code=c&iss=${iss}&iss=${iss}`],
+    [302, `https://evil.example.invalid/cb?iss=${iss}`],
+    [302, `https://chatgpt.com.evil.example.invalid/cb?iss=${iss}`],
+    [302, `http://chatgpt.com/cb?iss=${iss}`],
+    [302, `https://user@chatgpt.com/cb?iss=${iss}`],
+    [302, `https://chatgpt.com:8443/cb?iss=${iss}`],
+    [302, "/relative"],
+    [303, `https://claude.ai/api/mcp/auth_callback?code=c&iss=${iss}`],
+    [307, `https://claude.ai/api/mcp/auth_callback?code=c&iss=${iss}`],
+  ];
+  for (const [status, location] of refuses) {
+    const edge = fakeEdge(() => new Response(null, { status, headers: { location } }));
+    const response = await handleIngress(form(), env(edge));
+    assert.deepEqual([response.status, await json(response)], [502, { error: "outcome_unknown" }], `${status} ${location}`);
+  }
+  const fromGet = fakeEdge(() => new Response(null, { status: 302, headers: { location: passes[0] } }));
+  assert.equal((await handleIngress(new Request(ORIGIN + "/authorize?state=s"), env(fromGet))).status, 502, "never from GET");
 });
