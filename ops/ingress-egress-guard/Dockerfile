@@ -15,7 +15,8 @@ RUN --mount=type=bind,from=packages,source=/tmp/nft-debs,target=/tmp/nft-debs,ro
  && nft --version
 COPY ops/connector-edge/egress-policy.proposal.nft /guard/policy.nft
 COPY ops/ingress-egress-guard/guard.mjs /guard/guard.mjs
-ENV AI_OFFICE_EGRESS_GUARD_SYNTHETIC=false
+COPY ops/ingress-egress-supervisor/policy-digest.mjs /guard/policy-digest.mjs
+ENV AI_OFFICE_EGRESS_GUARD_SYNTHETIC=false AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC=false
 # Only an explicitly approved disposable internal-only namespace may run as root+NET_ADMIN.
 # Default user and entrypoint refuse an unenabled guard; no host ports or privileges declared.
 USER 65532:65532

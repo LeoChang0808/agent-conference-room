@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { policyDigest } from "./policy-digest.mjs";
 
 const nft = "/usr/sbin/nft", policy = "/guard/policy.nft";
 if (process.env.AI_OFFICE_EGRESS_GUARD_SYNTHETIC !== "true") {
@@ -75,7 +76,16 @@ try {
   }
   const policyHash = createHash("sha256").update(readFileSync(policy)).digest("hex");
   process.stdout.write(`egress_guard_synthetic_loaded ${policyHash}\n`);
-  // Hold the namespace; never flush/delete the table on exit. Harness stops dependent peers first.
+  if (process.env.AI_OFFICE_EGRESS_GUARD_ONE_SHOT_SYNTHETIC === "true") {
+    // A separate unprivileged holder already owns this disposable namespace, with no dependents.
+    // Verify the pinned installed policy, exit, and leave no running process with NET_ADMIN.
+    // Never flush/delete the table on exit. Stop/recreate the holder and every dependent for a new policy.
+    const digest = policyDigest(installed);
+    assert.equal(digest, "c6bd893c4e4cd5cd1ec97e1fe1b29359b3e0212eaec42b9e81bcbe735b094767");
+    process.stdout.write(`egress_guard_one_shot_verified ${digest}\n`);
+    process.exit(0);
+  }
+  // Legacy isolated proof only: hold the namespace; never flush/delete the table on exit.
   setInterval(() => {}, 1000);
 } catch {
   process.stderr.write("egress_guard_refused_policy\n");

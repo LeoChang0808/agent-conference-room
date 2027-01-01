@@ -7,3 +7,5 @@
 !ops/ingress-egress-guard/Dockerfile.dockerignore
 !ops/ingress-egress-guard/nftables.arm64.sha256
 !ops/ingress-egress-guard/guard.mjs
+!ops/ingress-egress-supervisor/
+!ops/ingress-egress-supervisor/policy-digest.mjs
