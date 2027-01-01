@@ -1,0 +1,16 @@
+{
+  "services": {
+    "core": {
+      "environment": {
+        "AI_OFFICE_MEETING": "true"
+      }
+    },
+    "mcp-gateway": {
+      "environment": {
+        "AI_OFFICE_MEETING": "true",
+        "AI_OFFICE_MEETING_OFFICE": "${AI_OFFICE_MEETING_OFFICE:?name core's real-seat Test office (office-test-...)}",
+        "AI_OFFICE_MEETING_ROOM": "${AI_OFFICE_MEETING_ROOM:?name core's real-seat Test room (room-test-...)}"
+      }
+    }
+  }
+}
