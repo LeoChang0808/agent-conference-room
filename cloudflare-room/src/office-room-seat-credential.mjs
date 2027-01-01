@@ -36,6 +36,7 @@ const OPERATION_SCOPE = Object.freeze({
   write: "office.task:write", readTask: "office.task:read", readEvent: "office.task:read",
   readInbox: "office.inbox:read", ackInbox: "office.inbox:ack",
 });
+// The synthetic fixture class, unchanged; the real-seat Test class is in PROFILES below.
 const BEARER = /^syn-seat_[A-Za-z0-9_-]{43}$/;
 /** Fixture cap on credentials ever issued in one room, so the digest index stays finite. */
 export const MAX_ROOM_CREDENTIALS = 64;
@@ -48,6 +49,26 @@ const BASE64URL_RUN = /[A-Za-z0-9_-]{43,}/g;
 const HEX_RUN = /[0-9a-f]{64,}/gi;
 const MAX_DEPTH = 12;
 const GRANT_REF = /^grant-syn-[A-Za-z0-9._-]+$/;
+/**
+ * Two credential classes that never accept each other's bearer, cursor or grant. "test-seat" records
+ * are stamped synthetic: false; its bearers come only from the seat operator, and every request is
+ * fenced by the external checkpoint (office-room-seat-authority.mjs).
+ */
+const PROFILES = Object.freeze({
+  synthetic: Object.freeze({ namespace: "synthetic", bearer: BEARER, bearerPrefix: "syn-seat_", cursorPrefix: "syn-cur_",
+    cursor: CURSOR, grant: GRANT_REF, material: MATERIAL, synthetic: true }),
+  "test-seat": Object.freeze({ namespace: "test-seat", bearer: /^aot_[A-Za-z0-9_-]{43}$/, bearerPrefix: "aot_",
+    cursorPrefix: "aot-cur_", cursor: /^aot-cur_([ap])([1-9][0-9]{0,15})g([1-9][0-9]{0,15})_([A-Za-z0-9_-]{43})$/,
+    grant: /^grant-seat-[A-Za-z0-9][A-Za-z0-9._-]*$/,
+    // Both classes' prefixes, so neither kind of material can be written into a real-seat room.
+    material: /syn-seat_|syn-cur_|grant-syn-|aot_|aot-cur_|grant-seat-|(?:ack|page)_[0-9a-f]{8}-/i, synthetic: false }),
+});
+export const SEAT_PROFILES = Object.freeze(Object.keys(PROFILES));
+const profileOf = name => {
+  if (!Object.hasOwn(PROFILES, name)) throw new TypeError("Unknown seat credential profile");
+  return PROFILES[name];
+};
+const GENERATION_SCHEMA = "ai-office.seat-generation.v1";
 const MINUTE = 60000;
 const CREDENTIAL_SCHEMA = "ai-office.seat-credential.v1";
 const ACTIVE_SCHEMA = "ai-office.seat-credential-active.v1";
@@ -115,11 +136,11 @@ function* windows(text, pattern, size) {
  * Whether any string holds credential material: a known prefix, or the body of
  * a bearer or a digest that this room has issued (letters of a digest in either case).
  */
-function holdsMaterial(value, skip, digests) {
+function holdsMaterial(value, skip, digests, profile = PROFILES.synthetic) {
   for (const text of strings(value, skip)) {
-    if (MATERIAL.test(text)) return true;
+    if (profile.material.test(text)) return true;
     if (digests.size === 0) continue;
-    for (const body of windows(text, BASE64URL_RUN, 43)) if (digests.has(digestOf("syn-seat_" + body))) return true;
+    for (const body of windows(text, BASE64URL_RUN, 43)) if (digests.has(digestOf(profile.bearerPrefix + body))) return true;
     for (const hex of windows(text, HEX_RUN, 64)) if (digests.has(hex.toLowerCase())) return true;
   }
   return false;
@@ -132,15 +153,15 @@ function checkScope({ environment, officeId, roomId, now, openStore }) {
   }
 }
 
-function records({ officeId, roomId }) {
+function records({ officeId, roomId, profile = PROFILES.synthetic }) {
   const here = { officeId, roomId };
   const owned = (value, schema, fields) => exact(value, ["schema", "synthetic", "officeId", "roomId", ...fields]) &&
-    value.schema === schema && value.synthetic === true && value.officeId === officeId && value.roomId === roomId;
+    value.schema === schema && value.synthetic === profile.synthetic && value.officeId === officeId && value.roomId === roomId;
   async function credential(tx, digest) {
     const value = await tx.get("seat-credential:" + digest);
     if (value === undefined) return undefined;
     sound(owned(value, CREDENTIAL_SCHEMA, ["seat", "grantRef", "scopes", "epoch", "issuedAt", "expiresAt", "revoked"]) &&
-      AGENTS.includes(value.seat) && typeof value.grantRef === "string" && GRANT_REF.test(value.grantRef) &&
+      AGENTS.includes(value.seat) && typeof value.grantRef === "string" && profile.grant.test(value.grantRef) &&
       Array.isArray(value.scopes) && value.scopes.length > 0 && new Set(value.scopes).size === value.scopes.length &&
       value.scopes.every(scope => SEAT_SCOPES.includes(scope)) && integer(value.epoch, 1) &&
       Number.isFinite(value.issuedAt) && Number.isFinite(value.expiresAt) && value.issuedAt < value.expiresAt &&
@@ -175,7 +196,28 @@ function records({ officeId, roomId }) {
       typeof value.modelCursor === "string" && Number.isFinite(value.expiresAt));
     return value;
   }
-  return { here, credential, active, index, slot };
+  /** The real-seat credential generation and the operator change that set it; undefined before init. */
+  async function generationRecord(tx) {
+    const value = await tx.get("seat-generation");
+    if (value === undefined) return undefined;
+    sound(owned(value, GENERATION_SCHEMA, ["generation", "intent"]) && integer(value.generation, 1) &&
+      exact(value.intent, ["op", "seat"]) && typeof value.intent.op === "string" &&
+      (value.intent.seat === null || AGENTS.includes(value.intent.seat)));
+    return value;
+  }
+  const generation = async tx => (await generationRecord(tx))?.generation;
+  const stamp = (schema, fields) => ({ schema, synthetic: profile.synthetic, ...here, ...fields });
+  return { here, credential, active, index, slot, generation, generationRecord, stamp };
+}
+
+/**
+ * For office-room-seat-authority.mjs only: the real-seat Test record helpers and bearer rules, so the
+ * operator writes exactly the records this gate reads.
+ */
+export function testSeatRecords({ officeId, roomId }) {
+  const profile = PROFILES["test-seat"];
+  return Object.freeze({ ...records({ officeId, roomId, profile }), profile, digestOf, schemas: Object.freeze({
+    credential: CREDENTIAL_SCHEMA, active: ACTIVE_SCHEMA, index: INDEX_SCHEMA, generation: GENERATION_SCHEMA }) });
 }
 
 /**
@@ -257,19 +299,35 @@ const projections = {
  * `requestsPerMinute` must stay within SEAT_LIMIT_BOUNDS.
  */
 export function createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now, limits, requestsPerMinute,
-  cursorTtlMs, enabled = false } = {}) {
+  cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint } = {}) {
   checkScope({ environment, officeId, roomId, now, openStore });
+  const profile = profileOf(profileName), fenced = profile.namespace === "test-seat";
+  if (fenced !== (typeof checkpoint?.read === "function")) {
+    throw new TypeError("A real-seat Test gate needs its external checkpoint; a synthetic gate takes none");
+  }
   if (!object(limits) || !integer(limits.maxAuditEntries, 1) || limits.maxAuditEntries > SEAT_LIMIT_BOUNDS.maxAuditEntries ||
     !integer(requestsPerMinute, 1) || requestsPerMinute > SEAT_LIMIT_BOUNDS.requestsPerMinute ||
     !integer(cursorTtlMs, 1) || cursorTtlMs > SEAT_LIMIT_BOUNDS.cursorTtlMs) {
     throw new TypeError("Undecided limit: provide bounded audit and rate values explicitly");
   }
   limits = Object.freeze({ ...limits });
-  const room = records({ officeId, roomId });
+  const room = records({ officeId, roomId, profile });
   const lookupStore = openStore({ environment, officeId, roomId, enabled });
+  /**
+   * Real-seat Test only, on every request and under the room lock: the committed external checkpoint must
+   * name exactly this room's credential generation. Missing, damaged, pending, older or newer: nothing is
+   * decided and nothing is written. There is no cache, so a replaced file counts from the next request.
+   */
+  async function fence(tx) {
+    if (!fenced) return;
+    const stored = await room.generation(tx);
+    const mark = await checkpoint.read();
+    if (stored === undefined || mark?.state !== "committed" || mark.generation !== stored) fail("E_QUARANTINED", 503);
+  }
 
   /** Everything the transaction must hold before the task model runs, judged at one clock reading. */
   async function admit(tx, digest, seat, grantRef, scope, request, skip, cursor) {
+    await fence(tx);
     const value = await room.credential(tx, digest);
     const current = await room.active(tx, seat);
     const at = now();
@@ -277,7 +335,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       current?.digest !== digest || current.epoch !== value.epoch) unauthenticated();
     if (!value.scopes.includes(scope)) fail("E_FORBIDDEN", 403);
     // Refused before the model sees it, so it is neither stored, audited nor echoed.
-    if (holdsMaterial(request, skip, new Set(await room.index(tx)))) fail("E_CREDENTIAL_CONTENT", 400);
+    if (holdsMaterial(request, skip, new Set(await room.index(tx)), profile)) fail("E_CREDENTIAL_CONTENT", 400);
     // Fixed one-minute windows, counted for an admitted seat only. Over the limit, nothing commits.
     const window = Math.floor(at / MINUTE) * MINUTE;
     const stored = await tx.get("seat-rate:" + seat);
@@ -287,7 +345,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     }
     const count = stored?.window === window ? stored.count : 0;
     if (count >= requestsPerMinute) fail("E_RATE_LIMITED", 429);
-    await tx.put("seat-rate:" + seat, { schema: RATE_SCHEMA, synthetic: true, ...room.here, seat, window, count: count + 1 });
+    await tx.put("seat-rate:" + seat, room.stamp(RATE_SCHEMA, { seat, window, count: count + 1 }));
     // The cursor this request names must be the one this room bound to this bearer, purpose and position.
     if (cursor && (await bound(tx, cursor, value, at)) !== cursor.modelCursor) rejectedCursor();
     return { value, at };
@@ -297,10 +355,10 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     .update(["ai-office.seat-cursor.v2", bearer, officeId, roomId, purpose, String(position), String(generation)].join("\n"),
       "utf8").digest("base64url");
   const tokenOf = (bearer, purpose, position, generation) =>
-    `syn-cur_${purpose[0]}${position}g${generation}_${macOf(bearer, purpose, position, generation)}`;
+    `${profile.cursorPrefix}${purpose[0]}${position}g${generation}_${macOf(bearer, purpose, position, generation)}`;
   /** A named cursor, parsed without storage: purpose, position, generation, and whether this bearer made it. */
   function parseCursor(bearer, token, purpose) {
-    const match = typeof token === "string" ? CURSOR.exec(token) : null;
+    const match = typeof token === "string" ? profile.cursor.exec(token) : null;
     if (!match || PURPOSE[match[1]] !== purpose) return { purpose, ok: false };
     const position = Number(match[2]), generation = Number(match[3]);
     const ok = Number.isSafeInteger(position) && Number.isSafeInteger(generation) &&
@@ -339,9 +397,9 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       if (!(held && held.epoch === value.epoch && held.grantRef === value.grantRef && at < held.expiresAt)) {
         generation = (held?.generation ?? 0) + 1;
         sound(Number.isSafeInteger(generation));
-        await tx.put(`seat-cursor:${value.seat}:${purpose}:${position}`, { schema: CURSOR_SCHEMA, synthetic: true, ...room.here,
+        await tx.put(`seat-cursor:${value.seat}:${purpose}:${position}`, room.stamp(CURSOR_SCHEMA, {
           seat: value.seat, purpose, position, generation, grantRef: value.grantRef, epoch: value.epoch, modelCursor,
-          expiresAt: Math.min(at + cursorTtlMs, value.expiresAt) });
+          expiresAt: Math.min(at + cursorTtlMs, value.expiresAt) }));
       }
       tokens.push(tokenOf(bearer, purpose, position, generation));
     }
@@ -367,7 +425,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
 
   const operation = name => async (bearer, input) => {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
-    if (typeof bearer !== "string" || !BEARER.test(bearer)) unauthenticated();
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
     const digest = digestOf(bearer), scope = OPERATION_SCOPE[name], rule = cursors[name];
     // The cursor field is checked as a gate cursor; every other string is scanned for credential material.
     const skip = rule ? [rule.field] : [];
@@ -399,7 +457,8 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
         return { result: rule.put(outcome.result, await issueCursors(tx, bearer, value, at, rule.out(outcome.result))) };
       }) };
     };
-    const model = createRoomTaskService({ openStore: guarded, environment, officeId, roomId, now, limits, enabled });
+    const model = createRoomTaskService({ openStore: guarded, environment, officeId, roomId, now, limits, enabled,
+      namespace: profile.namespace });
     const result = await model[name]({ environment, officeId, roomId, grantRef, kind: "agent", seat }, request);
     return projections[name](result);
   };
@@ -409,9 +468,10 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
    */
   async function inspect(bearer) {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
-    if (typeof bearer !== "string" || !BEARER.test(bearer)) unauthenticated();
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
     const digest = digestOf(bearer);
     return lookupStore.transaction(async tx => {
+      await fence(tx);
       const value = await room.credential(tx, digest);
       const current = value && await room.active(tx, value.seat);
       const at = now();

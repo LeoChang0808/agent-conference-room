@@ -2,6 +2,8 @@
 
 `src/office-room-seat-credential.mjs`。Leo 於 2027-01-01 02:34（Asia/Taipei）核准的 S3 合成三席獨立範圍。只有 Test、`office-syn-*`／`room-syn-*`；沒有 Worker、新 route、runtime 模式、真憑證、provider 或通知。MCP 工具見 [PORTABLE-OFFICE-TASK-MCP.md](PORTABLE-OFFICE-TASK-MCP.md)。
 
+真席位 Test（`profile: "test-seat"`、`aot_` bearer、外部 checkpoint）見 [ROOM-SEAT-AUTHORITY.md](ROOM-SEAT-AUTHORITY.md)；預設的合成 profile 行為不變。
+
 - `createSyntheticSeatCredentialIssuer(config)`：**只給測試 fixture**。`issue({ seat, grantRef, scopes, ttlMs })`、`revoke({ seat })`。
 - `createSeatCredentialTaskGate(config)`：`write`、`readTask`、`readEvent`、`readInbox`、`ackInbox`，各收 `(bearer, input)`；另有 `inspect(bearer)` 給 transport 判斷能否開或沿用 session，不授權任何操作。
 

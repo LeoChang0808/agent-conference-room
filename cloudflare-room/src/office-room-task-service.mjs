@@ -21,13 +21,16 @@ const PRINCIPAL = ["environment", "officeId", "roomId", "grantRef", "kind", "sea
 const forbidden = () => { throw new OfficeAuthError("E_FORBIDDEN", 403); };
 
 /** `openStore(scope)` returns the room storage port for exactly that scope. */
-export function createRoomTaskService({ openStore, environment, officeId, roomId, now, limits, enabled = false, observedHandoffs = false } = {}) {
+export function createRoomTaskService({ openStore, environment, officeId, roomId, now, limits, enabled = false, observedHandoffs = false,
+  namespace = "synthetic" } = {}) {
   const store = openStore({ environment, officeId, roomId, enabled });
   // observedHandoffs is a server option for the local Test import only; see office-room-observed-handoff.mjs.
   const model = createOfficeTaskModel({
     contract: "room-v2", environment, officeId, roomId, store, now, limits,
-    rateGate: null, staleAfterMs: null, enabled, observedHandoffs,
+    rateGate: null, staleAfterMs: null, enabled, observedHandoffs, namespace,
   });
+  // Synthetic grant setup never reaches a real-seat Test room; its grants come only from the seat operator.
+  const setupOnly = () => { if (namespace !== "synthetic") throw new TypeError("Test-seat grants come only from the seat operator"); };
   // Record keys are built from IDs, so their length needs the same cap as the room's.
   if (!(limits.maxIdLength <= 128)) throw new TypeError("maxIdLength must be at most 128 for the room partition");
 
@@ -35,6 +38,7 @@ export function createRoomTaskService({ openStore, environment, officeId, roomId
     ...model,
     /** Test setup only: stores a synthetic grant and returns the matching principal. */
     async putGrant({ grantRef, kind, seat, expiresAt }) {
+      setupOnly();
       await store.transaction(async tx => {
         // Never replaced, so setup cannot bring a revoked grant back.
         if (await tx.get("grant:" + grantRef)) throw new TypeError("This grant already exists in the room");
@@ -44,6 +48,7 @@ export function createRoomTaskService({ openStore, environment, officeId, roomId
     },
     /** Test setup only. Commits in this room's transaction order, so writes are either before or after it. */
     async revokeGrant({ grantRef }) {
+      setupOnly();
       await store.transaction(async tx => {
         const grant = await tx.get("grant:" + grantRef);
         if (!grant) throw new TypeError("No such grant in this room");

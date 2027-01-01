@@ -18,6 +18,7 @@ const RECORD = new RegExp(`^(?:${[
   "seq",
   "meeting-state",
   "grant:grant-syn-[A-Za-z0-9._-]+",
+  "grant:grant-seat-[A-Za-z0-9][A-Za-z0-9._-]*",
   `task:${ID}`,
   `event:${POSITION}`,
   `idem:${ID}:${POSITION}:${ID}`,
@@ -41,11 +42,16 @@ const RECORD = new RegExp(`^(?:${[
   "seat-credential-index",
   "seat-rate:(?:dot|grok|claude)",
   `seat-cursor:(?:dot|grok|claude):(?:ack|page):${POSITION}`,
+  // Real-seat Test only: the credential generation that the external checkpoint must match.
+  "seat-generation",
   // Opt-in observed handoff receipts; office-task-model.mjs writes and checks them.
   `observed-receipt:rcpt-${ID}`,
 ].join("|")})$`);
 const OFFICE_ID = /^office-syn-[A-Za-z0-9._-]+$/;
 const ROOM_ID = /^room-syn-[A-Za-z0-9._-]+$/;
+// The real-seat Test class. A partition is wholly one class, and each class holds only its own grants.
+const TEST_OFFICE_ID = /^office-test-[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const TEST_ROOM_ID = /^room-test-[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_ID_LENGTH = 128;
 const MAX_KEY_BYTES = 2048;
 
@@ -139,13 +145,14 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
   if (
     typeof storage?.transaction !== "function" ||
     environment !== "test" ||
-    !matches(OFFICE_ID, officeId, MAX_ID_LENGTH) ||
-    !matches(ROOM_ID, roomId, MAX_ID_LENGTH)
+    !(matches(OFFICE_ID, officeId, MAX_ID_LENGTH) && matches(ROOM_ID, roomId, MAX_ID_LENGTH) ||
+      matches(TEST_OFFICE_ID, officeId, MAX_ID_LENGTH) && matches(TEST_ROOM_ID, roomId, MAX_ID_LENGTH))
   ) {
     throw new TypeError("A storage and an explicit synthetic test office and room are required");
   }
   // IDs cannot contain ":", so two partitions can never produce the same prefix.
   const prefix = `office:v2:test:${officeId}:${roomId}:`;
+  const grantPrefix = officeId.startsWith("office-test-") ? "grant:grant-seat-" : "grant:grant-syn-";
   const partition = { schema: ENVELOPE, environment: "test", officeId, roomId };
   function open(stored, record, check) {
     return openRecord(stored, partition, record, check);
@@ -167,7 +174,8 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
         };
         function keyFor(record) {
           // All accepted characters are ASCII, so length is also the byte count.
-          if (!matches(RECORD, record, MAX_KEY_BYTES - prefix.length)) {
+          if (!matches(RECORD, record, MAX_KEY_BYTES - prefix.length) ||
+            record.startsWith("grant:") && !record.startsWith(grantPrefix)) {
             reject("Invalid record name for the room partition");
           }
           return prefix + record;
