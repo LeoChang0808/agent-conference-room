@@ -44,3 +44,11 @@ docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm -
 ```sh
 docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-meeting.test.mjs
 ```
+
+預設指令不含 post-commit kick 與 hint 模式的測試（[ROOM-WORKER.md](../../cloudflare-room/ROOM-WORKER.md)），要明確指定。記憶體版預期 9 個，PG 版在 `pg` 與 `minimal` 各預期 10 個（含父測試）：
+
+```sh
+docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-kick.test.mjs
+docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never pg cloudflare-room/test/office-room-kick-pg.integration.mjs
+docker compose --env-file /dev/null -f tests/portable-pg/compose.yaml run --rm --no-deps --pull never minimal cloudflare-room/test/office-room-kick-pg.integration.mjs
+```

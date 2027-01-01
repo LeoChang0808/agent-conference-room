@@ -68,6 +68,33 @@ export function createDotReportRecovery(options = {}) {
 }
 
 /**
+ * A read-only look for the hint path: whether Dot's inbox has positions past the
+ * recovery cursor, and which one is newest. It writes nothing, so a hint built
+ * from it can neither receive, start nor prepare anything. The cursor anchor is
+ * checked as the walk checks it, apart from the settled test, which is recovery's.
+ */
+export function createDotRecoveryProbe(options = {}) {
+  const room = bindRoomOutbox({ ...options, recipient: "dot" }, BOUNDS);
+  const record = "recovery-cursor:dot", schema = "ai-office.recovery-cursor.v1";
+  return Object.freeze({
+    pending: () => room.run(async tx => {
+      await room.authorize(tx);
+      const last = await room.inboxLast(tx);
+      const stored = await tx.get(record);
+      let from = 0;
+      if (stored !== undefined) {
+        sound(room.owned(stored, schema, ["position", "seq"]) && integer(stored.position, 1) && stored.position <= last);
+        sound((await room.committed(tx, stored.position)).seq === stored.seq);
+        from = stored.position;
+      }
+      if (from === last) return null;
+      const { seq } = await room.committed(tx, last);
+      return Object.freeze({ deliveryId: room.deliveryIdOf(seq), seq });
+    }),
+  });
+}
+
+/**
  * The simulated execution claim: one ready marker per report, written only while
  * Dot's grant holds and the task still waits on exactly that report.
  */

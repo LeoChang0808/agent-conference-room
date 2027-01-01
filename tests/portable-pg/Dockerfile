@@ -36,6 +36,9 @@ COPY cloudflare-room/src/office-room-worker.mjs cloudflare-room/src/office-room-
 COPY cloudflare-room/test/contracts/room-worker-cases.mjs cloudflare-room/test/contracts/room-worker-cases.mjs
 COPY cloudflare-room/test/office-room-worker-pg.integration.mjs cloudflare-room/test/office-room-worker-pg.integration.mjs
 COPY cloudflare-room/test/office-room-worker.test.mjs cloudflare-room/test/office-room-worker.test.mjs
+COPY cloudflare-room/test/contracts/room-kick-cases.mjs cloudflare-room/test/contracts/room-kick-cases.mjs
+COPY cloudflare-room/test/office-room-kick-pg.integration.mjs cloudflare-room/test/office-room-kick-pg.integration.mjs
+COPY cloudflare-room/test/office-room-kick.test.mjs cloudflare-room/test/office-room-kick.test.mjs
 COPY cloudflare-room/src/portable-api-server.mjs cloudflare-room/src/portable-api-server.mjs
 COPY cloudflare-room/src/portable-api-pg-readiness.mjs cloudflare-room/src/portable-api-pg-readiness.mjs
 COPY cloudflare-room/test/portable-api-pg.integration.mjs cloudflare-room/test/portable-api-pg.integration.mjs

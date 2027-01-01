@@ -4,6 +4,7 @@
 
 - `createDotReportRecovery(config).reconcile()`
 - `createDotExecutionGate(config).prepare()`
+- `createDotRecoveryProbe(config).pending()`：唯讀，給 worker 的 [hint 模式](ROOM-WORKER.md#hint-模式與-post-commit-kick預設關閉)。回 `null` 或 recovery 游標之後最新一格的 `{ deliveryId, seq }`；不寫入，所以不會產生 receipt、start 或 ready。
 
 `config` 為 `{ openStore, environment, officeId, roomId, grantRef, now, limits: { batchSize }, enabled }`。房間與 grant 由 server 固定，呼叫不帶參數。回傳 `{ seqs, more }`。
 
