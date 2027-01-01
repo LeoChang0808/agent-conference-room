@@ -11,7 +11,7 @@ function run(mutator=()=>{},mode='--dry-run'){
  const scope=join(root,'scope');mkdirSync(scope,{mode:0o700});
  // No real host, Token, PKI, source checkout, official evidence or container.
  // Nonexistent fictional paths prove dry-run does not access those resources.
- const c={schema:'ai-office-native-outer.v1',mode:'synthetic',scopeDir:scope,sourceRoot:join(root,'nonexistent-source'),sourceRevision:'c'.repeat(40),publicHost:'office-test.invalid',edgeContainerId:'a'.repeat(64),edgeImage:'sha256:028d09599721227a141582e2211d5b6132b2f887ec8b4a870788bae3f9342e0c',edgeSocketVolume:'ai-office-fictional-edge-socket',edgeControlDir:join(root,'nonexistent-control'),pkiDir:join(root,'nonexistent-pki'),tokenFile:join(root,'nonexistent-token'),officialEvidenceFile:join(root,'nonexistent-evidence'),officialEvidenceSha:'b'.repeat(64),uidgid:process.getuid()+':'+process.getgid(),approvedUntilMs:Date.now()+360000,certificateNotAfterMs:Date.now()+480000,releaseApproval:'none',workerDisabledVerifiedAtMs:0};
+ const c={schema:'ai-office-native-outer.v1',mode:'synthetic',scopeDir:scope,sourceRoot:join(root,'nonexistent-source'),sourceRevision:'c'.repeat(40),publicHost:'office-test.invalid',edgeContainerId:'a'.repeat(64),edgeImage:'sha256:a80009e7a4970c31f51d7ba089b79ecb09a8ad1c7e9f33522dbdcc6bba9769d5',edgeSocketVolume:'ai-office-fictional-edge-socket',edgeControlDir:join(root,'nonexistent-control'),pkiDir:join(root,'nonexistent-pki'),tokenFile:join(root,'nonexistent-token'),officialEvidenceFile:join(root,'nonexistent-evidence'),officialEvidenceSha:'b'.repeat(64),uidgid:process.getuid()+':'+process.getgid(),approvedUntilMs:Date.now()+360000,certificateNotAfterMs:Date.now()+480000,releaseApproval:'none',workerDisabledVerifiedAtMs:0};
  const config=join(root,'config.json');mutator(c);writeFileSync(config,JSON.stringify(c),{mode:0o600});
  try{
   const child=spawnSync(process.execPath,[launcher,mode,config],{encoding:'utf8',timeout:3000,env:{PATH:'/nonexistent',HOME:'/nonexistent'}});
@@ -26,7 +26,7 @@ test('synthetic config cannot release transport',()=>{
  const r=run(()=>{},'--release');assert.equal(r.status,1);assert.equal(r.err,'native_outer_launch_config_refused');
 });
 test('wrong Edge pin, direct volume, external-looking host, fake approval, noncanonical path or floating revision fail closed',()=>{
- for(const change of [c=>c.edgeImage='sha256:'+'f'.repeat(64),c=>c.edgeSocketVolume='ai-office-direct-edge-socket',c=>c.publicHost='not-a-real-site.example.workers.dev',c=>c.releaseApproval='explicit-fresh-approved-test',c=>c.tokenFile='/foo/../bar',c=>c.sourceRoot=c.tokenFile,c=>c.sourceRevision='floating-head']){
+ for(const change of [c=>c.edgeImage='sha256:028d09599721227a141582e2211d5b6132b2f887ec8b4a870788bae3f9342e0c',c=>c.edgeImage='sha256:'+'f'.repeat(64),c=>c.edgeSocketVolume='ai-office-direct-edge-socket',c=>c.publicHost='not-a-real-site.example.workers.dev',c=>c.releaseApproval='explicit-fresh-approved-test',c=>c.tokenFile='/foo/../bar',c=>c.sourceRoot=c.tokenFile,c=>c.sourceRevision='floating-head']){
   const r=run(change);assert.equal(r.status,1);assert.equal(r.err,'native_outer_launch_config_refused');
  }
 });

@@ -7,10 +7,10 @@ expired certificate/lease. No production, company data, purchase, provider
 activation or public route creation is authorized by this package.
 
 ## Frozen prerequisites (must re-review if any change)
-- Source: exact latest frozen reviewed 40-hex commit supplied in owner-only `sourceRevision`; must include P1 fix 2141ddc and tracked native module's final corrected Relay pin. Root freezes the exact commit before release; clean checkout required, no floating branch/hash.
-- Edge `sha256:028d09599721227a141582e2211d5b6132b2f887ec8b4a870788bae3f9342e0c` (2141ddc corrected build, network-none, public socket volume only RW there).
+- Source: exact latest frozen reviewed 40-hex commit supplied in owner-only `sourceRevision`; must include P1 fix 2141ddc, consent meta/header fix bc96e7b and tracked native module's final corrected Relay pin. Root freezes the exact commit before release; clean checkout required, no floating branch/hash.
+- Edge `sha256:a80009e7a4970c31f51d7ba089b79ecb09a8ad1c7e9f33522dbdcc6bba9769d5` (bc96e7b corrected consent meta/header build; network-none, public socket volume only RW there; direct Dot volume is separate and never mounted by relay).
 - Relay `sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759`, writer `sha256:85a9293a069756b5f8345349f8445e07c3e369c77fef3bcc302d67a86aef600c`, renewable connector `sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa`, holder `sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298`, exact guard `sha256:92574a09dd700634356e6488d97c73382b077d8634c36e737a6f95d2c27fe37d`. All cached; no pulls.
-- Existing approved independent Test worker, VPC, named Tunnel, mandatory mTLS and correct owner credential provision must be checked by root separately, including Tunnel no extra routes and Worker disabled immediately before start. Browser Sec-Fetch-Site P1 merged 2141ddc, independent 90/90. Freeze the exact subsequent native Relay-pin commit before release; any later image or source change requires separate pin review.
+- Existing approved independent Test worker, VPC, named Tunnel, mandatory mTLS and correct owner credential provision must be checked by root separately, including Tunnel no extra routes and Worker disabled immediately before start. Browser Sec-Fetch-Site P1 merged 2141ddc, independent 90/90. Freeze the exact subsequent native Edge/Relay-pin commit before release; any later image or source change requires separate pin review.
 - Fresh separate user approval for the next Test window. Explicit absolute deadline and earlier valid certificate cutoff; maximum 2h, minimum 3 minutes from start. No extension, retry or old session resurrection.
 
 ## Owner-only local configuration (example keys; do not put secret values here)
@@ -29,7 +29,7 @@ RO by connector. Actual hostname must be exact approved workers.dev host.
   "sourceRevision":"<exact 40-hex frozen reviewed commit>",
   "publicHost":"<exact approved test workers.dev host>",
   "edgeContainerId":"<64hex exact running corrected Edge container>",
-  "edgeImage":"sha256:028d09599721227a141582e2211d5b6132b2f887ec8b4a870788bae3f9342e0c",
+  "edgeImage":"sha256:a80009e7a4970c31f51d7ba089b79ecb09a8ad1c7e9f33522dbdcc6bba9769d5",
   "edgeSocketVolume":"<exact public edge-socket volume, never direct Dot>",
   "edgeControlDir":"<authorized Edge control directory with run/no kill>",
   "pkiDir":"<owner relay cert/key/client-CA dir>",
