@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync,
-  writeFileSync } from "node:fs";
+  renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -436,9 +436,11 @@ test("owner claim issue copies the (fake) code from only the container it create
   const OURS = "a".repeat(64), FOREIGN = "f".repeat(64);
   const args = out => composeArgs(["owner", "claim", "issue", "2", "--out", out], { composeFile: "/c.json", random: n => Buffer.alloc(n, 1) });
   // A fake Docker with state: containers by ID; compose run refuses a taken name, as Docker does.
+  // inspects: answers to put in place of the nth inspect call (0 before issuing, 1 after the run, 2 after the removal).
   const fakeDocker = ({ run = 0, create = true, labels = {}, foreign = false, appearsAtRun = false, cp = 0, content = CODE + "\n",
-    rm = 0, rmLeaves = false, printed = "" } = {}) => {
+    rm = 0, rmLeaves = false, printed = "", inspects = {}, onCompose, onCp } = {}) => {
     const calls = [], containers = new Map();
+    let inspected = 0;
     const add = (id, extra) => containers.set(id, { id, name: "/" + NAME, labels: extra });
     if (foreign) add(FOREIGN, { "com.docker.compose.project": "someone-else", "com.docker.compose.service": "owner-claim" });
     const find = ref => containers.get(ref) ?? [...containers.values()].find(c => c.name === "/" + ref);
@@ -446,6 +448,7 @@ test("owner claim issue copies the (fake) code from only the container it create
       calls.push([cmd, argv, options]);
       if (argv[0] === "compose") {
         if (appearsAtRun) add(FOREIGN, { "com.docker.compose.project": "ai-office-seat-test" });
+        onCompose?.();
         if (find(NAME)) return { status: 1, stdout: "" };
         if (create) {
           const nonce = argv[argv.indexOf("--label") + 1].split("=")[1];
@@ -455,10 +458,15 @@ test("owner claim issue copies the (fake) code from only the container it create
         return { status: run, stdout: "claim for office-acct-a written once to /claims/claim (0600)\n" + printed };
       }
       if (argv[0] === "container") {
+        const override = inspects[inspected++];
+        if (override === "throw") throw new Error("spawn failed");
+        if (override) return override;
         const found = find(argv.at(-1));
-        return found ? { status: 0, stdout: `${found.id} ${found.name} ${JSON.stringify(found.labels)}\n` } : { status: 1, stdout: "" };
+        return found ? { status: 0, stdout: `${found.id} ${found.name} ${JSON.stringify(found.labels)}\n`, stderr: "" }
+          : { status: 1, stdout: "\n", stderr: `Error response from daemon: No such container: ${argv.at(-1)}\n` };
       }
       if (argv[0] === "cp") {
+        onCp?.(argv[2]);
         if (cp === 0 && containers.has(argv[1].split(":")[0])) writeFileSync(argv[2], content, { mode: 0o600 });
         return { status: cp };
       }
@@ -542,6 +550,55 @@ test("owner claim issue copies the (fake) code from only the container it create
     assert.equal(existsSync(stuck.target), false, name);
     assert.ok(stuck.docker.containers.has(OURS), name);
     assert.equal(stuck.docker.calls.filter(call => call[1][0] === "rm").length, 1, name + ": one removal, never forced");
+  }
+  // Docker that cannot answer (daemon down, permission denied, a spawn error) is never taken as "no such container".
+  const DOWN = { status: 1, stdout: "", stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n" };
+  const DENIED = { status: 1, stdout: "", stderr: "permission denied while trying to connect to the Docker daemon socket\n" };
+  for (const [name, answer] of [["down", DOWN], ["denied", DENIED], ["throws", "throw"], ["other-exit", { status: 125, stdout: "", stderr: "" }],
+    ["wrong-name", { status: 1, stdout: "", stderr: "Error response from daemon: No such container: something-else\n" }]]) {
+    const unknown = attempt("before-" + name, { inspects: { 0: answer } });
+    assert.equal(unknown.status, 1, name);
+    assert.deepEqual(unknown.docker.kinds(), ["container"], name + ": nothing issued");
+    assert.match(unknown.stderr, /^refused E_DOCKER_UNKNOWN;/, name);
+  }
+  // After the run: an unknown answer stops everything; nothing is read, removed or written.
+  for (const answer of [DOWN, "throw"]) {
+    const unknown = attempt("after-run-" + (answer === "throw" ? "throw" : "down"), { inspects: { 1: answer } });
+    assert.equal(unknown.status, 1);
+    assert.deepEqual(unknown.docker.kinds(), ["container", "compose", "container"]);
+    assert.match(unknown.stderr, /^refused E_CLAIM_CONTAINER_UNKNOWN;/);
+    assert.equal(unknown.docker.containers.size, 1, "an unconfirmed container is never removed");
+    assert.equal(existsSync(unknown.target), false);
+  }
+  // After the removal: gone must be confirmed, or nothing is written.
+  for (const answer of [DOWN, DENIED, "throw"]) {
+    const unconfirmed = attempt("after-rm-" + (answer === "throw" ? "throw" : answer.stderr.slice(0, 6)), { inspects: { 2: answer } });
+    assert.equal(unconfirmed.status, 1);
+    assert.deepEqual(unconfirmed.docker.kinds(), ["container", "compose", "container", "cp", "rm", "container"]);
+    assert.match(unconfirmed.stderr, new RegExp(`^refused E_CLAIM_CLEANUP_FAILED; nothing was written; container ${OURS} `));
+    assert.equal(existsSync(unconfirmed.target), false);
+  }
+  // Local failures while copying: the verified container is still removed by ID, and nothing is written.
+  const away = dir + ".away";
+  for (const [name, options] of [
+    ["mkdtemp-fails", { onCompose: () => renameSync(dir, away) }],
+    ["rmdir-fails", { onCp: copy => writeFileSync(join(dirname(copy), "extra"), "x") }],
+    ["cp-throws", { onCp: () => { throw new Error("spawn failed"); } }]]) {
+    const local = attempt(name, options);
+    if (existsSync(away)) renameSync(away, dir);
+    assert.equal(local.status, 1, name);
+    assert.deepEqual(local.docker.kinds(), ["container", "compose", "container", "cp", "rm", "container"].filter(kind =>
+      name !== "mkdtemp-fails" || kind !== "cp"), name);
+    assert.deepEqual(local.docker.calls.find(call => call[1][0] === "rm")[1], ["rm", "-v", OURS], name);
+    assert.equal(local.docker.containers.size, 0, name);
+    assert.match(local.stderr, /^refused E_CLAIM_NOT_DELIVERED;/, name);
+    assert.equal(existsSync(local.target), false, name);
+  }
+  for (const entry of readdirSync(dir).filter(entry => entry.startsWith(".owner-claim-"))) {
+    // Only the rmdir case leaves its directory (holding the extra file, never the code).
+    assert.deepEqual(readdirSync(join(dir, entry)), ["extra"]);
+    unlinkSync(join(dir, entry, "extra"));
+    rmdirSync(join(dir, entry));
   }
   assert.deepEqual(readdirSync(dir), ["claim.txt"]);
   // The copy is read without following a link.

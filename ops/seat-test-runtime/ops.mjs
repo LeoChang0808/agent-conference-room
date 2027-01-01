@@ -37,7 +37,9 @@
 // container is never copied from or removed. If the cleanup fails, nothing is
 // written and the ID is named (the ID is not a secret); if anything fails after
 // the code was issued, it is not delivered; issuing a new code retires it, and it
-// expires in 5 minutes anyway.
+// expires in 5 minutes anyway. "Absent" means only Docker's own "No such container"
+// answer; any other inspect failure (daemon down, permission denied) counts as
+// unknown and stops the command, before issuing or after the removal alike.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync, writeSync,
@@ -168,15 +170,30 @@ export function readClaimCopy(path) {
 
 const INSPECT = ["container", "inspect", "--format", "{{.Id}} {{.Name}} {{json .Config.Labels}}"];
 
-/** One container by name or ID: { id, name, labels }, or null when there is none (or it cannot be read). */
+/**
+ * One container by name or ID: { state: "found", info: { id, name, labels } }, { state: "absent" }
+ * only when Docker itself answered exit 1 with "No such container: <ref>", or { state: "unknown" }
+ * for anything else (daemon down, permission denied, a subprocess error, unreadable output).
+ */
 function inspectContainer(spawn, ref) {
-  const result = spawn("docker", [...INSPECT, ref], { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", maxBuffer: 65536 });
-  if (result.status !== 0) return null;
-  const match = /^([0-9a-f]{64}) (\S+) (\{.*\}|null)\n?$/.exec(String(result.stdout ?? ""));
-  if (!match) return { id: null, name: null, labels: {} };
+  let result;
+  try {
+    result = spawn("docker", [...INSPECT, ref], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 65536 });
+  } catch {
+    return { state: "unknown" };
+  }
+  const out = String(result?.stdout ?? ""), err = String(result?.stderr ?? "");
+  if (result?.error || result?.signal) return { state: "unknown" };
+  if (result.status === 1 && out.trim() === "" && err.split("\n").filter(Boolean).length === 1 &&
+      (err.trim() === `Error response from daemon: No such container: ${ref}` || err.trim() === `Error: No such container: ${ref}`)) {
+    return { state: "absent" };
+  }
+  if (result.status !== 0) return { state: "unknown" };
+  const match = /^([0-9a-f]{64}) (\S+) (\{.*\}|null)\n?$/.exec(out);
+  if (!match) return { state: "unknown" };
   let labels;
-  try { labels = JSON.parse(match[3]) ?? {}; } catch { labels = {}; }
-  return { id: match[1], name: match[2], labels };
+  try { labels = JSON.parse(match[3]) ?? {}; } catch { return { state: "unknown" }; }
+  return { state: "found", info: { id: match[1], name: match[2], labels } };
 }
 
 /** The ID of the container this run created, or null: exact name, project, service, one-off run and nonce. */
@@ -187,10 +204,32 @@ function ownClaimContainer(info, { container, project, nonce }) {
     labels[CLAIM_LABEL] === nonce ? info.id : null;
 }
 
-/** Removes the verified container and its anonymous volume by ID, and confirms it is gone. */
+/** Removes the verified container and its anonymous volume by ID; true only once Docker confirms it is gone. */
 function removeClaimContainer(spawn, id) {
-  const removed = spawn("docker", ["rm", "-v", id], { stdio: ["ignore", "ignore", "inherit"] });
-  return removed.status === 0 && inspectContainer(spawn, id) === null;
+  let removed;
+  try {
+    removed = spawn("docker", ["rm", "-v", id], { stdio: ["ignore", "ignore", "inherit"] });
+  } catch {
+    return false;
+  }
+  return removed?.status === 0 && inspectContainer(spawn, id).state === "absent";
+}
+
+/** Copies /claims/claim from the verified container by ID into a new directory beside --out; the code, or null. Never throws. */
+function copyClaim(spawn, id, out) {
+  let dir, code = null;
+  try {
+    dir = mkdtempSync(join(dirname(out), ".owner-claim-"));
+    const copied = spawn("docker", ["cp", `${id}:/claims/claim`, join(dir, "claim")], { stdio: ["ignore", "ignore", "inherit"] });
+    if (copied?.status === 0) code = readClaimCopy(join(dir, "claim"));
+  } catch {
+    code = null;
+  }
+  if (dir !== undefined) {
+    try { unlinkSync(join(dir, "claim")); } catch { /* never created */ }
+    try { rmdirSync(dir); } catch { code = null; }
+  }
+  return code;
 }
 
 /** owner claim issue: the code moves only file to file (see the header); every output line is checked to hold no code. */
@@ -202,47 +241,43 @@ function runClaim(steps, { spawn, stdout, stderr }) {
   } catch (error) {
     return refuse(`refused ${error.code}`);
   }
-  if (inspectContainer(spawn, steps.claim.container) !== null) {
+  const before = inspectContainer(spawn, steps.claim.container);
+  if (before.state === "found") {
     return refuse("refused E_CLAIM_CONTAINER_EXISTS; a container already has this name; nothing was issued and it was left as it is");
   }
-  let code = null;
+  if (before.state !== "absent") return refuse("refused E_DOCKER_UNKNOWN; Docker could not confirm the name is free; nothing was issued");
+  let run;
   try {
-    const run = spawn("docker", steps[0], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 65536 });
-    for (const line of String(run.stdout ?? "").split("\n").filter(Boolean)) if (!OPAQUE_RUN.test(line)) stdout.write(line + "\n");
-    const info = inspectContainer(spawn, steps.claim.container);
-    const id = ownClaimContainer(info, steps.claim);
-    if (!id) {
-      if (info !== null) refuse("refused E_CLAIM_CONTAINER_MISMATCH; the container with this name is not the one this run created; " +
-        "it was not read or removed");
-      return run.status === 0 ? refuse("refused E_CLAIM_NOT_DELIVERED; issue a new one") : run.status || 1;
-    }
-    if (run.status === 0) {
-      const dir = mkdtempSync(join(dirname(out), ".owner-claim-"));
-      const copy = join(dir, "claim");
-      try {
-        const copied = spawn("docker", ["cp", `${id}:/claims/claim`, copy], { stdio: ["ignore", "ignore", "inherit"] });
-        if (copied.status === 0) code = readClaimCopy(copy);
-      } catch {
-        code = null;
-      } finally {
-        try { unlinkSync(copy); } catch { /* never created */ }
-        rmdirSync(dir);
-      }
-    }
-    if (!removeClaimContainer(spawn, id)) {
-      code = null;
-      return refuse(`refused E_CLAIM_CLEANUP_FAILED; nothing was written; container ${id} may still hold the code: ` +
-        `remove it with docker rm -v ${id}, then issue a new code, which retires this one`);
-    }
-    if (run.status !== 0) return run.status || 1;
-    if (code === null) return refuse("refused E_CLAIM_NOT_DELIVERED; the code was not written anywhere you can use; issue a new one");
-    try {
-      writeBearer(out, code);
-    } catch {
-      return refuse("refused E_OUT_UNSAFE; the code was not written; issue a new one");
-    }
+    run = spawn("docker", steps[0], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 65536 });
   } catch {
-    return refuse("refused E_CLAIM_NOT_DELIVERED; issue a new one");
+    run = { status: null, stdout: "" };
+  }
+  for (const line of String(run?.stdout ?? "").split("\n").filter(Boolean)) if (!OPAQUE_RUN.test(line)) stdout.write(line + "\n");
+  const ran = run?.status === 0;
+  const after = inspectContainer(spawn, steps.claim.container);
+  if (after.state === "unknown") {
+    return refuse("refused E_CLAIM_CONTAINER_UNKNOWN; Docker could not confirm which container has this name; nothing was read, " +
+      "removed or written; issue a new code once Docker answers, which retires any earlier one");
+  }
+  const id = after.state === "found" ? ownClaimContainer(after.info, steps.claim) : null;
+  if (!id) {
+    if (after.state === "found") refuse("refused E_CLAIM_CONTAINER_MISMATCH; the container with this name is not the one this run created; " +
+      "it was not read or removed");
+    return ran ? refuse("refused E_CLAIM_NOT_DELIVERED; issue a new one") : run?.status || 1;
+  }
+  // From here on the verified container is always removed, whatever happens locally.
+  let code = ran ? copyClaim(spawn, id, out) : null;
+  if (!removeClaimContainer(spawn, id)) {
+    code = null;
+    return refuse(`refused E_CLAIM_CLEANUP_FAILED; nothing was written; container ${id} may still hold the code: ` +
+      `remove it with docker rm -v ${id}, then issue a new code, which retires this one`);
+  }
+  if (!ran) return run?.status || 1;
+  if (code === null) return refuse("refused E_CLAIM_NOT_DELIVERED; the code was not written anywhere you can use; issue a new one");
+  try {
+    writeBearer(out, code);
+  } catch {
+    return refuse("refused E_OUT_UNSAFE; the code was not written; issue a new one");
   } finally {
     code = null;
   }
