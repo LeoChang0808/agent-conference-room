@@ -227,6 +227,8 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
     let occurredAt = null, firstAttempt = true;
     try {
       const answer = await confirmCommitted(attempt === undefined ? { taskId, officeEventId } : { taskId, officeEventId, attempt });
+      // The check found a malformed record where it needed evidence: never decide from it.
+      if (object(answer) && answer.damaged === true) { stats.refused++; return { emitted: false, reason: "source_damaged" }; }
       occurredAt = occurrence(answer);
       // With an exact attempt the check must say whether a lower attempt already reported with this event id.
       if (attempt !== undefined) {
@@ -245,13 +247,25 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
       const sourceKey = `src:${oid}:${digest(sourceParts.join("\u0000"))}`;
       const seen = await tx.get(sourceKey);
       if (seen) {
+        // A source pointer counts only if it names this completion's own event: it exists, belongs to this owner and
+        // topic, carries exactly this task and Office event and this commit time, is indexed under its seq, and (for
+        // events that record it) names this source identity. Anything else is damage: no duplicate, no new event, and
+        // the sweep stops there without moving its cursor.
+        const event = object(seen) && typeof seen.eventId === "string" ? await tx.get("evt:" + seen.eventId) : null;
+        const indexed = object(event) && count(event.seq, 1) ? await tx.get(`eix:${oid}:${pad(event.seq)}`) : null;
+        const intact = object(event) && event.eventId === seen.eventId && event.owner === owner && event.name === COMPLETION_EVENT &&
+          object(event.data) && Object.keys(event.data).length === 2 && event.data.taskId === taskId &&
+          event.data.officeEventId === officeEventId && event.timestamp === occurredAt &&
+          (!Object.hasOwn(event, "source") || event.source === sourceKey) && indexed?.eventId === seen.eventId &&
+          Object.keys(seen).length === 1;
+        if (!intact) { stats.refused++; return { emitted: false, reason: "source_damaged" }; }
         stats.duplicate++;
         return { emitted: false, duplicate: true, eventId: seen.eventId };
       }
       const at = now();
       const seq = ((await tx.get(sequenceKey(owner)))?.seq ?? 0) + 1;
       const event = { eventId: "evt_" + random(16).toString("base64url"), owner, seq, name: COMPLETION_EVENT,
-        timestamp: occurredAt, data: { taskId, officeEventId } };
+        timestamp: occurredAt, data: { taskId, officeEventId }, source: sourceKey };
       await tx.put(sequenceKey(owner), { seq });
       await tx.put("evt:" + event.eventId, event);
       await tx.put(`eix:${oid}:${pad(seq)}`, { eventId: event.eventId });

@@ -283,6 +283,69 @@ test("a rework attempt that reuses its event id is its own completion, once each
   } finally { await w.room.cleanup(); }
 });
 
+test("a damaged source pointer or lower-attempt record stops the sweep; intact history stays a duplicate", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    await claudeReports(w.room, bearer, "t1");
+    await claudeReports(w.room, bearer, "t2");
+    assert.equal((await w.runtime.source.sweep()).emitted, 2);
+    const list = prefix => w.eventsBackend.transaction(tx => tx.list(prefix, 100));
+    const put = (key, value) => w.eventsBackend.transaction(tx => tx.put(key, value));
+    const events = (await list("evt:")).map(row => row.value);
+    const one = events.find(event => event.data.taskId === "t1"), two = events.find(event => event.data.taskId === "t2");
+    const pointers = await list("src:");
+    const pointerOf = event => pointers.find(row => row.value.eventId === event.eventId).key;
+    const emitOne = () => w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 1 });
+    const rewind = () => w.eventsBackend.transaction(async tx => { for (const row of await tx.list("swp:", 10)) await tx.delete(row.key); });
+    const cursor = async () => (await list("swp:"))[0]?.value ?? null;
+    // Intact: a duplicate with its own id. An event from before the source field (none recorded) is still intact.
+    assert.equal((await emitOne()).eventId, one.eventId);
+    const { source: _s, ...legacyOne } = one;
+    await put("evt:" + one.eventId, legacyOne);
+    assert.deepEqual([(await emitOne()).duplicate, (await emitOne()).eventId], [true, one.eventId]);
+    // Rewired to another committed event in the same room: damaged; no duplicate, no new event; the sweep stops before it.
+    for (const [name, change] of [
+      ["pointer to another committed event", async () => put(pointerOf(one), { eventId: two.eventId })],
+      ["pointer to a missing event", async () => put(pointerOf(one), { eventId: "evt_missing" })],
+      ["pointer with an extra field", async () => put(pointerOf(one), { eventId: one.eventId, extra: 1 })],
+      ["event for another task", async () => put("evt:" + one.eventId, { ...legacyOne, data: { ...one.data, taskId: "t2" } })],
+      ["event for another Office event", async () => put("evt:" + one.eventId, { ...legacyOne, data: { ...one.data, officeEventId: "r4" } })],
+      ["event with another commit time", async () => put("evt:" + one.eventId, { ...legacyOne, timestamp: "2020-01-01T00:00:00.000Z" })],
+      ["event naming another source", async () => put("evt:" + one.eventId, { ...one, source: pointerOf(two) })],
+      ["event not indexed under its seq", async () => put("evt:" + one.eventId, { ...legacyOne, seq: two.seq })],
+    ]) {
+      await change();
+      assert.deepEqual(await emitOne(), { emitted: false, reason: "source_damaged" }, name);
+      await rewind();
+      const swept = await w.runtime.source.sweep();
+      assert.equal(swept.stopped, "source_damaged", name);
+      assert.deepEqual([(await cursor())?.position, (await cursor())?.eventId], [2, "a2"], "the cursor stops just before t1's report: " + name);
+      assert.equal((await list("evt:")).length, 2, "nothing new was emitted: " + name);
+      await put(pointerOf(one), { eventId: one.eventId });
+      await put("evt:" + one.eventId, one);
+    }
+    assert.equal((await w.runtime.source.sweep()).duplicate, 2, "restored, the sweep runs on");
+    // Rework of t1 to attempt 2 with the same id, then a damaged attempt-1 record: firstAttempt is never decided from it.
+    const again = (type, version, eventId, payload) => ({ ...write("t1", type, version, eventId, payload), attempt: 2 });
+    await w.room.gate.write(bearer.dot, write("t1", "task.needs_work", 4, "n4", { reason: "Synthetic rework", reportEventId: "r3" }));
+    await w.room.gate.write(bearer.claude, again("task.acknowledged", 5, "a1", {}));
+    await w.room.gate.write(bearer.claude, again("task.started", 6, "a2", {}));
+    await w.room.gate.write(bearer.claude, again("task.reported", 7, "r3",
+      { checklist: [{ criterionId: "ok", selfReported: "pass", inlineEvidence: "rows" }], limitations: [] }));
+    const store = w.room.openStore({ ...ROOM, enabled: true });
+    const original = await store.transaction(tx => tx.get("idem:t1:1:r3"));
+    for (const damaged of [{ ...original, result: { ...original.result, event: { ...original.result.event, attempt: 2 } } },
+      { ...original, result: { ...original.result, event: { ...original.result.event, committedAt: "not a time" } } }, { result: null }]) {
+      await store.transaction(tx => tx.put("idem:t1:1:r3", damaged));
+      assert.deepEqual(await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 }), { emitted: false, reason: "source_damaged" });
+    }
+    await store.transaction(tx => tx.put("idem:t1:1:r3", original));
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 })).emitted, true, "intact, attempt 2 emits once");
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 1 })).eventId, one.eventId, "attempt 1 keeps its identity");
+  } finally { await w.room.cleanup(); }
+});
+
 test("with an exact attempt the emitter needs the check's firstAttempt answer", async () => {
   const { createCompletionEmitter } = await import("../src/office-mcp-events-delivery.mjs");
   const { createMemoryEventsBackend } = await import("../src/office-mcp-events-store.mjs");

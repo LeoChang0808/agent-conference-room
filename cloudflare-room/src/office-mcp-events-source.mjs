@@ -58,12 +58,29 @@ export function createCommittedReportCheck({ enabled = false, openStore, tenant,
         return object(event) && event.type === "task.reported" && event.taskId === taskId && event.eventId === officeEventId &&
           event.attempt === attempt && canonicalTime(event.committedAt) ? event.committedAt : null;
       };
+      // For the exact-attempt answer, an idempotency row is absent, a committed report, another committed event of that
+      // attempt with the same id (not a report), or damaged; damaged evidence never decides firstAttempt.
+      const classify = async attempt => {
+        const stored = await tx.get(`idem:${taskId}:${attempt}:${officeEventId}`);
+        if (stored === null || stored === undefined) return { state: "absent" };
+        const event = stored?.result?.event;
+        if (!object(event) || event.taskId !== taskId || event.eventId !== officeEventId || event.attempt !== attempt ||
+          typeof event.type !== "string") return { state: "damaged" };
+        if (event.type !== "task.reported") return { state: "other" };
+        return canonicalTime(event.committedAt) ? { state: "reported", committedAt: event.committedAt } : { state: "damaged" };
+      };
       if (exact !== undefined) {
         if (exact > task.attempt) return false;
-        const committedAt = await reportAt(exact);
-        if (committedAt === null) return false;
-        for (let lower = 1; lower < exact; lower++) if (await reportAt(lower) !== null) return { committedAt, firstAttempt: false };
-        return { committedAt, firstAttempt: true };
+        const own = await classify(exact);
+        if (own.state === "damaged") return { damaged: true };
+        if (own.state !== "reported") return false;
+        let firstAttempt = true;
+        for (let lower = 1; lower < exact; lower++) {
+          const earlier = await classify(lower);
+          if (earlier.state === "damaged") return { damaged: true };
+          if (earlier.state === "reported") firstAttempt = false;
+        }
+        return { committedAt: own.committedAt, firstAttempt };
       }
       for (let attempt = 1; attempt <= Math.min(task.attempt, MAX_ATTEMPTS_CHECKED); attempt++) {
         const committedAt = await reportAt(attempt);
