@@ -13,6 +13,7 @@
 
 import { createHash } from "node:crypto";
 import { TENANT, ownerKey } from "./office-mcp-events.mjs";
+import { EVENT_TYPES, OBSERVED_HANDOFF_TYPES } from "./office-task-model.mjs";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -66,8 +67,11 @@ export function createCommittedReportCheck({ enabled = false, openStore, tenant,
         const event = stored?.result?.event;
         if (!object(event) || event.taskId !== taskId || event.eventId !== officeEventId || event.attempt !== attempt ||
           typeof event.type !== "string") return { state: "damaged" };
-        if (event.type !== "task.reported") return { state: "other" };
-        return canonicalTime(event.committedAt) ? { state: "reported", committedAt: event.committedAt } : { state: "damaged" };
+        // Only a recognized committed event counts, a report or another kind: a known type and a canonical commit time.
+        if (!canonicalTime(event.committedAt) || !(EVENT_TYPES.includes(event.type) || OBSERVED_HANDOFF_TYPES.includes(event.type))) {
+          return { state: "damaged" };
+        }
+        return event.type === "task.reported" ? { state: "reported", committedAt: event.committedAt } : { state: "other" };
       };
       if (exact !== undefined) {
         if (exact > task.attempt) return false;

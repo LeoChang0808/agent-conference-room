@@ -340,10 +340,19 @@ test("a damaged source pointer or lower-attempt record stops the sweep; intact h
     const store = w.room.openStore({ ...ROOM, enabled: true });
     const original = await store.transaction(tx => tx.get("idem:t1:1:r3"));
     for (const damaged of [{ ...original, result: { ...original.result, event: { ...original.result.event, attempt: 2 } } },
-      { ...original, result: { ...original.result, event: { ...original.result.event, committedAt: "not a time" } } }, { result: null }]) {
+      { ...original, result: { ...original.result, event: { ...original.result.event, committedAt: "not a time" } } }, { result: null },
+      { ...original, result: { ...original.result, event: { ...original.result.event, type: "task.unheard_of", committedAt: "not a time" } } },
+      { ...original, result: { ...original.result, event: { ...original.result.event, type: "task.unheard_of" } } },
+      { ...original, result: { ...original.result, event: { ...original.result.event, type: "task.acknowledged", committedAt: "yesterday" } } }, false]) {
       await store.transaction(tx => tx.put("idem:t1:1:r3", damaged));
       assert.deepEqual(await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 }), { emitted: false, reason: "source_damaged" });
     }
+    // A recognized committed event of another kind at attempt 1 with the same id is not a report: attempt 2 is the first report.
+    await store.transaction(tx => tx.put("idem:t1:1:r3", { ...original, result: { ...original.result, event: { ...original.result.event, type: "task.acknowledged" } } }));
+    const { createCommittedReportCheck } = await import("../src/office-mcp-events-source.mjs");
+    const check = createCommittedReportCheck({ enabled: true, openStore: w.room.openStore, tenant: TENANT, ...ROOM });
+    const answer = await check({ taskId: "t1", officeEventId: "r3", attempt: 2 });
+    assert.equal(answer.firstAttempt, true, "a recognized non-report event is another kind, not damage");
     await store.transaction(tx => tx.put("idem:t1:1:r3", original));
     assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 })).emitted, true, "intact, attempt 2 emits once");
     assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 1 })).eventId, one.eventId, "attempt 1 keeps its identity");
