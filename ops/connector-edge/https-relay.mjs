@@ -25,11 +25,11 @@
 //   CONNECTOR_RELAY_PUBLIC_HOST the edge's CONNECTOR_EDGE_PUBLIC_HOST, exactly
 //   CONNECTOR_RELAY_CONTROL   the edge's CONNECTOR_EDGE_CONTROL directory
 //   CONNECTOR_RELAY_OAUTH     absent (only /mcp) or exactly "true" (also the edge's OAuth paths)
-//   CONNECTOR_RELAY_CLIENT_CA absolute path of the private CA (PEM) whose client certificate the tunnel presents: mutual
-//                             TLS, a peer without that certificate never completes the handshake. Absent: no client
-//                             certificate (only acceptable while the listener is loopback in the tunnel's own namespace
-//                             or a Unix socket; whether the tunnel can present one is still to be verified)
+//   CONNECTOR_RELAY_CLIENT_CA required absolute path of the trusted private CA (PEM) whose client certificate the tunnel
+//                             presents. Mutual TLS is mandatory for every enabled listener; no-client and untrusted
+//                             client certificates fail the handshake. If the tunnel cannot present one, remain OFF.
 import { constants as FS, promises as fs } from "node:fs";
+import { X509Certificate } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:https";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -87,13 +87,13 @@ export function loadRelayConfig(env) {
   if (Buffer.byteLength(env.CONNECTOR_RELAY_EDGE_SOCKET) > 100) throw usage("edge_socket");
   if (!HOST.test(env.CONNECTOR_RELAY_PUBLIC_HOST ?? "")) throw usage("public_host");
   if (env.CONNECTOR_RELAY_OAUTH !== undefined && env.CONNECTOR_RELAY_OAUTH !== "true") throw usage("oauth");
-  if (env.CONNECTOR_RELAY_CLIENT_CA !== undefined && !absolute(env.CONNECTOR_RELAY_CLIENT_CA)) throw usage("client_ca");
+  if (!absolute(env.CONNECTOR_RELAY_CLIENT_CA)) throw usage("client_ca");
   if (listen.path && [env.CONNECTOR_RELAY_EDGE_SOCKET, env.CONNECTOR_RELAY_TLS_KEY].some(other => dirname(other) === dirname(listen.path))) {
     throw usage("listen_shared");
   }
   return Object.freeze({ listen, certPath: env.CONNECTOR_RELAY_TLS_CERT, keyPath: env.CONNECTOR_RELAY_TLS_KEY,
     edgeSocket: env.CONNECTOR_RELAY_EDGE_SOCKET, publicHost: env.CONNECTOR_RELAY_PUBLIC_HOST, controlDir: env.CONNECTOR_RELAY_CONTROL,
-    oauth: env.CONNECTOR_RELAY_OAUTH === "true", clientCaPath: env.CONNECTOR_RELAY_CLIENT_CA ?? null });
+    oauth: env.CONNECTOR_RELAY_OAUTH === "true", clientCaPath: env.CONNECTOR_RELAY_CLIENT_CA });
 }
 
 /** Loopback only, or an absolute Unix socket path; never another address. */
@@ -151,14 +151,46 @@ async function trustedFile(path, uid, reason, modeOk) {
   }
 }
 
+/** A nonempty, strictly parsed PEM bundle of currently valid CA certificates only. OpenSSL can ignore some
+ * malformed/non-certificate entries in a CA bundle, so require every byte outside the PEM blocks to be whitespace.
+ * The deployment operator selects the trusted private CA; this validates that anchor, never loads system roots.
+ */
+function requireClientCa(clientCa) {
+  if (!Buffer.isBuffer(clientCa) || clientCa.length === 0 || clientCa.length > 65536) throw usage("client_ca_invalid");
+  const pem = clientCa.toString("utf8");
+  const pattern = /-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/= \t\r\n]+?)-----END CERTIFICATE-----/g;
+  const blocks = Array.from(pem.matchAll(pattern));
+  if (!blocks?.length || pem.replace(pattern, "").trim() !== "") throw usage("client_ca_invalid");
+  try {
+    const now = Date.now();
+    for (const [, body] of blocks) {
+      const encoded = body.replace(/\s+/g, "");
+      const der = Buffer.from(encoded, "base64");
+      if (der.length === 0 || der.toString("base64") !== encoded) throw usage("client_ca_invalid");
+      const ca = new X509Certificate(der);
+      if (!ca.raw.equals(der)) throw usage("client_ca_invalid");
+      if (!ca.ca || !Number.isFinite(Date.parse(ca.validFrom)) || !Number.isFinite(Date.parse(ca.validTo)) ||
+        now < Date.parse(ca.validFrom) || now >= Date.parse(ca.validTo)) throw usage("client_ca_invalid");
+    }
+  } catch {
+    throw usage("client_ca_invalid");
+  }
+  return clientCa;
+}
+
+function requireClientCaPath(path) {
+  if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path) throw usage("client_ca");
+}
+
 /**
  * The TLS files: the key a regular file of this user, mode 0600; the certificate and client CA regular files of this
  * user, not writable by group or others; each in a directory only this user or root can change; none through a link.
  */
-export async function readTlsFiles({ certPath, keyPath, clientCaPath = null }, { uid = process.getuid?.() } = {}) {
+export async function readTlsFiles({ certPath, keyPath, clientCaPath }, { uid = process.getuid?.() } = {}) {
+  requireClientCaPath(clientCaPath);
   const key = await trustedFile(keyPath, uid, "tls_key_unsafe", mode => mode === 0o600);
   const cert = await trustedFile(certPath, uid, "tls_cert_unsafe", mode => (mode & 0o022) === 0);
-  const clientCa = clientCaPath === null ? null : await trustedFile(clientCaPath, uid, "client_ca_unsafe", mode => (mode & 0o022) === 0);
+  const clientCa = requireClientCa(await trustedFile(clientCaPath, uid, "client_ca_unsafe", mode => (mode & 0o022) === 0));
   return { key, cert, clientCa };
 }
 
@@ -315,9 +347,9 @@ export function edgeForward(socketPath, { limits = RELAY_LIMITS, request = httpR
  * is refused at once, its body unread), and at most maxBodyBytes within bodyTimeoutMs. Every timer is cleared when the
  * request ends, fails or the peer goes away.
  */
-export function createRelayServer({ key, cert, clientCa = null, handler, limits = RELAY_LIMITS }) {
-  // With a client CA, mutual TLS: the handshake fails for any peer without a certificate from it.
-  const mutual = clientCa ? { ca: clientCa, requestCert: true, rejectUnauthorized: true } : {};
+export function createRelayServer({ key, cert, clientCa, handler, limits = RELAY_LIMITS }) {
+  // No enabled listener (including direct construction) may omit mTLS or fall back to the system trust store.
+  const mutual = { ca: requireClientCa(clientCa), requestCert: true, rejectUnauthorized: true };
   let active = 0;
   const refusal = status => ({ status, headers: { ...FIXED, connection: "close" }, body: Buffer.from(JSON.stringify({ error: "Request refused" })) });
   const server = createServer({ key, cert, ...mutual, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"], maxHeaderSize: limits.maxHeaderBytes,
@@ -376,6 +408,7 @@ export function createRelayServer({ key, cert, clientCa = null, handler, limits 
 
 /** Listens as configured: loopback TCP, or a Unix socket in an owner-only directory (0600 socket). */
 export async function startRelay(config, { log = () => {}, uid = process.getuid?.() } = {}) {
+  requireClientCaPath(config?.clientCaPath); // Refuse direct callers that bypass config parsing, before opening anything.
   const identity = await checkEdgePaths(config, { uid });
   const { key, cert, clientCa } = await readTlsFiles(config, { uid });
   const handler = createRelayHandler({ publicHost: config.publicHost, oauth: config.oauth, killSwitch: controlKillSwitch(config.controlDir),

@@ -14,10 +14,10 @@ on the edge socket. It authorizes nothing. The edge, the MCP gateway and core ke
 allowlist, bearer, per-seat grant and OAuth pairing, signed edge link, kill file, core's transaction rechecks.
 
 ```
-provider ──HTTPS──> Worker ──VPC binding──> tunnel (cloudflared) ──TLS 1.3, mTLS*──> relay (loopback) ──Unix──> edge ──signed Unix──> core
+provider ──HTTPS──> Worker ──VPC binding──> tunnel (cloudflared) ──TLS 1.3, mTLS──> relay (loopback) ──Unix──> edge ──signed Unix──> core
                     (C-ext)                                           https-relay.mjs (A-ext)        existing      existing
 ```
-`*` mutual TLS when the tunnel can present a client certificate (unknown; see section 6).
+Mutual TLS is required whenever the relay is enabled; if the tunnel cannot present a trusted client certificate, the relay stays OFF. Actual tunnel mTLS support remains an activation gate (section 6).
 
 ## 2. The adapter (prototype: `ops/connector-edge/https-relay.mjs`, new file, default off)
 
@@ -25,7 +25,7 @@ provider ──HTTPS──> Worker ──VPC binding──> tunnel (cloudflared)
 |---|---|
 | Switch | `CONNECTOR_RELAY_ENABLED` exactly `"true"`, else it exits without listening. Honors the edge's control directory (`run` present, no `kill`) on every request and again before answering. |
 | Listener | Only `127.0.0.1:<port>` / `[::1]:<port>` (1024-65535) or an absolute Unix socket path in a 0700 directory (socket 0600, for cloudflared `unix+tls:`). Any other address refuses the start. No host `ports:`, no network of its own: run it in the tunnel container's network namespace (`network_mode: service:<tunnel>`). |
-| TLS | TLS 1.3 only, ALPN `http/1.1` only (no HTTP/2), no plaintext. Server certificate from the operator's private CA, SAN = the public host (C-ext's preferred option), key 0600 owned by the relay's user. Optional `CONNECTOR_RELAY_CLIENT_CA`: mutual TLS, the handshake fails for any peer without a certificate from that CA. |
+| TLS | TLS 1.3 only, ALPN `http/1.1` only (no HTTP/2), no plaintext. Server certificate from the operator's private CA, SAN = the public host (C-ext's preferred option), key 0600 owned by the relay's user. Required `CONNECTOR_RELAY_CLIENT_CA`: a canonical absolute path to the private trusted CA PEM bundle. Every certificate must parse as a currently valid CA; missing, unsafe, malformed, non-CA or expired material refuses startup before any listener opens. Mutual TLS is mandatory; no client certificate or one from another CA fails the handshake. |
 | Host | Must equal `CONNECTOR_RELAY_PUBLIC_HOST` (the edge's `CONNECTOR_EDGE_PUBLIC_HOST`) exactly (421 otherwise). Never rewritten: one Host value end to end. |
 | Routes | `POST`/`DELETE /mcp`; with `CONNECTOR_RELAY_OAUTH=true` also the edge's `GET /.well-known/oauth-protected-resource/mcp`, `GET /.well-known/oauth-authorization-server`, `GET`/`POST /authorize` (query only on `GET /authorize`), `POST /token`. Nothing else (404/405), no decoding, no trailing slash, no registration route. |
 | Request headers | Only `host`, `content-type`, `content-length`, `accept`, `authorization`, `mcp-session-id`, `mcp-protocol-version` pass. `x-forwarded-*`, `forwarded`, `cf-*`, cookies and everything else are dropped; `x-forwarded-proto: https` is set by the relay (it ended TLS). A duplicate of any forwarded or forwarding header, `transfer-encoding`, `upgrade`, and a `Connection` that names anything but `close`/`keep-alive` are refused. `Authorization` is passed through unchanged, never read, added or mapped. |
@@ -42,7 +42,7 @@ import graph (the packaging test is unchanged).
 ## 3. What the ingress must send (interface to C-ext)
 
 1. HTTPS to the relay with SNI and `Host` = the public host, verifying the relay's certificate against the operator's
-   private CA (`verify_full`); with mutual TLS, the tunnel's client certificate.
+   private CA (`verify_full`); the tunnel must present its trusted client certificate.
 2. Only the routes, methods and headers of section 2; `Authorization` copied from the provider unchanged; nothing
    added that claims identity (the relay drops forwarded and `cf-*` headers anyway).
 3. No caching or retry of non-idempotent calls; a 504 from the relay is passed on as an unknown outcome.
@@ -53,7 +53,7 @@ internal network: nothing else can reach it, and no network object exists. A ded
 (tunnel and relay only) is an acceptable fallback, but the prototype refuses non-loopback addresses until that is
 approved. (b) Body 16 KiB, not 64 KiB, because the edge refuses more. (c) Response buffered up to 256 KiB rather than
 streamed, for a size cap and a clean unknown outcome; revisit if SSE is ever enabled. (d) TLS 1.3 only (C-ext says
-1.2+); lower it only if the tunnel proves it cannot negotiate 1.3. Agreed: mutual TLS when available, `x-forwarded-proto`
+1.2+); lower it only if the tunnel proves it cannot negotiate 1.3. Required: mutual TLS, `x-forwarded-proto`
 set by the relay, pass-through, fail closed, Host unchanged with the public host on the certificate.
 
 ## 4. Tests (prototype, `ops/connector-edge/https-relay.test.mjs`, all offline)
@@ -81,7 +81,7 @@ guards removed in turn, all caught.
 
 | Threat | Holding control |
 |---|---|
-| Something other than the tunnel reaches the relay | Loopback in the tunnel's namespace or a 0600 socket; optional mTLS; no host port. |
+| Something other than the tunnel reaches the relay | Loopback in the tunnel's namespace or a 0600 socket; mandatory mTLS; no host port. |
 | Relay used as a general proxy | Fixed upstream socket from config; fixed routes; no request-chosen target, path prefix or query. |
 | Header smuggling or spoofed identity | Header allowlist, duplicates and chunked refused, forwarded headers dropped, `x-forwarded-proto` set locally. |
 | Bearer or pairing leak | Never logged; `Authorization` passed as is; the relay holds no credential at all. |
@@ -93,7 +93,7 @@ guards removed in turn, all caught.
 
 - Whether a Workers VPC Service can target loopback in the tunnel's namespace, or needs a named host on a network.
 - Whether the tunnel / Workers VPC can present a client certificate to the origin (mTLS) and verify the origin against a
-  private CA with a given server name; whether it negotiates TLS 1.3 to the origin.
+  private CA with a given server name; whether it negotiates TLS 1.3 to the origin. If unsupported, do not start the relay or weaken TLS.
 - Whether the Worker's fetch through the VPC binding preserves `Host` and `Authorization` exactly.
 - Request and response size limits and timeouts on the Worker/VPC path.
 - Provider behavior: each client's connector support, OAuth discovery acceptance, and idle wake (Dot, Claude Duet, Grok
@@ -108,7 +108,7 @@ directory read-only, and profile `tunnel-disabled`, still off, with no certifica
 Gates that need Leo's explicit approval, one at a time:
 1. Read-only feasibility on the Cloudflare account (Workers VPC availability, loopback targeting, origin TLS/mTLS
    support, limits, pricing). No resource created.
-2. Operator creating the private CA, the relay certificate and (if supported) the tunnel client certificate, offline,
+2. Operator creating the private CA, the relay certificate and the tunnel client certificate, offline,
    on the home Mac, stored owner-only outside the repository.
 3. Creating the dedicated tunnel and VPC Service and installing cloudflared (Norton: not ngrok; no exemption).
 4. Registering OAuth clients and pairing one provider seat, Test only, short lifetime, with a cost ceiling.

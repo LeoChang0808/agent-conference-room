@@ -99,7 +99,7 @@ async function world(options = {}) {
   }
 }
 
-async function build(dir, opened, { oauth = false, unix = false, real = false, mutual = false }) {
+async function build(dir, opened, { oauth = false, unix = false, real = false }) {
   const tls = await pki(dir);
   const edgeDir = join(dir, "edge"), control = join(dir, "control"), listenDir = join(dir, "relay");
   for (const d of [edgeDir, control, listenDir]) await mkdir(d, { mode: 0o700 });
@@ -110,7 +110,7 @@ async function build(dir, opened, { oauth = false, unix = false, real = false, m
   const env = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: unix ? join(listenDir, "relay.sock") : "127.0.0.1:0",
     CONNECTOR_RELAY_TLS_CERT: tls.certPath, CONNECTOR_RELAY_TLS_KEY: tls.keyPath, CONNECTOR_RELAY_EDGE_SOCKET: edge.socketPath,
     CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: control, ...(oauth ? { CONNECTOR_RELAY_OAUTH: "true" } : {}),
-    ...(mutual ? { CONNECTOR_RELAY_CLIENT_CA: tls.clientCaPath } : {}) };
+    CONNECTOR_RELAY_CLIENT_CA: tls.clientCaPath };
   // Port 0 is refused by the config (1024-65535); the tests bind an ephemeral loopback port through the same code path.
   const config = unix ? loadRelayConfig(env) : { ...loadRelayConfig({ ...env, CONNECTOR_RELAY_LISTEN: "127.0.0.1:1024" }),
     listen: { host: "127.0.0.1", port: 0 } };
@@ -121,7 +121,7 @@ async function build(dir, opened, { oauth = false, unix = false, real = false, m
   /** One HTTPS request to the relay, verifying the relay's certificate against the throwaway CA. */
   const send = ({ method = "POST", path = "/mcp", headers = {}, body = "{}", rawHeaders, tlsOptions = {} } = {}) =>
     new Promise((ok, fail) => {
-      const req = httpsRequest({ ...target, method, path, servername: HOST, ca: tls.ca, agent: false, setHost: false,
+      const req = httpsRequest({ ...target, method, path, servername: HOST, ca: tls.ca, cert: tls.tunnel.cert, key: tls.tunnel.key, agent: false, setHost: false,
         headers: rawHeaders ?? { host: HOST, "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), ...headers },
         ...tlsOptions }, res => {
         const chunks = [];
@@ -141,13 +141,15 @@ test("off by default; every setting is exact, the listener is loopback or a sock
   assert.throws(() => loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "TRUE" }), { reason: "enabled" });
   const base = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: "127.0.0.1:8443", CONNECTOR_RELAY_TLS_CERT: "/t/relay.pem",
     CONNECTOR_RELAY_TLS_KEY: "/t/relay.key", CONNECTOR_RELAY_EDGE_SOCKET: "/run/connector-edge/edge.sock", CONNECTOR_RELAY_PUBLIC_HOST: HOST,
-    CONNECTOR_RELAY_CONTROL: "/control" };
+    CONNECTOR_RELAY_CONTROL: "/control", CONNECTOR_RELAY_CLIENT_CA: "/t/client-ca.pem" };
   assert.equal(loadRelayConfig(base).oauth, false);
+  assert.equal(loadRelayConfig(base).clientCaPath, "/t/client-ca.pem");
   for (const [change, reason] of [
     [{ CONNECTOR_RELAY_LISTEN: "0.0.0.0:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "10.0.0.5:8443" }, "listen"],
     [{ CONNECTOR_RELAY_LISTEN: "localhost:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "127.0.0.1:80" }, "listen"],
     [{ CONNECTOR_RELAY_LISTEN: "127.0.0.2:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "relay.sock" }, "listen"],
-    [{ CONNECTOR_RELAY_TLS_KEY: "key.pem" }, "tls_key"], [{ CONNECTOR_RELAY_EDGE_SOCKET: "/a/../edge.sock" }, "edge_socket"],
+    [{ CONNECTOR_RELAY_CLIENT_CA: undefined }, "client_ca"], [{ CONNECTOR_RELAY_CLIENT_CA: "" }, "client_ca"],
+    [{ CONNECTOR_RELAY_CLIENT_CA: "client-ca.pem" }, "client_ca"], [{ CONNECTOR_RELAY_TLS_KEY: "key.pem" }, "tls_key"], [{ CONNECTOR_RELAY_EDGE_SOCKET: "/a/../edge.sock" }, "edge_socket"],
     [{ CONNECTOR_RELAY_PUBLIC_HOST: "Office.example.invalid" }, "public_host"], [{ CONNECTOR_RELAY_PUBLIC_HOST: "h.invalid:443" }, "public_host"],
     [{ CONNECTOR_RELAY_OAUTH: "yes" }, "oauth"], [{ CONNECTOR_RELAY_UPSTREAM: "http://elsewhere" }, "unknown_setting"],
     [{ CONNECTOR_RELAY_LISTEN: "/run/connector-edge/relay.sock" }, "listen_shared"],
@@ -160,6 +162,16 @@ test("the key must be this user's, mode 0600; the certificate not writable by ot
   try {
     const tls = await pki(dir);
     await readTlsFiles(tls);
+    await assert.rejects(readTlsFiles({ ...tls, clientCaPath: undefined }), { reason: "client_ca" });
+    await chmod(tls.clientCaPath, 0o666);
+    await assert.rejects(readTlsFiles(tls), { reason: "client_ca_unsafe" });
+    await chmod(tls.clientCaPath, 0o644);
+    const invalid = join(dir, "invalid-ca.pem");
+    for (const material of ["", "not a certificate", await readFile(tls.certPath),
+      Buffer.concat([await readFile(tls.clientCaPath), Buffer.from("not another certificate")])]) {
+      await writeFile(invalid, material, { mode: 0o644 });
+      await assert.rejects(readTlsFiles({ ...tls, clientCaPath: invalid }), { reason: "client_ca_invalid" });
+    }
     await chmod(tls.keyPath, 0o640);
     await assert.rejects(readTlsFiles(tls), { reason: "tls_key_unsafe" });
     await chmod(tls.keyPath, 0o600);
@@ -305,14 +317,23 @@ test("in front of the real connector edge and MCP gateway: the seat's bearer ope
 });
 
 test("mutual TLS: only the tunnel's client certificate completes the handshake; Host stays the public host end to end", async () => {
-  const w = await world({ mutual: true });
+  const w = await world();
   try {
-    await assert.rejects(w.send(), "no client certificate");
+    await assert.rejects(w.send({ tlsOptions: { cert: undefined, key: undefined } }), "no client certificate");
     await assert.rejects(w.send({ tlsOptions: { cert: w.tls.stranger.cert, key: w.tls.stranger.key } }), "a stranger's certificate");
     assert.equal(w.edge.seen.length, 0, "nothing reached the edge");
     const ok = await w.send({ tlsOptions: { cert: w.tls.tunnel.cert, key: w.tls.tunnel.key } });
     assert.equal(ok.status, 200);
     assert.equal(w.edge.seen[0].headers.host, HOST, "the server certificate names the public host; Host is not rewritten");
+    // Direct startRelay callers cannot skip the env parser; verify no socket ever appears for missing or invalid CA.
+    const config = loadRelayConfig({ ...w.env, CONNECTOR_RELAY_LISTEN: join(w.dir, "relay", "unopened.sock") });
+    for (const [clientCaPath, reason] of [[undefined,"client_ca"],[null,"client_ca"],["relative.pem","client_ca"],
+      [join(w.dir,"absent.pem"),"client_ca_unsafe"],[w.tls.certPath,"client_ca_invalid"]]) {
+      await assert.rejects(startRelay({ ...config, clientCaPath }), { reason });
+      const { lstat } = await import("node:fs/promises");
+      await assert.rejects(lstat(config.listen.path), { code: "ENOENT" }, "listener was not opened");
+    }
+    assert.equal(w.edge.seen.length, 1, "failed starts forwarded nothing");
   } finally { await w.close(); }
   assert.throws(() => loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: "127.0.0.1:8443", CONNECTOR_RELAY_TLS_CERT: "/t/c",
     CONNECTOR_RELAY_TLS_KEY: "/t/k", CONNECTOR_RELAY_EDGE_SOCKET: "/e/edge.sock", CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: "/c",
@@ -419,11 +440,14 @@ test("QA: the server bounds admission before reading a body, times out a silent 
   const waiting = new Promise(ok => { hold = ok; });
   const handler = { handle: async () => { await waiting; return { status: 200, headers: {}, body: Buffer.from("{}") }; } };
   const limits = { ...RELAY_LIMITS, maxInFlight: 1, handshakeTimeoutMs: 200, bodyTimeoutMs: 300 };
-  const server = createRelayServer({ key: await readFile(tls.keyPath), cert: await readFile(tls.certPath), handler, limits });
+  const material = { key: await readFile(tls.keyPath), cert: await readFile(tls.certPath), handler, limits };
+  assert.throws(() => createRelayServer(material), { reason: "client_ca_invalid" });
+  assert.throws(() => createRelayServer({ ...material, clientCa: Buffer.alloc(0) }), { reason: "client_ca_invalid" });
+  const server = createRelayServer({ ...material, clientCa: await readFile(tls.clientCaPath) });
   await new Promise(ok => server.listen(0, "127.0.0.1", ok));
   const port = server.address().port;
   const post = (body, headers = {}) => new Promise((ok, fail) => {
-    const req = httpsRequest({ host: "127.0.0.1", port, method: "POST", path: "/mcp", servername: HOST, ca: tls.ca, agent: false,
+    const req = httpsRequest({ host: "127.0.0.1", port, method: "POST", path: "/mcp", servername: HOST, ca: tls.ca, cert: tls.tunnel.cert, key: tls.tunnel.key, agent: false,
       headers: { host: HOST, "content-length": String(Buffer.byteLength(body)), ...headers } }, res => {
       const chunks = [];
       res.on("data", c => chunks.push(c));
@@ -449,7 +473,7 @@ test("QA: the server bounds admission before reading a body, times out a silent 
     assert.ok(closed < 3000, "closed after " + closed + " ms");
     // A body that starts and then stalls: the request is freed and the next one is admitted.
     await new Promise(ok => {
-      const socket = tlsConnect({ host: "127.0.0.1", port, servername: HOST, ca: tls.ca }, () => {
+      const socket = tlsConnect({ host: "127.0.0.1", port, servername: HOST, ca: tls.ca, cert: tls.tunnel.cert, key: tls.tunnel.key }, () => {
         socket.write(`POST /mcp HTTP/1.1\r\nhost: ${HOST}\r\ncontent-length: 100\r\n\r\nabc`);
       });
       socket.on("close", ok);
