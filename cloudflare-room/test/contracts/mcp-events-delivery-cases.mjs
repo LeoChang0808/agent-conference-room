@@ -385,6 +385,80 @@ export const CASES = [
     assert.equal(truncated.truncated, true);
     assert.equal(decodeCursor(truncated.cursor).seq, 9);
   }],
+  ["the envelope cursor never passes an event still awaiting delivery: out-of-order retry, refresh and restart", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
+    const { id } = (await h.subscribe()).result;
+    const { epoch } = await h.get(subscriptionKey(id));
+    await h.commit("task-f1", "evt-office-f1");
+    await h.commit("task-f2", "evt-office-f2");
+    // seq 1 fails (503) and waits for its retry; seq 2 is accepted, in whichever order the worker claims them.
+    const by = entry => JSON.parse(entry.body.toString());
+    const answer = entry => by(entry).data.taskId === "task-f1" ? { status: 503, body: Buffer.from("{}") } : { status: 200, body: Buffer.from("{}") };
+    h.transport.script.push(answer, answer);
+    await h.worker().runOnce();
+    const cursorOf = taskId => decodeCursor(by(posts(h.transport).filter(entry => by(entry).data.taskId === taskId).at(-1)).cursor);
+    assert.deepEqual(cursorOf("task-f2"), { epoch, seq: 0 }, "seq 2's cursor stays behind the pending seq 1");
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 0);
+    // ChatGPT refreshes with the last cursor it saw: nothing is skipped, and seq 1 is still queued once.
+    const refreshed = (await h.subscribe({ cursor: encodeCursor(epoch, cursorOf("task-f2").seq) })).result;
+    assert.equal(decodeCursor(refreshed.cursor).seq, 0);
+    assert.deepEqual((await h.deliveries()).map(d => [d.seq, d.state]).sort(), [[1, "pending"], [2, "acknowledged"]]);
+    // A restart is a new worker on the same records: seq 1 is delivered, then the frontier reaches seq 2.
+    h.time.now += 1000;
+    await h.worker().runOnce();
+    assert.deepEqual(cursorOf("task-f1"), { epoch, seq: 1 }, "capped at its own seq");
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 2);
+    const caughtUp = (await h.subscribe({ cursor: encodeCursor(epoch, 1) })).result;
+    assert.equal(decodeCursor(caughtUp.cursor).seq, 1);
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).filter(entry => by(entry).data.taskId === "task-f2").length, 1, "an acknowledged event is never resent");
+  }],
+  ["a concurrent earlier send holds the frontier: seq 2 accepted while seq 1 is in flight, then retried", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
+    const { id } = (await h.subscribe()).result;
+    await h.commit("task-c1", "evt-office-c1");
+    const inFlight = gate();
+    h.transport.script.push(async () => { await inFlight.wait(); return { status: 503, body: Buffer.from("{}") }; });
+    const first = h.worker().runOnce({ limit: 1 });
+    await inFlight.arrived;
+    await h.commit("task-c2", "evt-office-c2");
+    await h.worker().runOnce();
+    const by = entry => JSON.parse(entry.body.toString());
+    const second = posts(h.transport).find(entry => by(entry).data.taskId === "task-c2");
+    assert.equal(decodeCursor(by(second).cursor).seq, 0, "seq 1 is leased, so seq 2's cursor stays at 0");
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 0);
+    inFlight.open();
+    await first;
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 0, "seq 1 failed and waits: the frontier doesn't move");
+    h.time.now += 1000;
+    await h.worker().runOnce();
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 2);
+  }],
+  ["a bounded frontier scan that stops early keeps the committed frontier", async ({ backend, transport }) => {
+    const inner = backend();
+    let wide = false;
+    // While `wide` is set, every page of this subscription's deliveries looks full of other settled rows, as if the
+    // epoch held more deliveries than the scan's bound; real rows are hidden from the scan, not from claiming.
+    const page = (prefix, after) => Array.from({ length: 1000 }, (_, i) => {
+      const n = (after && after.startsWith(prefix + "~") ? Number(after.slice(prefix.length + 1)) + 1 : 0) + i;
+      return { key: prefix + "~" + String(n).padStart(8, "0"), value: { state: "acknowledged", seq: 999999 } };
+    });
+    const backendView = { transaction: work => inner.transaction(tx => work(!wide ? tx : Object.freeze({ ...tx,
+      list: async (prefix, limit, after) => prefix.startsWith("dlv:") && /:[0-9]{10}:$/.test(prefix) && limit === 1000 ? page(prefix, after) : tx.list(prefix, limit, after) }))) };
+    const h = harness(backendView, { transport: transport?.() });
+    const { id } = (await h.subscribe()).result;
+    await h.commit("task-b1", "evt-office-b1");
+    await h.commit("task-b2", "evt-office-b2");
+    const by = entry => JSON.parse(entry.body.toString());
+    const answer = entry => by(entry).data.taskId === "task-b1" ? { status: 503, body: Buffer.from("{}") } : { status: 200, body: Buffer.from("{}") };
+    h.transport.script.push(answer, answer);
+    wide = true;
+    await h.worker().runOnce();
+    wide = false;
+    const second = posts(h.transport).find(entry => by(entry).data.taskId === "task-b2");
+    assert.equal(decodeCursor(by(second).cursor).seq, 0, "the committed frontier, not one from a partial view");
+    assert.equal((await h.get(subscriptionKey(id))).ackSeq, 0, "an incomplete scan never moves the frontier");
+  }],
   ["tenants never share subscriptions, events, deliveries, secrets or workers", async ({ backend, transport }) => {
     const shared = backend();
     const clock = { now: 1_800_000_000_000 };

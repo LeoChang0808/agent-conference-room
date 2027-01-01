@@ -278,6 +278,30 @@ export function createReplay({ now } = {}) {
 
 const TERMINAL = new Set(["acknowledged", "gone", "rejected_too_large", "dead", "dropped"]);
 
+// One epoch's deliveries, read in bounded pages. `complete: false` when the scan stopped at its bound: the caller
+// then keeps the committed frontier rather than compute one from a partial view (a delivery beyond the bound could
+// still be awaiting).
+const FRONTIER_PAGE = 1000, FRONTIER_PAGES = 10;
+async function epochDeliveries(tx, prefix) {
+  const rows = [];
+  let after;
+  for (let page = 0; page < FRONTIER_PAGES; page++) {
+    const batch = await tx.list(prefix, FRONTIER_PAGE, after);
+    rows.push(...batch);
+    if (batch.length < FRONTIER_PAGE) return { rows, complete: true };
+    after = batch.at(-1).key;
+  }
+  return { rows, complete: false };
+}
+/**
+ * The highest sequence S such that no delivery at or below S in this epoch is still awaiting, given the rows of one
+ * complete scan with `settled` (the delivery being finished, or the one about to be sent) counted as settled.
+ */
+function frontierOf(rows, base, settled) {
+  const open = rows.filter(row => row.key !== settled && !TERMINAL.has(row.value.state)).map(row => row.value.seq);
+  return open.length ? Math.min(...open) - 1 : Math.max(base ?? 0, ...rows.map(row => row.value.seq ?? 0));
+}
+
 /**
  * Leased, fenced delivery for one tenant's Dot. runOnce() claims due deliveries (FOR UPDATE SKIP LOCKED in
  * PostgreSQL). For each it checks the subscription, event and live authority once before the DNS lookup, and
@@ -333,12 +357,10 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
       await tx.put(claim.key, next);
       const subscription = await tx.get(subscriptionKey(current.subscriptionId));
       if (subscription && subscription.owner === owner && subscription.epoch === current.epoch && TERMINAL.has(next.state)) {
-        // The cursor never skips an event still awaiting delivery in this epoch.
-        const mine = await tx.list(epochPrefix(oid, current.subscriptionId, current.epoch), 1000);
-        const values = mine.map(row => row.key === claim.key ? next : row.value);
-        const open = values.filter(value => !TERMINAL.has(value.state)).map(value => value.seq);
-        subscription.ackSeq = open.length ? Math.min(...open) - 1
-          : Math.max(subscription.ackSeq ?? 0, ...values.map(value => value.seq ?? 0));
+        // The cursor never skips an event still awaiting delivery in this epoch. A scan that stopped at its bound
+        // leaves the committed frontier as it is.
+        const scan = await epochDeliveries(tx, epochPrefix(oid, current.subscriptionId, current.epoch));
+        if (scan.complete) subscription.ackSeq = frontierOf(scan.rows, subscription.ackSeq, claim.key);
         if (suspend && subscription.generation === generation) subscription.state = "suspended";
         // A subscription made under an older seat binding gets nothing more; a refresh under the new one starts a new epoch.
         if (invalidate && subscription.generation === generation) subscription.state = "invalidated";
@@ -368,9 +390,12 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
     }
     if (!on()) return finish(claim, release(claim));
 
-    const body = Buffer.from(JSON.stringify({ eventId: event.eventId, name: event.name, timestamp: event.timestamp,
-      data: { taskId: event.data.taskId, officeEventId: event.data.officeEventId }, cursor: encodeCursor(value.epoch, event.seq) }));
-    if (body.length > MAX_EVENT_BODY_BYTES) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", lastReason: "local_size", finishedAt: now() }); }
+    // The envelope's cursor is where ChatGPT resumes after a refresh or restart, so it must never pass an event still
+    // awaiting delivery: it is the committed frontier read just before signing (below), never simply this event's seq.
+    const envelope = seq => Buffer.from(JSON.stringify({ eventId: event.eventId, name: event.name, timestamp: event.timestamp,
+      data: { taskId: event.data.taskId, officeEventId: event.data.officeEventId }, cursor: encodeCursor(value.epoch, seq) }));
+    // Cursors have a fixed length, so this size is the size of the envelope actually sent.
+    if (envelope(event.seq).length > MAX_EVENT_BODY_BYTES) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", lastReason: "local_size", finishedAt: now() }); }
 
     let sentGeneration = null, changedGeneration = null;
     // Immediately before the POST: the authority, then one transaction over the lease and the subscription, then the kill switch.
@@ -390,11 +415,16 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
           keys = current.secrets.filter(s => s.until === null || s.until > at).map(s => parseSigningSecret(secretBox.open(s.sealed, current.id)));
         } catch { keys = []; }
         if (keys.length === 0 || keys.some(key => key === null)) return { withdraw: "secret_unavailable" };
-        return { keys, generation: current.generation, at };
+        // The frontier in this same transaction, with this delivery counted as settled (its cursor only matters if the
+        // receiver accepts it), capped at its own seq; a bounded scan that stopped early uses the committed ackSeq.
+        const scan = await epochDeliveries(tx, epochPrefix(oid, value.subscriptionId, value.epoch));
+        const frontier = scan.complete ? frontierOf(scan.rows, current.ackSeq, claim.key) : (current.ackSeq ?? 0);
+        return { keys, generation: current.generation, at, cursorSeq: Math.max(0, Math.min(frontier, event.seq)) };
       });
       if (checked.withdraw) return checked;
       if (!on()) return { withdraw: "off" };
       sentGeneration = checked.generation;
+      const body = envelope(checked.cursorSeq);
       const timestamp = Math.floor(checked.at / 1000);
       stats.attempts++;
       return { body, headers: { "content-type": "application/json", "webhook-id": event.eventId, "webhook-timestamp": String(timestamp),

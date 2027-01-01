@@ -41,6 +41,7 @@ transport 介面（mock 以外尚未實作，G3 照此實作，這次沒有改�
   之後不再 await，直接呼叫 transport。任何一項不過就不送：`dropped`（`unsubscribed`、`stale_epoch`、`suspended`、`expired`、`unmatched`、`revoked`、`owner_mismatch`、`secret_unavailable`），kill switch 則把 attempt 還回去，lease 已被接手就什麼都不寫。
 - **撤銷與在途的界線：** 在步驟 2 的交易讀到之前 commit 的 unsubscribe、重新訂閱、輪替、過期、暫停或 lease 轉手，在步驟 1 回答之前 authority 已反映的撤銷或 grant 到期，在步驟 3 之前開啟的 kill switch，都會擋下這次送出。之後才發生的，這個請求已在途：只有一個 POST、最長 `timeoutMs`、結果只在同一個 lease 下寫回，而且只影響它送出時的那個 generation。之後的事件不會再送（下一次檢查就擋下）。當機或 ACK 遺失時同一個 eventId 可能再到一次，接收端用 `webhook-id` 去重。
 - **舊的完成不影響新世代：** 410 只有在訂閱仍是送出時的 `generation` 才設為 `suspended`；`ackSeq` 只在 epoch 相同時更新。
+- **cursor（QA 修正）：** 每個送出的信封裡的 `cursor` 不是這個事件自己的 seq，而是送出前最後那個交易裡讀到的已 commit 前緣：同一 epoch 其他投遞中最小的未完成 seq 減一（這一筆自己算已完成，因為只有對方收下時 cursor 才有意義），再以自己的 seq 為上限。所以 seq 1 還在重試時送出的 seq 2 帶的是 cursor 0，ChatGPT 之後 refresh 或重啟都不會跳過 seq 1。前緣掃描分頁讀取（每頁 1000、最多 10 頁）；掃描在上限停下時不從部分資料推算，信封用已 commit 的 `ackSeq`，完成時也不移動 `ackSeq`。
 - **cursor：** 訂閱的 `ackSeq` 永遠不跳過還在等的事件。refresh 帶 cursor 時只補排沒有投遞記錄的事件，已確認的不會重送；落後超過 `maxReplayEvents` 就回 `truncated: true`。
 - **租戶隔離：** owner digest 把租戶、房間、Dot 席位放進每個 key 的前綴；worker 只 claim 自己前綴；事件、訂閱、投遞的擁有者任一不符就丟棄；不同租戶用不同的 secret box 金鑰，互相打不開；同一個來源在兩個租戶是兩個不同事件。
 - 日誌與 `stats()` 只有數量，沒有 secret、URL、body 或 ID。
@@ -68,6 +69,6 @@ transport 介面（mock 以外尚未實作，G3 照此實作，這次沒有改�
 ## 測試
 
 ```sh
-node --test test/office-mcp-events-delivery.test.mjs                                                    # 21
+node --test test/office-mcp-events-delivery.test.mjs                                                    # 24
 ROOM_PG_BIN=/usr/lib/postgresql/16/bin node --test test/office-mcp-events-delivery-pg.integration.mjs     # 1 組 21 子項，非 root
 ```
