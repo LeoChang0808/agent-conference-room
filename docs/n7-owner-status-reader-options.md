@@ -126,3 +126,14 @@ tasks, their state and the designated verifier's check once dispatch exists. Zer
 B4 stops here. Approval of A would be: the function body and its shape check reviewed, the `ACCOUNT_FUNCTIONS` entry
 reviewed, and an explicit yes to give `seat_account` that `EXECUTE`. Until then the status stays `unknown` /
 `unconfirmed`.
+
+## Integration review amendment (B5)
+
+B3 was integrated default-OFF; this review does not authorize any grant or activation.
+Option A is the preferred prototype only if the same database function verifies the current
+session, current owner, and exact environment / Account office / real-seat office / room /
+request binding atomically with the read. The preceding Account list is not sufficient on its
+own; the illustrative function signature above must be revised to accommodate this binding.
+No session digest may cross to an unrelated service. Only the minimal validated projection may
+leave the function; never return raw authority or credential records. The live role grant,
+function migration, and runtime switch remain separate decisions after independent fixture QA.
