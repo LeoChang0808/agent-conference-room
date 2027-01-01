@@ -38,7 +38,7 @@ async function fixture() {
   for (const dir of [sockets, control, pairing]) await mkdir(dir, { mode: 0o700 });
   const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(sockets, "edge.sock"),
     CONNECTOR_EDGE_CONTROL: control, CONNECTOR_EDGE_CORE_SOCKET: "/run/ai-office-edge-link/core.sock", CONNECTOR_EDGE_CORE_UID: "999",
-    CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_SERVICE_KEY: join(root, "service.json") };
+    CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-test-0a1b2c3d", CONNECTOR_EDGE_SERVICE_KEY: join(root, "service.json") };
   return { root, sockets, control, pairing, env, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
@@ -83,6 +83,8 @@ test("configuration: off unless exactly true, no TCP option, every path absolute
       { CONNECTOR_EDGE_CONTROL: "control" }, { CONNECTOR_EDGE_SERVICE_KEY: undefined },
       { CONNECTOR_EDGE_CORE_SOCKET: undefined }, { CONNECTOR_EDGE_CORE_SOCKET: "core.sock" }, { CONNECTOR_EDGE_CORE_SOCKET: "/" + "c".repeat(120) },
       { CONNECTOR_EDGE_CORE_UID: undefined }, { CONNECTOR_EDGE_CORE_UID: "-1" }, { CONNECTOR_EDGE_CORE_GID: "0" }, { CONNECTOR_EDGE_CORE_GID: "x" },
+      { CONNECTOR_EDGE_CORE_VOLUME: undefined }, { CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link" }, { CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-a" },
+      { CONNECTOR_EDGE_CORE_VOLUME: "other-volume-0a1b2c3d" },
       { CONNECTOR_EDGE_DUET_OAUTH: "1" }, { CONNECTOR_EDGE_DUET_OAUTH: "true" }, { CONNECTOR_EDGE_CLIENT_ID: "aioffice-duet-test" },
       { CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: "x", CONNECTOR_EDGE_PAIRING: "/p/pairing.json" }]) {
       assert.throws(() => loadEdgeConfig({ ...env, ...bad }), /E_EDGE_CONFIG/, JSON.stringify(bad));
@@ -226,10 +228,15 @@ test("compose: no published port, the edge on no network at all (core only by it
   assert.deepEqual(Object.keys(compose.networks), ["tunnel-egress"]);
   assert.deepEqual(edge.group_add, ["${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID}"]);
   assert.equal(edge.environment.CONNECTOR_EDGE_CORE_GID, edge.group_add[0]);
-  assert.deepEqual(edge.volumes.find(v => v.source === "ai-office-edge-link"),
-    { type: "volume", source: "ai-office-edge-link", target: "/run/ai-office-edge-link", read_only: true });
-  assert.deepEqual(compose.volumes["ai-office-edge-link"], { external: true, name: "ai-office-edge-link" });
-  assert.ok(!tunnel.volumes.some(v => v.source === "ai-office-edge-link"), "the tunnel never sees core's socket");
+  assert.deepEqual(edge.volumes.find(v => v.source === "core-edge-link"),
+    { type: "volume", source: "core-edge-link", target: "/run/ai-office-edge-link", read_only: true });
+  // No fixed global name: the deployment's own explicit volume, the same variable core's override uses.
+  const volumeName = compose.volumes["core-edge-link"].name;
+  assert.match(volumeName, /^\$\{AI_OFFICE_EDGE_LINK_VOLUME:\?[^}]+\}$/);
+  assert.deepEqual(compose.volumes["core-edge-link"], { external: true, name: volumeName });
+  assert.equal(edge.environment.CONNECTOR_EDGE_CORE_VOLUME, volumeName);
+  assert.doesNotMatch(text, /"ai-office-edge-link"/);
+  assert.ok(!tunnel.volumes.some(v => v.source === "core-edge-link"), "the tunnel never sees core's socket");
   assert.deepEqual(tunnel.profiles, ["tunnel-disabled"]);
   assert.deepEqual(edge.profiles, ["connector-edge"]);
   assert.equal(edge.environment.CONNECTOR_EDGE_ENABLED, "false");

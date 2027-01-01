@@ -51,14 +51,14 @@ test("flag absent: core serves only its link socket; a half-set flag stops core 
       assert.equal(await stat(r.edge.socket).catch(() => null), null, "no edge socket");
     } finally { await core.close(); }
     for (const env of [{ AI_OFFICE_EDGE_LINK_GID: String(EDGE_GID) }, { AI_OFFICE_EDGE_LINK_ENABLED: "1" },
-      { AI_OFFICE_EDGE_LINK_TENANT: "tenant-wiring" }]) {
+      { AI_OFFICE_EDGE_LINK_TENANT: "tenant-wiring" }, { AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d" }]) {
       const outcome = await startCore({ paths: r.paths, Pool, env }).then(async core => { await core.close(); return "started"; }, error => error.code);
       assert.equal(outcome, "E_EDGE_LINK_SETTINGS", JSON.stringify(env));
     }
     // On, but without core's own tenant: refused before anything listens, events or not.
     for (const events of [{}, { AI_OFFICE_EVENTS_ENABLED: "true" }]) {
       await assert.rejects(startCore({ paths: r.paths, Pool, env: { AI_OFFICE_EDGE_LINK_ENABLED: "true",
-        AI_OFFICE_EDGE_LINK_GID: String(EDGE_GID), ...events } }), { code: "E_EDGE_LINK_TENANT" });
+        AI_OFFICE_EDGE_LINK_GID: String(EDGE_GID), AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d", ...events } }), { code: "E_EDGE_LINK_TENANT" });
       assert.equal(await stat(r.paths.socket).catch(() => null), null, "nothing listened");
     }
   } finally { await r.cleanup(); }
@@ -67,7 +67,8 @@ test("flag absent: core serves only its link socket; a half-set flag stops core 
 test("flag on: core also serves the edge socket (0660, edge group), and closes both", { skip: !ROOT && "needs a second group (run as root)" }, async () => {
   const r = await runtime();
   try {
-    const env = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: String(EDGE_GID), AI_OFFICE_EDGE_LINK_TENANT: "tenant-wiring" };
+    const env = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: String(EDGE_GID), AI_OFFICE_EDGE_LINK_TENANT: "tenant-wiring",
+      AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d" };
     const core = await startCore({ paths: r.paths, Pool, env });
     try {
       assert.equal(core.edge.events, false, "no events route without core events");
@@ -93,6 +94,13 @@ test("flag on: core also serves the edge socket (0660, edge group), and closes b
     await refused({ AI_OFFICE_EVENTS_ENABLED: "true", AI_OFFICE_EDGE_LINK_TENANT: "tenant-wiring-other" }, "E_EDGE_LINK_BINDING",
       "events on: core and events agree, but the key is for another tenant");
     assert.equal(await stat(r.paths.socket).catch(() => null), null, "no core link socket left behind");
+    // No explicit deployment volume, or the old fixed name: refused before anything listens.
+    for (const volume of [undefined, "ai-office-edge-link"]) {
+      const bad = { ...env };
+      if (volume === undefined) delete bad.AI_OFFICE_EDGE_LINK_VOLUME; else bad.AI_OFFICE_EDGE_LINK_VOLUME = volume;
+      assert.equal(await startCore({ paths: r.paths, Pool, env: bad }).then(async c => { await c.close(); return "started"; }, e => e.code),
+        "E_EDGE_LINK_VOLUME", String(volume));
+    }
     const again = await startCore({ paths: r.paths, Pool, env });
     await again.close();
   } finally { await r.cleanup(); }

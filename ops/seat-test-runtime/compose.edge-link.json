@@ -4,17 +4,18 @@
       "environment": {
         "AI_OFFICE_EDGE_LINK_ENABLED": "true",
         "AI_OFFICE_EDGE_LINK_GID": "${AI_OFFICE_EDGE_LINK_GID:?set the edge link group ID (not 999, not 0)}",
-        "AI_OFFICE_EDGE_LINK_TENANT": "${AI_OFFICE_EDGE_LINK_TENANT:?set core's tenant (the edge link key's tenant)}"
+        "AI_OFFICE_EDGE_LINK_TENANT": "${AI_OFFICE_EDGE_LINK_TENANT:?set core's tenant (the edge link key's tenant)}",
+        "AI_OFFICE_EDGE_LINK_VOLUME": "${AI_OFFICE_EDGE_LINK_VOLUME:?name this Test deployment's edge link volume (ai-office-edge-link-<unique suffix>)}"
       },
       "volumes": [
-        "ai-office-edge-link:/edge-link",
+        "edge-link:/edge-link",
         "${AI_OFFICE_EDGE_LINK_KEY_DIR:?set core's owner-only edge link key directory}:/secrets/edge-link:ro"
       ]
     }
   },
   "volumes": {
-    "ai-office-edge-link": {
-      "name": "ai-office-edge-link",
+    "edge-link": {
+      "name": "${AI_OFFICE_EDGE_LINK_VOLUME:?name this Test deployment's edge link volume (ai-office-edge-link-<unique suffix>)}",
       "driver": "local",
       "driver_opts": {
         "type": "tmpfs",

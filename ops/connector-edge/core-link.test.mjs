@@ -55,7 +55,7 @@ async function world() {
   await writeFile(join(dirs.control, "run"), "");
   const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(dirs.s, "edge.sock"),
     CONNECTOR_EDGE_CONTROL: dirs.control, CONNECTOR_EDGE_CORE_SOCKET: paths.socket, CONNECTOR_EDGE_CORE_UID: String(IDS.uid),
-    CONNECTOR_EDGE_CORE_GID: String(EDGE_GID), CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "key.json"),
+    CONNECTOR_EDGE_CORE_GID: String(EDGE_GID), CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-test-0a1b2c3d", CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "key.json"),
     CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: DOT_CLIENT, CONNECTOR_EDGE_DOT_REDIRECT_URI: DOT_REDIRECT,
     CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"), CONNECTOR_EDGE_TENANT: BINDING.tenant,
     CONNECTOR_EDGE_OFFICE_ID: BINDING.officeId, CONNECTOR_EDGE_ROOM_ID: BINDING.roomId };

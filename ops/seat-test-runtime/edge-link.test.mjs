@@ -22,7 +22,7 @@ import { DELIVERY_LIMITS } from "../../cloudflare-room/test/contracts/mcp-events
 import { EVENT_LIMITS, GATEWAY_LIMITS, HOST, TENANT, driver, seats, secret, session, sleep }
   from "../../cloudflare-room/test/contracts/mcp-events-integration-world.mjs";
 import { ROOM, setup } from "../../cloudflare-room/test/contracts/room-seat-authority-cases.mjs";
-import { edgeLinkPaths, edgeLinkSettings, startEdgeLink } from "./edge-link.mjs";
+import { edgeLinkPaths, edgeLinkSettings, probeSocket, startEdgeLink } from "./edge-link.mjs";
 
 const ROOT = process.getuid() === 0;
 // As root the edge group is a made-up one and core chowns the socket into it; otherwise the test user's own group
@@ -107,12 +107,13 @@ function raw(w, payload, { identity = w.identity, path = CORE_SEAT_GATE_PATH, ho
 const subscribe = key => ({ name: "office.completion.ready", arguments: {}, delivery: { mode: "webhook", url: CALLBACK, secret: key }, cursor: null });
 
 test("off unless AI_OFFICE_EDGE_LINK_ENABLED is exactly true, with an explicit edge group and core tenant", () => {
-  const on = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532", AI_OFFICE_EDGE_LINK_TENANT: TENANT };
+  const on = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532", AI_OFFICE_EDGE_LINK_TENANT: TENANT,
+    AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d" };
   assert.equal(edgeLinkSettings({}), null);
   assert.equal(edgeLinkSettings({ AI_OFFICE_EVENTS_ENABLED: "true" }), null);
-  assert.deepEqual(edgeLinkSettings(on), { gid: 64532, tenant: TENANT });
+  assert.deepEqual(edgeLinkSettings(on), { gid: 64532, tenant: TENANT, volume: "ai-office-edge-link-test-0a1b2c3d" });
   for (const env of [{ ...on, AI_OFFICE_EDGE_LINK_ENABLED: "1" }, { AI_OFFICE_EDGE_LINK_ENABLED: "TRUE" },
-    { AI_OFFICE_EDGE_LINK_GID: "64532" }, { AI_OFFICE_EDGE_LINK_TENANT: TENANT }]) {
+    { AI_OFFICE_EDGE_LINK_GID: "64532" }, { AI_OFFICE_EDGE_LINK_TENANT: TENANT }, { AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d" }]) {
     assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_SETTINGS" }, JSON.stringify(env));
   }
   for (const gid of [undefined, "0", "-1", "x", "064532", "99999999999"]) {
@@ -122,6 +123,13 @@ test("off unless AI_OFFICE_EDGE_LINK_ENABLED is exactly true, with an explicit e
     const env = { ...on, AI_OFFICE_EDGE_LINK_TENANT: tenant };
     if (tenant === undefined) delete env.AI_OFFICE_EDGE_LINK_TENANT;
     assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_TENANT" }, String(tenant));
+  }
+  // An explicit deployment volume with its own suffix; never the old fixed global name.
+  for (const volume of [undefined, "", "ai-office-edge-link", "ai-office-edge-link-", "ai-office-edge-link-short", "other-0a1b2c3d4e",
+    "ai-office-edge-link-UPPER0a1b", "ai-office-edge-link-" + "a".repeat(60)]) {
+    const env = { ...on, AI_OFFICE_EDGE_LINK_VOLUME: volume };
+    if (volume === undefined) delete env.AI_OFFICE_EDGE_LINK_VOLUME;
+    assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_VOLUME" }, String(volume));
   }
 });
 
@@ -248,6 +256,65 @@ test("a missing socket refuses each call; nothing falls back to anything else", 
 
 const replaceKey = binding => async f => { await rm(f.paths.key); await writeFile(f.paths.key, newEdgeLinkKeyText(binding), { mode: 0o600 }); };
 
+test("a live edge socket is never replaced; a dead one is, a vanished one is fine, a failed probe fails closed", async () => {
+  const w = await world({ events: false });
+  try {
+    const bearer = await seats(w.room);
+    const second = probe => startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths: w.f.paths, linkSocket: w.f.linkSocket,
+      linkSecret: w.f.linkKeyPath, room: ROOM, openStore: w.room.openStore, checkpoint: w.room.checkpoint, killSwitch: () => false,
+      sleep: realSleep, ids: IDS, ...(probe ? { probe } : {}) }).then(async core => { await core.close(); return "started"; }, error => error.code);
+    assert.equal(await second(), "E_SOCKET_IN_USE", "the running core's socket");
+    assert.equal((await w.gate.inspect(bearer.dot)).seat, "dot", "and it still serves");
+    for (const probe of [async () => { throw Object.assign(new Error("x"), { code: "E_SOCKET_PROBE" }); }, async () => "unknown"]) {
+      assert.equal(await second(probe), "E_SOCKET_PROBE", "an unknown probe outcome fails closed");
+      assert.ok((await stat(w.f.paths.socket)).isSocket(), "the socket was left alone");
+    }
+    assert.equal((await w.gate.inspect(bearer.dot)).seat, "dot");
+    // A probe that finds the socket gone: nothing to unlink, core listens.
+    assert.equal(await second(async path => { await rm(path); return "gone"; }), "started");
+  } finally { await w.close(); }
+});
+
+test("a dead socket left by an earlier core is replaced", async () => {
+  const f = await files();
+  const room = await setup(driver);
+  try {
+    // A socket inode nothing listens on: listen, keep a second name, close (which removes the first), move it back.
+    const { createServer: netServer } = await import("node:net");
+    const { link, rename } = await import("node:fs/promises");
+    const old = netServer();
+    await new Promise(resolve => old.listen(f.paths.socket, resolve));
+    await link(f.paths.socket, f.paths.socket + ".kept");
+    await new Promise(resolve => old.close(resolve));
+    await rename(f.paths.socket + ".kept", f.paths.socket);
+    assert.equal(await probeSocket(f.paths.socket), "dead");
+    const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths: f.paths, linkSocket: f.linkSocket,
+      linkSecret: f.linkKeyPath, room: ROOM, openStore: room.openStore, checkpoint: room.checkpoint, killSwitch: () => false,
+      sleep: realSleep, ids: IDS });
+    assert.equal(await probeSocket(f.paths.socket), "live");
+    await core.close();
+    assert.equal(await probeSocket(f.paths.socket), "gone");
+  } finally { await room.cleanup(); await f.cleanup(); }
+});
+
+test("the probe names only ECONNREFUSED dead and ENOENT gone; any other error or no answer fails closed", async () => {
+  const { EventEmitter } = await import("node:events");
+  const fake = (event, code) => () => {
+    const socket = new EventEmitter();
+    socket.destroy = () => {};
+    if (event) setImmediate(() => socket.emit(event, code ? Object.assign(new Error(code), { code }) : undefined));
+    return socket;
+  };
+  assert.equal(await probeSocket("/x", { dial: fake("connect") }), "live");
+  assert.equal(await probeSocket("/x", { dial: fake("error", "ECONNREFUSED") }), "dead");
+  assert.equal(await probeSocket("/x", { dial: fake("error", "ENOENT") }), "gone");
+  for (const code of ["EACCES", "EPERM", "ENOTSOCK", "ECONNRESET", undefined]) {
+    await assert.rejects(probeSocket("/x", { dial: fake("error", code) }), { code: "E_SOCKET_PROBE" }, String(code));
+  }
+  await assert.rejects(probeSocket("/x", { dial: fake(null), timeoutMs: 20 }), { code: "E_SOCKET_PROBE" }, "no answer");
+  await assert.rejects(probeSocket("/x", { dial: () => { throw new Error("x"); } }), { code: "E_SOCKET_PROBE" });
+});
+
 test("core refuses to start on an unsafe directory, group, key, tenant or path", async () => {
   const room = await setup(driver);
   const start = (f, overrides = {}) => startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT }, paths: f.paths, linkSocket: f.linkSocket,
@@ -314,10 +381,13 @@ test("compose: default off; the override gives only core the edge socket volume 
   assert.equal(core.environment.AI_OFFICE_EDGE_LINK_ENABLED, "true");
   assert.match(core.environment.AI_OFFICE_EDGE_LINK_GID, /^\$\{AI_OFFICE_EDGE_LINK_GID:\?/);
   assert.match(core.environment.AI_OFFICE_EDGE_LINK_TENANT, /^\$\{AI_OFFICE_EDGE_LINK_TENANT:\?[^}]*\}$/);
-  assert.deepEqual(core.volumes, ["ai-office-edge-link:/edge-link",
+  assert.deepEqual(core.volumes, ["edge-link:/edge-link",
     "${AI_OFFICE_EDGE_LINK_KEY_DIR:?set core's owner-only edge link key directory}:/secrets/edge-link:ro"]);
-  const volume = override.volumes["ai-office-edge-link"];
-  assert.equal(volume.name, "ai-office-edge-link");
+  const volume = override.volumes["edge-link"];
+  assert.match(volume.name, /^\$\{AI_OFFICE_EDGE_LINK_VOLUME:\?[^}]+\}$/, "no fixed global name");
+  assert.equal(core.environment.AI_OFFICE_EDGE_LINK_VOLUME, volume.name);
+  const edgeCompose = JSON.parse(await readFile(here("../connector-edge/compose.connector-edge.json"), "utf8"));
+  assert.equal(edgeCompose.volumes["core-edge-link"].name, volume.name, "the edge names the same deployment volume");
   assert.deepEqual([volume.driver, volume.driver_opts.type, volume.driver_opts.device], ["local", "tmpfs", "tmpfs"]);
   assert.match(volume.driver_opts.o, /^size=1m,uid=999,gid=\$\{AI_OFFICE_EDGE_LINK_GID:\?[^}]*\},mode=2710$/);
   assert.doesNotMatch(JSON.stringify(override), /"ports"|"expose"|"networks"|"network_mode"|"host"/);

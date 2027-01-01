@@ -67,6 +67,7 @@ The four modules import only Node built-ins. The base image tag is a suggestion 
 
 - `CONNECTOR_EDGE_CORE_SOCKET`, `CONNECTOR_EDGE_CORE_UID`, `CONNECTOR_EDGE_CORE_GID`: core's edge link socket, its owner (999) and the edge link group. Before it listens, the edge checks that this process is in that group and that the socket and its directory have exactly that owner, group and mode; a missing socket refuses the start (`core_socket_missing`) and later fails each call closed.
 - `AI_OFFICE_EDGE_LINK_GID`: the edge link group ID for compose (not 999, not 0), the same value as core's override.
+- `AI_OFFICE_EDGE_LINK_VOLUME`: this Test deployment's edge link volume (`ai-office-edge-link-<unique suffix>`), the same value as core's override; there is no fixed default, and the edge also refuses a missing or malformed `CONNECTOR_EDGE_CORE_VOLUME` (`core_volume`).
 - `CONNECTOR_EDGE_CORE_NETWORK`: the runtime's internal core network name.
 - `CONNECTOR_EDGE_KEY_DIR`: holds `key.json`, the edge's copy of the edge link key from `link-key.mjs` (0600, one link, owned by 65532). It is bound to one tenant and Test room; with the Dot client it must be the Dot room (`service_key_room` otherwise).
 - `CONNECTOR_EDGE_CONTROL_DIR`, `CONNECTOR_EDGE_TUNNEL_DIR`: owner-only directories on the operator host.

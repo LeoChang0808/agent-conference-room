@@ -18,6 +18,7 @@
 // Everything behind it is the core's existing handlers: the P1 "test-seat" gate with the room lock and checkpoint
 // decides every operation (revocation, expiry, epoch), and events keep their transaction recheck.
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { chmod, chown, lstat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createCoreSeatGateHandler, createCoreSeatGateNodeListener, CORE_SEAT_GATE_PATH } from "../../cloudflare-room/src/office-core-seat-gate.mjs";
@@ -30,6 +31,11 @@ import { GATE_LIMITS } from "./layout.mjs";
 export const EDGE_LINK_FLAG = "AI_OFFICE_EDGE_LINK_ENABLED";
 export const EDGE_LINK_GID = "AI_OFFICE_EDGE_LINK_GID";
 export const EDGE_LINK_TENANT = "AI_OFFICE_EDGE_LINK_TENANT";
+export const EDGE_LINK_VOLUME = "AI_OFFICE_EDGE_LINK_VOLUME";
+// The shared socket volume of one Test deployment: an explicit name with its own suffix, never a fixed global name,
+// so two deployments on one host cannot share a socket volume by default. compose.edge-link.json and the edge's
+// compose file both take it from the same variable, and only the intended edge mounts it.
+export const EDGE_LINK_VOLUME_NAME = /^ai-office-edge-link-[a-z0-9][a-z0-9-]{7,47}$/;
 // Values for this Test runtime, not approved production limits; smaller than the gateway's link.
 export const EDGE_LINK_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 8, callTimeoutMs: 10000, clockSkewMs: 5000,
   maxNonces: 4096 });
@@ -54,7 +60,7 @@ export function edgeLinkPaths(root = "/") {
  */
 export function edgeLinkSettings(env = {}) {
   if (env[EDGE_LINK_FLAG] === undefined) {
-    if (env[EDGE_LINK_GID] !== undefined || env[EDGE_LINK_TENANT] !== undefined) throw coded("E_EDGE_LINK_SETTINGS");
+    if ([EDGE_LINK_GID, EDGE_LINK_TENANT, EDGE_LINK_VOLUME].some(name => env[name] !== undefined)) throw coded("E_EDGE_LINK_SETTINGS");
     return null;
   }
   if (env[EDGE_LINK_FLAG] !== "true") throw coded("E_EDGE_LINK_SETTINGS");
@@ -62,7 +68,9 @@ export function edgeLinkSettings(env = {}) {
   if (typeof text !== "string" || !/^[1-9][0-9]{0,9}$/.test(text) || Number(text) > 2147483646) throw coded("E_EDGE_LINK_GID");
   const tenant = env[EDGE_LINK_TENANT];
   if (typeof tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(tenant)) throw coded("E_EDGE_LINK_TENANT");
-  return Object.freeze({ gid: Number(text), tenant });
+  const volume = env[EDGE_LINK_VOLUME];
+  if (typeof volume !== "string" || !EDGE_LINK_VOLUME_NAME.test(volume)) throw coded("E_EDGE_LINK_VOLUME");
+  return Object.freeze({ gid: Number(text), tenant, volume });
 }
 
 /**
@@ -76,13 +84,46 @@ async function checkDirectory(dir, gid, ids) {
     (info.mode & 0o5000) !== 0) throw coded("E_EDGE_LINK_UNSAFE");
 }
 
-/** Listens on the edge socket: a leftover socket of core's is replaced, anything else stops the start; 0660, edge group. */
-export async function listenOnEdgeLink(server, socketPath, gid, ids = processIds()) {
+/**
+ * Probes a socket path: "live" when something accepts, "dead" on ECONNREFUSED, "gone" when it has vanished (ENOENT).
+ * Any other error, or no answer within timeoutMs, is E_SOCKET_PROBE: the caller must not replace the socket.
+ */
+export function probeSocket(socketPath, { timeoutMs = 1000, dial = path => connect(path) } = {}) {
+  return new Promise((resolve, reject) => {
+    let done = false, socket;
+    const finish = (error, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      if (error) reject(error); else resolve(value);
+    };
+    const timer = setTimeout(() => finish(coded("E_SOCKET_PROBE")), timeoutMs);
+    try {
+      socket = dial(socketPath);
+    } catch {
+      return finish(coded("E_SOCKET_PROBE"));
+    }
+    socket.once("connect", () => finish(null, "live"));
+    socket.once("error", error => finish(error?.code === "ECONNREFUSED" ? null : error?.code === "ENOENT" ? null : coded("E_SOCKET_PROBE"),
+      error?.code === "ECONNREFUSED" ? "dead" : "gone"));
+  });
+}
+
+/**
+ * Listens on the edge socket; 0660, edge group. A leftover socket of core's is replaced only when a probe shows it is
+ * dead (ECONNREFUSED) or already gone; a live one is E_SOCKET_IN_USE, a failed probe fails closed, and anything that
+ * is not core's socket is E_SOCKET_PATH_TAKEN.
+ */
+export async function listenOnEdgeLink(server, socketPath, gid, ids = processIds(), { probe = probeSocket } = {}) {
   await checkDirectory(dirname(socketPath), gid, ids);
   const existing = await lstat(socketPath).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
   if (existing) {
     if (!existing.isSocket() || existing.uid !== ids.uid) throw coded("E_SOCKET_PATH_TAKEN");
-    await unlink(socketPath);
+    const state = await probe(socketPath);
+    if (state === "live") throw coded("E_SOCKET_IN_USE");
+    if (state === "dead") await unlink(socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
+    else if (state !== "gone") throw coded("E_SOCKET_PROBE");
   }
   const previous = process.umask(0o117);
   try {
@@ -136,7 +177,7 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
  * when core events run (it must equal settings.tenant), else null.
  */
 export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, eventsTenant = null, openStore,
-  checkpoint, eventsRoute = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds() }) {
+  checkpoint, eventsRoute = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds(), probe = probeSocket }) {
   if (!settings) throw coded("E_EDGE_LINK_OFF");
   if (typeof settings.tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(settings.tenant)) throw coded("E_EDGE_LINK_TENANT");
   if (eventsTenant !== null && eventsTenant !== settings.tenant) throw coded("E_EDGE_LINK_TENANT");
@@ -158,6 +199,6 @@ export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSoc
   const handler = createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createCoreSeatGateNodeListener(handler, { maxBodyBytes: EDGE_LINK_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
-  await listenOnEdgeLink(server, paths.socket, settings.gid, ids);
+  await listenOnEdgeLink(server, paths.socket, settings.gid, ids, { probe });
   return Object.freeze({ socketPath: paths.socket, binding: expected, events: Boolean(eventsRoute), close: () => closeServer(server) });
 }

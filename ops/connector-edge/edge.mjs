@@ -19,6 +19,8 @@
 //   CONNECTOR_EDGE_CORE_SOCKET absolute path of core's edge link socket (package M)
 //   CONNECTOR_EDGE_CORE_UID    the user that owns it (core: 999)
 //   CONNECTOR_EDGE_CORE_GID    its group: the edge link group, which this process must belong to
+//   CONNECTOR_EDGE_CORE_VOLUME this Test deployment's edge link volume name (ai-office-edge-link-<unique suffix>), the
+//                              same value core is given; no fixed default
 //   CONNECTOR_EDGE_SERVICE_KEY absolute path of the edge's copy of the edge link key (owner-only 0600), bound to the
 //                              Test room; with the Dot client it must be the Dot room below
 //   (CONNECTOR_EDGE_CORE_URL is refused: there is no TCP path to core)
@@ -61,7 +63,8 @@ export const BEARER_PATTERN = /^aot_[A-Za-z0-9_-]{43}$/;
 const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const CLIENT_ID = /^[A-Za-z0-9._-]{8,64}$/;
 const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTOR_EDGE_SOCKET", "CONNECTOR_EDGE_CONTROL",
-  "CONNECTOR_EDGE_CORE_SOCKET", "CONNECTOR_EDGE_CORE_UID", "CONNECTOR_EDGE_CORE_GID", "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
+  "CONNECTOR_EDGE_CORE_SOCKET", "CONNECTOR_EDGE_CORE_UID", "CONNECTOR_EDGE_CORE_GID", "CONNECTOR_EDGE_CORE_VOLUME",
+  "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
   "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
@@ -96,6 +99,7 @@ export function loadEdgeConfig(env) {
     return Number(env[name]);
   });
   if (ids[1] === 0) throw usage("core_gid");
+  if (!/^ai-office-edge-link-[a-z0-9][a-z0-9-]{7,47}$/.test(env.CONNECTOR_EDGE_CORE_VOLUME ?? "")) throw usage("core_volume");
   const { oauth, dot } = oauthSettings(env);
   // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
