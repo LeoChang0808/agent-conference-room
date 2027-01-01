@@ -1,0 +1,265 @@
+// N7 draft, default off: the shared meeting thread of the three seats, tied to one owner task request, in one
+// real-seat Test room. Design: /mnt/project-files/tri-agent/n7-meeting-core-design.md.
+//
+// The three seats (Dot, Claude Duet, Grok Bot) discuss and divide the work together before any execution assignment,
+// with the legacy meeting's phases (core.mjs): proposal -> review -> revision, each seat exactly once per phase, the
+// phase advancing only when all three have submitted, and no seat seeing any current-round answer. Dot chairs: Dot
+// opens the thread and takes the decision, which must cite contributions of all three seats. A decided plan gives each
+// workstream an owner and an independent verifier; Dot may hold at most one workstream, always delegated to Codex
+// (implementation under Dot, not a fourth seat) and verified by Claude or Grok, never by Dot.
+//
+// Storage-neutral: everything runs in one call of runInRoom(work), which must give work({ get, put, inspect,
+// requestOpen }) inside one room-locked transaction that rolls back when work throws. inspect(bearer) is the P1
+// real-seat gate's own judgement (revocation, expiry, epoch, grant, checkpoint) at that moment; the seat of every
+// write comes only from it. Nothing here creates a task, grant, seat or provider call.
+
+export const MEETING_SEATS = Object.freeze(["dot", "claude", "grok"]);
+export const MEETING_PHASES = Object.freeze(["proposal", "review", "revision"]);
+export const MEETING_STATES = Object.freeze([...MEETING_PHASES, "awaiting_decision", "decided"]);
+export const MEETING_LIMITS = Object.freeze({ maxThreads: 20, agenda: 2000, text: 4000, evidence: 2000, uncertainty: 1000,
+  review: 2000, unresolved: 500, unresolvedItems: 8, summary: 4000, title: 200, acceptanceText: 400, acceptanceItems: 8,
+  workstreams: 6, evidenceItems: 9, log: 200 });
+const SCHEMA = "ai-office.meeting-thread.v1";
+const INDEX = "meeting-thread-index";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const TEST_OFFICE = /^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$/;
+const TEST_ROOM = /^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$/;
+// Credential material is refused before anything is stored (not a privacy classifier).
+const MATERIAL = /(?:\baot_[A-Za-z0-9_-]{20,}|\bBearer\s+[A-Za-z0-9._~+/-]{16,}|\b(?:sk-|xai-|gh[pousr]_)[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+const LEADS = ["claude", "grok"];
+
+export class MeetingError extends Error {
+  constructor(code, status) { super(code); this.code = code; this.status = status; }
+}
+const fail = (code, status) => { throw new MeetingError(code, status); };
+const invalid = () => fail("E_INVALID_REQUEST", 400);
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const text = (value, max, min = 1) => typeof value === "string" && value.length >= min && value.length <= max && value.trim() === value &&
+  !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value);
+const record = requestId => "meeting-thread:" + requestId;
+/** A plain JSON copy, so no getter, proxy or prototype of the caller's object runs later. */
+function plain(value) {
+  let copy;
+  try { copy = JSON.parse(JSON.stringify(value)); } catch { invalid(); }
+  return copy;
+}
+function noMaterial(value) {
+  if (MATERIAL.test(JSON.stringify(value))) fail("E_CREDENTIAL_CONTENT", 400);
+}
+
+/** The content of one contribution, by phase; `seat` is the contributor (from inspect). Throws E_INVALID_REQUEST. */
+function contentFor(phase, seat, content, limits) {
+  if (phase === "proposal") {
+    if (!exact(content, ["text", "evidence", "uncertainty"]) || !text(content.text, limits.text) || !text(content.evidence, limits.evidence) ||
+      !text(content.uncertainty, limits.uncertainty)) invalid();
+    return { text: content.text, evidence: content.evidence, uncertainty: content.uncertainty };
+  }
+  if (phase === "review") {
+    const others = MEETING_SEATS.filter(other => other !== seat);
+    if (!exact(content, ["reviews"]) || !Array.isArray(content.reviews) || content.reviews.length !== 2 ||
+      !content.reviews.every(item => exact(item, ["of", "text"]) && others.includes(item.of) && text(item.text, limits.review)) ||
+      new Set(content.reviews.map(item => item.of)).size !== 2) invalid();
+    return { reviews: others.map(of => ({ of, text: content.reviews.find(item => item.of === of).text })) };
+  }
+  if (!exact(content, ["text", "unresolved"]) || !text(content.text, limits.text) || !Array.isArray(content.unresolved) ||
+    content.unresolved.length > limits.unresolvedItems || !content.unresolved.every(item => text(item, limits.unresolved))) invalid();
+  return { text: content.text, unresolved: [...content.unresolved] };
+}
+
+/** The decision's plan, checked against the chair's limits. Throws E_INVALID_REQUEST, E_EVIDENCE or E_PLAN. */
+function planFor(input, thread, limits) {
+  if (!exact(input, ["requestId", "summary", "evidence", "workstreams"]) || !text(input.summary, limits.summary) ||
+    !Array.isArray(input.evidence) || input.evidence.length < 3 || input.evidence.length > limits.evidenceItems ||
+    !Array.isArray(input.workstreams) || input.workstreams.length < 1 || input.workstreams.length > limits.workstreams) invalid();
+  for (const item of input.evidence) {
+    if (!exact(item, ["seat", "phase"]) || !MEETING_SEATS.includes(item.seat) || !MEETING_PHASES.includes(item.phase)) invalid();
+  }
+  if (new Set(input.evidence.map(item => item.phase + ":" + item.seat)).size !== input.evidence.length) invalid();
+  // Evidence from all three seats, each a contribution that is actually stored.
+  if (!input.evidence.every(item => thread.contributions[item.phase][item.seat]) ||
+    !MEETING_SEATS.every(seat => input.evidence.some(item => item.seat === seat))) fail("E_EVIDENCE", 400);
+  const workstreams = input.workstreams.map(item => {
+    const keys = Object.hasOwn(item ?? {}, "delegate") ? ["id", "owner", "title", "acceptance", "verifier", "delegate"]
+      : ["id", "owner", "title", "acceptance", "verifier"];
+    if (!exact(item, keys) || typeof item.id !== "string" || !ID.test(item.id) || !MEETING_SEATS.includes(item.owner) ||
+      !MEETING_SEATS.includes(item.verifier) || !text(item.title, limits.title) || !Array.isArray(item.acceptance) ||
+      item.acceptance.length < 1 || item.acceptance.length > limits.acceptanceItems ||
+      !item.acceptance.every(check => exact(check, ["id", "check", "evidence"]) && typeof check.id === "string" && ID.test(check.id) &&
+        text(check.check, limits.acceptanceText) && text(check.evidence, limits.acceptanceText)) ||
+      new Set(item.acceptance.map(check => check.id)).size !== item.acceptance.length ||
+      (Object.hasOwn(item, "delegate") && item.delegate !== "codex")) invalid();
+    return { id: item.id, owner: item.owner, title: item.title, acceptance: item.acceptance.map(check => ({ ...check })),
+      verifier: item.verifier, ...(item.delegate ? { delegate: "codex" } : {}) };
+  });
+  if (new Set(workstreams.map(item => item.id)).size !== workstreams.length) invalid();
+  const dots = workstreams.filter(item => item.owner === "dot");
+  // Dot chairs and may hand implementation to Codex, but is not an unrestricted assignee. No workstream is verified by
+  // its owner, so Dot's (Codex's) workstream is always verified by Claude or Grok, never by Dot.
+  if (!workstreams.some(item => LEADS.includes(item.owner)) || dots.length > 1 ||
+    workstreams.some(item => item.verifier === item.owner) ||
+    workstreams.some(item => (item.owner === "dot") !== (item.delegate === "codex"))) fail("E_PLAN", 400);
+  return { summary: input.summary, evidence: input.evidence.map(item => ({ seat: item.seat, phase: item.phase })), workstreams };
+}
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Checks a stored thread in full; anything else fails closed. */
+export function readMeetingThread(value, scope) {
+  const bad = () => fail("E_UNEXPECTED_STATE", 500);
+  const keys = ["schema", "environment", "officeId", "roomId", "requestId", "agenda", "chair", "phase", "contributions", "decision",
+    "openedAt", "version", "log"];
+  if (!exact(value, keys) || value.schema !== SCHEMA || value.environment !== scope.environment || value.officeId !== scope.officeId ||
+    value.roomId !== scope.roomId || typeof value.requestId !== "string" || !UUID.test(value.requestId) || typeof value.agenda !== "string" ||
+    value.chair !== "dot" || !MEETING_STATES.includes(value.phase) || !Number.isSafeInteger(value.openedAt) ||
+    !Number.isSafeInteger(value.version) || value.version < 1 || !Array.isArray(value.log) || !exact(value.contributions, MEETING_PHASES)) bad();
+  // The phases fill in order: every earlier phase is complete, nothing after the current phase exists.
+  const current = MEETING_PHASES.indexOf(value.phase);
+  MEETING_PHASES.forEach((phase, index) => {
+    const entries = value.contributions[phase];
+    if (!object(entries) || !Object.keys(entries).every(seat => MEETING_SEATS.includes(seat) &&
+      exact(entries[seat], ["seat", "at", "content"]) && entries[seat].seat === seat && Number.isSafeInteger(entries[seat].at) &&
+      object(entries[seat].content))) bad();
+    const count = Object.keys(entries).length;
+    const done = current === -1 || index < current;
+    if (done ? count !== 3 : index === current ? count >= 3 : count !== 0) bad();
+  });
+  if ((value.phase === "decided") !== (value.decision !== null)) bad();
+  if (value.decision !== null && !exact(value.decision, ["summary", "evidence", "workstreams", "unresolved", "decidedBy", "decidedAt"])) bad();
+  return value;
+}
+
+/**
+ * The meeting threads of one real-seat Test room. Each method takes the caller's seat bearer and one input object,
+ * and runs in one call of runInRoom. Off unless enabled is exactly true.
+ */
+export function createRoomMeetingThreads({ runInRoom, environment, officeId, roomId, now, enabled = false, limits = MEETING_LIMITS } = {}) {
+  if (typeof runInRoom !== "function" || environment !== "test" || typeof officeId !== "string" || !TEST_OFFICE.test(officeId) ||
+    typeof roomId !== "string" || !TEST_ROOM.test(roomId) || typeof now !== "function" || !object(limits) ||
+    !Object.keys(MEETING_LIMITS).every(key => Number.isSafeInteger(limits[key]) && limits[key] >= 1 && limits[key] <= MEETING_LIMITS[key])) {
+    throw new TypeError("An explicit real-seat Test room, its transaction, a clock and bounded limits are required");
+  }
+  limits = Object.freeze({ ...limits });
+  const scope = Object.freeze({ environment, officeId, roomId });
+
+  /** Inside the transaction: the caller's seat and scope, judged by the gate now. Dot only when `chair`. */
+  async function who(tx, bearer, scopeName, chair) {
+    const seen = await tx.inspect(bearer);
+    if (!MEETING_SEATS.includes(seen?.seat) || !Array.isArray(seen.scopes) || !seen.scopes.includes(scopeName)) fail("E_FORBIDDEN", 403);
+    if (chair && seen.seat !== "dot") fail("E_FORBIDDEN", 403);
+    return seen.seat;
+  }
+  async function load(tx, requestId) {
+    const stored = await tx.get(record(requestId));
+    if (stored === undefined) fail("E_UNKNOWN_MEETING", 404);
+    return readMeetingThread(plain(stored), scope);
+  }
+  function write(tx, thread, seat, action, at) {
+    if (thread.log.length >= limits.log) fail("E_MEETING_LIMIT", 429);
+    thread.log.push({ seq: thread.log.length + 1, at, seat, action, phase: thread.phase });
+    thread.version += 1;
+    return tx.put(record(thread.requestId), thread);
+  }
+  function run(work) {
+    if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
+    return runInRoom(work);
+  }
+  /** What a seat may see: completed phases in full; for the current phase, only who has submitted. */
+  function view(thread) {
+    const current = MEETING_PHASES.indexOf(thread.phase);
+    const visible = current === -1 ? MEETING_PHASES : MEETING_PHASES.slice(0, current);
+    return { requestId: thread.requestId, agenda: thread.agenda, chair: thread.chair, phase: thread.phase, version: thread.version,
+      contributions: Object.fromEntries(visible.map(phase => [phase, structuredClone(thread.contributions[phase])])),
+      submitted: current === -1 ? [] : MEETING_SEATS.filter(seat => thread.contributions[thread.phase][seat]),
+      decision: structuredClone(thread.decision) };
+  }
+
+  async function open(bearer, input) {
+    input = plain(input);
+    if (!exact(input, ["requestId", "agenda"]) || typeof input.requestId !== "string" || !UUID.test(input.requestId) ||
+      !text(input.agenda, limits.agenda)) invalid();
+    noMaterial(input);
+    return run(async tx => {
+      await who(tx, bearer, "office.task:write", true);
+      const stored = await tx.get(record(input.requestId));
+      if (stored !== undefined) {
+        const thread = readMeetingThread(plain(stored), scope);
+        if (thread.agenda !== input.agenda) fail("E_MEETING_EXISTS", 409);
+        return { ...view(thread), replayed: true };
+      }
+      if ((await tx.requestOpen(input.requestId)) !== true) fail("E_UNKNOWN_REQUEST", 404);
+      const index = (await tx.get(INDEX)) ?? [];
+      if (!Array.isArray(index) || !index.every(id => typeof id === "string" && UUID.test(id)) || index.includes(input.requestId)) {
+        fail("E_UNEXPECTED_STATE", 500);
+      }
+      if (index.length >= limits.maxThreads) fail("E_MEETING_LIMIT", 429);
+      const at = now();
+      const thread = { schema: SCHEMA, ...scope, requestId: input.requestId, agenda: input.agenda, chair: "dot", phase: "proposal",
+        contributions: Object.fromEntries(MEETING_PHASES.map(phase => [phase, {}])), decision: null, openedAt: at, version: 0, log: [] };
+      await tx.put(INDEX, [...index, input.requestId]);
+      await write(tx, thread, "dot", "opened", at);
+      return { ...view(thread), replayed: false };
+    });
+  }
+
+  async function read(bearer, input) {
+    input = plain(input);
+    if (!exact(input, ["requestId"]) || typeof input.requestId !== "string" || !UUID.test(input.requestId)) invalid();
+    return run(async tx => {
+      await who(tx, bearer, "office.task:read", false);
+      return view(await load(tx, input.requestId));
+    });
+  }
+
+  async function contribute(bearer, input) {
+    input = plain(input);
+    if (!exact(input, ["requestId", "phase", "content"]) || typeof input.requestId !== "string" || !UUID.test(input.requestId) ||
+      !MEETING_PHASES.includes(input.phase) || !object(input.content)) invalid();
+    noMaterial(input);
+    return run(async tx => {
+      const seat = await who(tx, bearer, "office.task:write", false);
+      const thread = await load(tx, input.requestId);
+      const content = contentFor(input.phase, seat, input.content, limits);
+      const mine = thread.contributions[input.phase][seat];
+      if (mine) {
+        if (!same(mine.content, content)) fail("E_ALREADY_SUBMITTED", 409);
+        return { phase: thread.phase, version: thread.version, replayed: true };
+      }
+      if (thread.phase !== input.phase) fail("E_WRONG_PHASE", 409);
+      const at = now();
+      thread.contributions[input.phase][seat] = { seat, at, content };
+      if (MEETING_SEATS.every(each => thread.contributions[input.phase][each])) {
+        thread.phase = MEETING_STATES[MEETING_STATES.indexOf(input.phase) + 1];
+      }
+      await write(tx, thread, seat, "contributed:" + input.phase, at);
+      return { phase: thread.phase, version: thread.version, replayed: false };
+    });
+  }
+
+  async function decide(bearer, input) {
+    input = plain(input);
+    if (!object(input) || typeof input.requestId !== "string" || !UUID.test(input.requestId)) invalid();
+    noMaterial(input);
+    return run(async tx => {
+      await who(tx, bearer, "office.task:write", true);
+      const thread = await load(tx, input.requestId);
+      if (thread.phase !== "awaiting_decision" && thread.phase !== "decided") fail("E_WRONG_PHASE", 409);
+      const plan = planFor(input, thread, limits);
+      if (thread.phase === "decided") {
+        const { unresolved, decidedBy, decidedAt, ...earlier } = thread.decision;
+        if (!same(earlier, plan)) fail("E_DECISION_CONFLICT", 409);
+        return { decision: structuredClone(thread.decision), version: thread.version, replayed: true };
+      }
+      const at = now();
+      // Every seat's unresolved disagreements stay with the decision; none is dropped.
+      const unresolved = MEETING_SEATS.map(seat => ({ seat, items: [...thread.contributions.revision[seat].content.unresolved] }));
+      thread.decision = { ...plan, unresolved, decidedBy: "dot", decidedAt: at };
+      thread.phase = "decided";
+      await write(tx, thread, "dot", "decided", at);
+      return { decision: structuredClone(thread.decision), version: thread.version, replayed: false };
+    });
+  }
+
+  return Object.freeze({ scope, open, read, contribute, decide });
+}
