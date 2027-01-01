@@ -161,6 +161,7 @@ const copy = {
     acceptPassed:"已通過 Dot 核對", acceptOutside:"狀態為已核對，但核對事件不在目前讀取的事件內", acceptNot:"尚未通過驗收",
     noLastEvent:"不在目前讀取的事件內",
     meetingShow:"顯示討論狀態", meetingNone:"這個需求沒有已記錄的討論。", meetingUnknown:"目前無法讀取這個需求的討論狀態，不代表沒有討論。",
+    meetingRetry:"再讀一次討論狀態",
     "summary.closed":"整體：所有任務已結案", "summary.checked":"整體：所有任務已核對", "summary.waiting":"整體：有任務等待 Dot 核對",
     "summary.cancelled":"整體：有任務已取消，請看各任務", "summary.progress":"整體：進行中", "summary.unknown":"整體：部分任務狀態未知",
     "state.assigned":"已指派", "state.acknowledged":"已確認", "state.in_progress":"進行中", "state.blocked":"受阻", "state.reported":"已回報，待核對",
@@ -210,6 +211,7 @@ const copy = {
     noLastEvent:"Not among the events read",
     meetingShow:"Show discussion status", meetingNone:"No discussion is recorded for this request.",
     meetingUnknown:"This request's discussion status can't be read right now; that doesn't mean there is none.",
+    meetingRetry:"Read discussion status again",
     "summary.closed":"Overall: every task is closed", "summary.checked":"Overall: every task has been checked", "summary.waiting":"Overall: a task is waiting for Dot's check",
     "summary.cancelled":"Overall: a task was cancelled; see each task", "summary.progress":"Overall: in progress", "summary.unknown":"Overall: some task states are unknown",
     "state.assigned":"Assigned", "state.acknowledged":"Acknowledged", "state.in_progress":"In progress", "state.blocked":"Blocked", "state.reported":"Reported, awaiting check",
@@ -267,6 +269,8 @@ function render() {
 async function refresh() {
   state = "loading";
   room = undefined;
+  // Identity is being checked again: discard data and fence in-flight reads before rendering.
+  ++taskReadSeq; taskRequests = undefined; taskBoard = undefined; clearMeetings();
   render();
   try {
     const response = await fetch("/api/workspace");
@@ -505,39 +509,81 @@ let taskIntent, taskNotice = "", taskBusy = false, taskRequests, taskBoard;
 // it shows is only what the server returned, and nothing here acts on it.
 const meetingPanel = Boolean($("meeting-status-on"));
 const MEETING_REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Each selected request (one the owner pressed) keeps its own read. Every read carries a number and only the newest read
+// for that request may land, so a slower older answer never covers a newer one. Unknown is never kept: it offers a
+// retry, and #task-reload reads every selected request again. A read that doesn't answer in time becomes unknown.
 const meetings = new Map();
+const MEETING_TIMEOUT_MS = 15000;
+let meetingSeq = 0, taskReadSeq = 0;
+function clearMeetings() {
+  for (const entry of meetings.values()) entry.abort?.();
+  meetings.clear();
+}
+function meetingButton(requestId, key) {
+  const button = node("button", label(key), "secondary");
+  button.type = "button";
+  button.addEventListener("click", () => loadMeeting(requestId));
+  return button;
+}
 function meetingBlock(requestId) {
   const box = node("div", undefined, "task-meeting");
   const entry = meetings.get(requestId);
   const view = globalThis.officeMeetingView;
-  if (!entry) {
-    const button = node("button", label("meetingShow"), "secondary");
-    button.type = "button";
-    button.addEventListener("click", () => loadMeeting(requestId));
-    box.append(button);
-  } else if (entry.state === "loading") box.append(node("small", label("working")));
-  else if (entry.state === "none") box.append(node("small", label("meetingNone")));
+  const readAt = () => entry.checkedAt && at(entry.checkedAt) ? [node("small", label("taskReadAt") + " " + at(entry.checkedAt))] : [];
+  if (!entry) box.append(meetingButton(requestId, "meetingShow"));
+  else if (entry.state === "loading") box.append(node("small", label("working")));
+  else if (entry.state === "none") box.append(node("small", label("meetingNone")), ...readAt());
   else if (entry.state === "shown" && view) {
     const cut = taskBoard?.board.truncated;
     const board = taskBoard ? { tasks: taskBoard.board.tasks, events: taskBoard.board.events,
       ...(cut && typeof cut === "object" ? { truncated: { tasks: cut.tasks === true, events: cut.events === true } } : {}) } : null;
     view.renderMeeting(document, box, view.presentMeeting(entry.meeting, { locale: language === "en" ? "en" : "zh-TW", board }));
-  } else box.append(node("small", label("meetingUnknown")));
+    box.append(...readAt());
+  } else box.append(node("small", label("meetingUnknown")), meetingButton(requestId, "meetingRetry"));
   return box;
 }
+// Starts a new read for one request and returns when it has landed or been superseded. Only the read whose number is
+// still the request's current one may write; an older read is aborted where the page can, and ignored either way.
+function readMeeting(requestId) {
+  if (!MEETING_REQUEST.test(requestId)) return Promise.resolve();
+  meetings.get(requestId)?.abort?.();
+  const token = ++meetingSeq;
+  const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+  meetings.set(requestId, { state: "loading", token, abort: () => controller?.abort() });
+  return (async () => {
+    let next = { state: "unknown" }, timer;
+    const expired = new Promise(resolve => {
+      if (typeof setTimeout === "function") timer = setTimeout(() => { controller?.abort(); resolve(null); }, MEETING_TIMEOUT_MS);
+    });
+    try {
+      const response = await Promise.race([fetch("/api/task-requests/" + requestId + "/meeting", { credentials:"same-origin",
+        headers:{ "Accept":"application/json" }, ...(controller ? { signal: controller.signal } : {}) }), expired]);
+      const body = response?.status === 200 ? await Promise.race([response.json(), expired]) : null;
+      const checkedAt = typeof body?.checkedAt === "string" ? body.checkedAt : undefined;
+      if (body?.available === true && body.meeting === null) next = { state: "none", checkedAt };
+      else if (body?.available === true && body.meeting !== null && typeof body.meeting === "object" && body.meeting.requestId === requestId) {
+        next = { state: "shown", meeting: body.meeting, checkedAt };
+      }
+    } catch { next = { state: "unknown" }; }
+    finally { if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer); }
+    if (state === "workspace" && meetings.get(requestId)?.token === token) meetings.set(requestId, { ...next, token });
+  })();
+}
 async function loadMeeting(requestId) {
-  if (!MEETING_REQUEST.test(requestId)) return;
-  meetings.set(requestId, { state: "loading" });
+  const read = readMeeting(requestId);
   render();
-  let next = { state: "unknown" };
-  try {
-    const response = await fetch("/api/task-requests/" + requestId + "/meeting", { credentials:"same-origin", headers:{ "Accept":"application/json" } });
-    const body = response.status === 200 ? await response.json() : null;
-    if (body?.available === true && body.meeting === null) next = { state: "none" };
-    else if (body?.available === true && body.meeting !== null && typeof body.meeting === "object") next = { state: "shown", meeting: body.meeting };
-  } catch { next = { state: "unknown" }; }
-  if (state === "workspace") meetings.set(requestId, next);
+  await read;
   render();
+}
+// #task-reload: read the selected requests again beside the list and the board; a request no longer listed is dropped.
+function reloadMeetings() {
+  if (!meetingPanel) return;
+  for (const requestId of [...meetings.keys()]) void readMeeting(requestId).then(render);
+}
+function dropUnlistedMeetings() {
+  if (!taskRequests) { clearMeetings(); return; }
+  const listed = new Set(taskRequests.requests.map(request => request.requestId));
+  for (const [requestId, entry] of [...meetings]) if (!listed.has(requestId)) { entry.abort?.(); meetings.delete(requestId); }
 }
 const label = key => copy[language][key] ?? "";
 const at = value => {
@@ -604,7 +650,8 @@ function summary(states) {
 
 async function loadTasks() {
   if (!taskPanel) return;
-  if (state !== "workspace") { taskRequests = undefined; taskBoard = undefined; meetings.clear(); return; }
+  const token = ++taskReadSeq;
+  if (state !== "workspace") { taskRequests = undefined; taskBoard = undefined; clearMeetings(); return; }
   const read = async (path, check) => {
     try {
       const response = await fetch(path, { credentials:"same-origin", headers:{ "Accept":"application/json" } });
@@ -613,11 +660,14 @@ async function loadTasks() {
       return check(body) ? body : null;
     } catch { return null; }
   };
-  [taskRequests, taskBoard] = await Promise.all([
+  const [requests, board] = await Promise.all([
     read("/api/task-requests", body => body?.available === true && Array.isArray(body.requests) && body.requests.every(validRequestRow)),
     read("/test-seat/board", body => body?.available === true && body.board?.namespace === "test-seat" &&
       Array.isArray(body.board.tasks) && Array.isArray(body.board.events)),
   ]);
+  if (state !== "workspace" || token !== taskReadSeq) return;
+  taskRequests = requests; taskBoard = board;
+  dropUnlistedMeetings();
 }
 
 function renderTasks() {
@@ -722,7 +772,9 @@ $("task-form")?.addEventListener("submit", event => {
 });
 $("task-reload")?.addEventListener("click", () => {
   if (taskBusy) return;
-  taskBusy = true; taskNotice = ""; render();
+  taskBusy = true; taskNotice = "";
+  reloadMeetings();
+  render();
   void loadTasks().finally(() => { taskBusy = false; render(); });
 });
 void refresh();
