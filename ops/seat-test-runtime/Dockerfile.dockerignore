@@ -73,6 +73,7 @@
 !ops/seat-test-runtime/account.mjs
 !ops/seat-test-runtime/copy-data.mjs
 !ops/seat-test-runtime/db-roles.mjs
+!ops/seat-test-runtime/edge-link-meeting.mjs
 !ops/seat-test-runtime/edge-link.mjs
 !ops/seat-test-runtime/events.mjs
 !ops/seat-test-runtime/files.mjs

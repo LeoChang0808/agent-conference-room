@@ -42,6 +42,8 @@ assert.deepEqual(deps, [
   "office-edge-link-key.mjs",
   "office-mcp-events-core-client.mjs",
   "office-mcp-events-core.mjs",
+  "office-meeting-link-client.mjs",
+  "office-meeting-link.mjs",
   "office-meeting-mcp.mjs",
   "office-mcp-gateway.mjs",
   "office-room-meeting-thread.mjs",

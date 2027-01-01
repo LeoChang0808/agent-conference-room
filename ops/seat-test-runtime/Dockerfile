@@ -88,6 +88,7 @@ COPY ops/seat-test-runtime/account-preview.mjs ops/seat-test-runtime/account-pre
 COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
 COPY ops/seat-test-runtime/db-roles.mjs ops/seat-test-runtime/db-roles.mjs
+COPY ops/seat-test-runtime/edge-link-meeting.mjs ops/seat-test-runtime/edge-link-meeting.mjs
 COPY ops/seat-test-runtime/edge-link.mjs ops/seat-test-runtime/edge-link.mjs
 COPY ops/seat-test-runtime/events.mjs ops/seat-test-runtime/events.mjs
 COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
