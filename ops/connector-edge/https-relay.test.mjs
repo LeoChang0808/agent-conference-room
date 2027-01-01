@@ -1,0 +1,294 @@
+// A-ext prototype tests, offline: a throwaway local CA and server certificate made here with openssl (fictional names,
+// deleted afterwards), the relay on loopback and on a Unix socket, and a stand-in edge on a Unix socket that records what
+// reaches it. No network beyond loopback, no provider, no real credential.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createConnectorEdge } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
+import { EDGE_GATEWAY_LIMITS, EDGE_LISTENER_LIMITS } from "./edge.mjs";
+import { createRelayHandler, loadRelayConfig, parseListen, readTlsFiles, RELAY_LIMITS, startRelay } from "./https-relay.mjs";
+
+const HOST = "office-test.example.invalid";
+const BEARER = "aot_" + "a".repeat(43);
+
+async function pki(dir) {
+  const run = args => execFileSync("openssl", args, { cwd: dir, stdio: "ignore" });
+  run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "1",
+    "-subj", "/CN=Fictional Test Relay CA"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "relay.key", "-out", "relay.csr",
+    "-subj", "/CN=" + HOST]);
+  await writeFile(join(dir, "ext.cnf"), `subjectAltName=DNS:${HOST}\n`);
+  run(["x509", "-req", "-in", "relay.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "relay.pem", "-days", "1",
+    "-extfile", "ext.cnf"]);
+  await chmod(join(dir, "relay.key"), 0o600);
+  await chmod(join(dir, "relay.pem"), 0o644);
+  // The tunnel's side: a separate private client CA and one client certificate, plus a stranger's CA and certificate.
+  for (const name of ["tunnel", "stranger"]) {
+    run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${name}-ca.key`, "-out", `${name}-ca.pem`,
+      "-days", "1", "-subj", `/CN=Fictional ${name} CA`]);
+    run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`,
+      "-subj", `/CN=fictional-${name}`]);
+    run(["x509", "-req", "-in", `${name}.csr`, "-CA", `${name}-ca.pem`, "-CAkey", `${name}-ca.key`, "-CAcreateserial", "-out", `${name}.pem`,
+      "-days", "1"]);
+  }
+  await chmod(join(dir, "tunnel-ca.pem"), 0o644);
+  const file = name => readFile(join(dir, name));
+  return { ca: await file("ca.pem"), certPath: join(dir, "relay.pem"), keyPath: join(dir, "relay.key"), clientCaPath: join(dir, "tunnel-ca.pem"),
+    tunnel: { cert: await file("tunnel.pem"), key: await file("tunnel.key") }, stranger: { cert: await file("stranger.pem"), key: await file("stranger.key") } };
+}
+
+/** A stand-in for the connector edge: records each request and answers as told. */
+async function fakeEdge(dir) {
+  const seen = [];
+  const behaviour = { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s-1", "set-cookie": "x=1",
+    "x-powered-by": "edge", "access-control-allow-origin": "*" }, body: '{"ok":true}', delay: 0 };
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      seen.push({ method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+      setTimeout(() => { res.writeHead(behaviour.status, behaviour.headers); res.end(behaviour.body); }, behaviour.delay);
+    });
+  });
+  const socketPath = join(dir, "edge.sock");
+  await new Promise(ok => server.listen(socketPath, ok));
+  return { seen, behaviour, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
+}
+
+/** The real connector edge and MCP gateway on a Unix socket, over a stand-in seat gate (one fictional Claude bearer). */
+async function realEdge(dir) {
+  const denied = () => Object.assign(new Error("denied"), { code: "E_UNAUTHENTICATED", status: 401 });
+  const scopes = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
+  const gate = { inspect: async bearer => { if (bearer !== BEARER) throw denied(); return { seat: "claude", scopes: [...scopes] }; } };
+  for (const op of ["write", "readTask", "readEvent", "readInbox", "ackInbox"]) gate[op] = async () => ({ op });
+  const sleep = (ms, signal) => new Promise(ok => { const t = setTimeout(ok, ms); signal?.addEventListener("abort", () => { clearTimeout(t); ok(); }); });
+  const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate, allowedHost: HOST, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/,
+    limits: EDGE_GATEWAY_LIMITS, now: Date.now, sleep });
+  const edge = createConnectorEdge({ enabled: true, killSwitch: () => false, publicHost: HOST, gateway, now: Date.now, sleep });
+  const server = createServer(createGatewayNodeListener(edge, EDGE_LISTENER_LIMITS));
+  const socketPath = join(dir, "edge.sock");
+  await new Promise(ok => server.listen(socketPath, ok));
+  return { seen: [], behaviour: {}, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
+}
+
+async function world({ oauth = false, unix = false, real = false, mutual = false } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "relay-"));
+  const tls = await pki(dir);
+  const edgeDir = join(dir, "edge"), control = join(dir, "control"), listenDir = join(dir, "relay");
+  for (const d of [edgeDir, control, listenDir]) await mkdir(d, { mode: 0o700 });
+  await chmod(listenDir, 0o700);
+  await writeFile(join(control, "run"), "");
+  const edge = real ? await realEdge(edgeDir) : await fakeEdge(edgeDir);
+  const env = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: unix ? join(listenDir, "relay.sock") : "127.0.0.1:0",
+    CONNECTOR_RELAY_TLS_CERT: tls.certPath, CONNECTOR_RELAY_TLS_KEY: tls.keyPath, CONNECTOR_RELAY_EDGE_SOCKET: edge.socketPath,
+    CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: control, ...(oauth ? { CONNECTOR_RELAY_OAUTH: "true" } : {}),
+    ...(mutual ? { CONNECTOR_RELAY_CLIENT_CA: tls.clientCaPath } : {}) };
+  // Port 0 is refused by the config (1024-65535); the tests bind an ephemeral loopback port through the same code path.
+  const config = unix ? loadRelayConfig(env) : { ...loadRelayConfig({ ...env, CONNECTOR_RELAY_LISTEN: "127.0.0.1:1024" }),
+    listen: { host: "127.0.0.1", port: 0 } };
+  const log = [];
+  const relay = await startRelay(config, { log: entry => log.push(entry) });
+  const target = unix ? { socketPath: config.listen.path } : { host: "127.0.0.1", port: relay.server.address().port };
+  /** One HTTPS request to the relay, verifying the relay's certificate against the throwaway CA. */
+  const send = ({ method = "POST", path = "/mcp", headers = {}, body = "{}", rawHeaders, tlsOptions = {} } = {}) =>
+    new Promise((ok, fail) => {
+      const req = httpsRequest({ ...target, method, path, servername: HOST, ca: tls.ca, agent: false, setHost: false,
+        headers: rawHeaders ?? { host: HOST, "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), ...headers },
+        ...tlsOptions }, res => {
+        const chunks = [];
+        res.on("data", chunk => chunks.push(chunk));
+        res.on("end", () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+      });
+      req.on("error", fail);
+      req.end(body);
+    });
+  return { dir, tls, env, edge, relay, send, control, log, target,
+    close: async () => { await relay.close(); await edge.close(); await rm(dir, { recursive: true, force: true }); } };
+}
+
+test("off by default; every setting is exact, the listener is loopback or a socket path only", () => {
+  assert.equal(loadRelayConfig({}), null);
+  assert.equal(loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "false" }), null);
+  assert.throws(() => loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "TRUE" }), { reason: "enabled" });
+  const base = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: "127.0.0.1:8443", CONNECTOR_RELAY_TLS_CERT: "/t/relay.pem",
+    CONNECTOR_RELAY_TLS_KEY: "/t/relay.key", CONNECTOR_RELAY_EDGE_SOCKET: "/run/connector-edge/edge.sock", CONNECTOR_RELAY_PUBLIC_HOST: HOST,
+    CONNECTOR_RELAY_CONTROL: "/control" };
+  assert.equal(loadRelayConfig(base).oauth, false);
+  for (const [change, reason] of [
+    [{ CONNECTOR_RELAY_LISTEN: "0.0.0.0:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "10.0.0.5:8443" }, "listen"],
+    [{ CONNECTOR_RELAY_LISTEN: "localhost:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "127.0.0.1:80" }, "listen"],
+    [{ CONNECTOR_RELAY_LISTEN: "127.0.0.2:8443" }, "listen"], [{ CONNECTOR_RELAY_LISTEN: "relay.sock" }, "listen"],
+    [{ CONNECTOR_RELAY_TLS_KEY: "key.pem" }, "tls_key"], [{ CONNECTOR_RELAY_EDGE_SOCKET: "/a/../edge.sock" }, "edge_socket"],
+    [{ CONNECTOR_RELAY_PUBLIC_HOST: "Office.example.invalid" }, "public_host"], [{ CONNECTOR_RELAY_PUBLIC_HOST: "h.invalid:443" }, "public_host"],
+    [{ CONNECTOR_RELAY_OAUTH: "yes" }, "oauth"], [{ CONNECTOR_RELAY_UPSTREAM: "http://elsewhere" }, "unknown_setting"],
+    [{ CONNECTOR_RELAY_LISTEN: "/run/connector-edge/relay.sock" }, "listen_shared"],
+  ]) assert.throws(() => loadRelayConfig({ ...base, ...change }), { reason }, JSON.stringify(change));
+  assert.deepEqual(parseListen("[::1]:9443"), { host: "::1", port: 9443 });
+});
+
+test("the key must be this user's, mode 0600; the certificate not writable by others", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "relay-tls-"));
+  try {
+    const tls = await pki(dir);
+    await readTlsFiles(tls);
+    await chmod(tls.keyPath, 0o640);
+    await assert.rejects(readTlsFiles(tls), { reason: "tls_key_unsafe" });
+    await chmod(tls.keyPath, 0o600);
+    await chmod(tls.certPath, 0o666);
+    await assert.rejects(readTlsFiles(tls), { reason: "tls_cert_unsafe" });
+    await chmod(tls.certPath, 0o644);
+    await assert.rejects(readTlsFiles(tls, { uid: 12345 }), { reason: "tls_key_unsafe" }, "another user's key");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("POST /mcp reaches the edge with the bearer and a fixed header set; forwarded, cf-* and cookie headers never pass", async () => {
+  const w = await world();
+  try {
+    const reply = await w.send({ body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}', headers: { authorization: `Bearer ${BEARER}`,
+      accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25", "x-forwarded-for": "203.0.113.9",
+      "x-forwarded-proto": "http", forwarded: "for=203.0.113.9", "cf-connecting-ip": "203.0.113.9", cookie: "session=x",
+      "x-office-service-key": "guess", "user-agent": "fixture" } });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body, '{"ok":true}');
+    assert.equal(reply.headers["mcp-session-id"], "s-1");
+    for (const name of ["set-cookie", "x-powered-by", "access-control-allow-origin"]) assert.equal(reply.headers[name], undefined, name);
+    const [got] = w.edge.seen;
+    assert.deepEqual([got.method, got.path, got.body], ["POST", "/mcp", '{"jsonrpc":"2.0","id":1,"method":"initialize"}']);
+    assert.deepEqual(Object.keys(got.headers).sort(), ["accept", "authorization", "connection", "content-length", "content-type", "host",
+      "mcp-protocol-version", "x-forwarded-proto"]);
+    assert.equal(got.headers["x-forwarded-proto"], "https", "set by the relay, which ended TLS");
+    assert.equal(got.headers.authorization, `Bearer ${BEARER}`, "passed through unchanged");
+    assert.ok(w.log.every(entry => Object.keys(entry).sort().join() === "reason,request,status"));
+    assert.ok(!JSON.stringify(w.log).includes("aot_"));
+  } finally { await w.close(); }
+});
+
+test("one fixed endpoint: anything else is refused before the edge sees it", async () => {
+  const w = await world();
+  try {
+    const cases = [
+      [{ headers: { host: "other.example.invalid" } }, 421, "another host"],
+      [{ path: "/mcp/" }, 404, "trailing slash"], [{ path: "/MCP" }, 404, "case"], [{ path: "/%6Dcp" }, 404, "encoded"],
+      [{ path: "/mcp?x=1" }, 404, "query"], [{ path: "/internal/meeting/v1" }, 404, "core path"], [{ path: "/token" }, 404, "OAuth off"],
+      [{ path: "/.well-known/oauth-authorization-server", method: "GET", body: "" }, 404, "OAuth off"],
+      [{ method: "GET", body: "" }, 405, "GET /mcp"], [{ method: "PUT" }, 405, "PUT"],
+      [{ body: "x".repeat(RELAY_LIMITS.maxBodyBytes + 1) }, 413, "too large"],
+    ];
+    for (const [options, status, why] of cases) assert.equal((await w.send(options)).status, status, why);
+    const raw = extra => ({ rawHeaders: ["host", HOST, "content-type", "application/json", ...extra] });
+    assert.equal((await w.send({ ...raw(["transfer-encoding", "chunked"]), body: "" })).status, 400, "chunked");
+    assert.equal((await w.send({ ...raw(["content-length", "2", "authorization", `Bearer ${BEARER}`, "authorization", "Bearer x"]) })).status,
+      400, "duplicate authorization");
+    assert.equal((await w.send({ rawHeaders: ["host", HOST, "host", HOST, "content-length", "2"] })).status, 400, "duplicate host");
+    assert.equal(w.edge.seen.length, 0, "nothing reached the edge");
+  } finally { await w.close(); }
+});
+
+test("with the OAuth paths on, exactly the edge's four routes pass; a query only on GET /authorize", async () => {
+  const w = await world({ oauth: true });
+  try {
+    assert.equal((await w.send({ method: "GET", path: "/.well-known/oauth-protected-resource/mcp", body: "" })).status, 200);
+    assert.equal((await w.send({ method: "GET", path: "/authorize?client_id=fictional&state=s", body: "" })).status, 200);
+    assert.equal((await w.send({ path: "/token", body: "grant_type=authorization_code" })).status, 200);
+    assert.equal((await w.send({ method: "GET", path: "/token", body: "" })).status, 405);
+    assert.equal((await w.send({ path: "/token?x=1" })).status, 404);
+    assert.equal((await w.send({ path: "/register" })).status, 404, "no dynamic client registration");
+    assert.deepEqual(w.edge.seen.map(item => item.path), ["/.well-known/oauth-protected-resource/mcp", "/authorize?client_id=fictional&state=s",
+      "/token"]);
+  } finally { await w.close(); }
+});
+
+test("kill switch, edge down, slow edge, oversized answer: fixed refusals; a write's outcome is reported unknown", async () => {
+  const w = await world();
+  try {
+    await writeFile(join(w.control, "kill"), "");
+    assert.equal((await w.send()).status, 503);
+    await rm(join(w.control, "kill"));
+    await rm(join(w.control, "run"));
+    assert.equal((await w.send()).status, 503, "no run file, no relay");
+    await writeFile(join(w.control, "run"), "");
+    assert.equal(w.edge.seen.length, 0);
+    w.edge.behaviour.delay = RELAY_LIMITS.callTimeoutMs + 500;
+    const slow = await w.send();
+    assert.deepEqual([slow.status, JSON.parse(slow.body).error], [504, "Outcome unknown"]);
+    w.edge.behaviour.delay = 0;
+    w.edge.behaviour.body = "x".repeat(RELAY_LIMITS.maxResponseBytes + 1);
+    assert.equal((await w.send()).status, 502);
+    await w.edge.close();
+    assert.equal((await w.send()).status, 503, "edge socket gone: nothing was sent");
+  } finally { await w.close().catch(() => {}); }
+});
+
+test("TLS only: plain HTTP and TLS 1.2 are refused; the Unix socket listener is 0600 and speaks TLS too", async () => {
+  const w = await world();
+  try {
+    const plain = await new Promise(ok => {
+      const req = httpRequest({ host: "127.0.0.1", port: w.target.port, method: "POST", path: "/mcp", headers: { host: HOST } }, res => ok(res.statusCode));
+      req.on("error", () => ok("refused"));
+      req.end("{}");
+    });
+    assert.notEqual(plain, 200);
+    await assert.rejects(w.send({ tlsOptions: { maxVersion: "TLSv1.2" } }));
+    assert.equal(w.edge.seen.length, 0);
+  } finally { await w.close(); }
+  const u = await world({ unix: true });
+  try {
+    const { lstat } = await import("node:fs/promises");
+    assert.equal((await lstat(u.target.socketPath)).mode & 0o777, 0o600);
+    assert.equal((await u.send({ headers: { authorization: `Bearer ${BEARER}` } })).status, 200);
+  } finally { await u.close(); }
+});
+
+test("the handler alone: concurrency cap and an engaged kill switch withhold a finished answer", async () => {
+  let release, kill = false;
+  const forward = () => new Promise(ok => { release = () => ok({ status: 200, headers: {}, body: Buffer.from("{}") }); });
+  const handler = createRelayHandler({ publicHost: HOST, killSwitch: () => kill, forward, limits: { ...RELAY_LIMITS, maxInFlight: 1 } });
+  const request = { method: "POST", path: "/mcp", rawHeaders: ["host", HOST, "content-length", "2"], body: Buffer.from("{}") };
+  const first = handler.handle(request);
+  assert.equal((await handler.handle(request)).status, 503, "busy");
+  kill = true;
+  release();
+  assert.equal((await first).status, 503, "kill switch engaged while waiting");
+  assert.throws(() => createRelayHandler({ publicHost: HOST, killSwitch: () => false, forward, oauth: "true" }), TypeError);
+});
+
+test("in front of the real connector edge and MCP gateway: the seat's bearer opens a session and lists its tools; a wrong bearer is 401", async () => {
+  const w = await world({ real: true });
+  try {
+    const rpc = (message, headers = {}) => w.send({ body: JSON.stringify(message), headers: { authorization: `Bearer ${BEARER}`,
+      accept: "application/json, text/event-stream", ...headers } });
+    const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: GATEWAY_PROTOCOL_VERSIONS.at(-1),
+      capabilities: {}, clientInfo: { name: "fixture", version: "1" } } });
+    assert.equal(init.status, 200, init.body);
+    const session = { "mcp-session-id": init.headers["mcp-session-id"], "mcp-protocol-version": JSON.parse(init.body).result.protocolVersion };
+    assert.ok(session["mcp-session-id"]);
+    assert.equal((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, session)).status, 202);
+    const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, session);
+    assert.deepEqual(JSON.parse(list.body).result.tools.map(tool => tool.name),
+      ["office_task_write", "office_task_read", "office_event_read", "office_inbox_read", "office_inbox_ack"]);
+    const wrong = await w.send({ body: "{}", headers: { authorization: "Bearer aot_" + "z".repeat(43) } });
+    assert.equal(wrong.status, 401, "the edge's own refusal, passed back");
+    assert.equal(wrong.headers["www-authenticate"], "Bearer");
+  } finally { await w.close(); }
+});
+
+test("mutual TLS: only the tunnel's client certificate completes the handshake; Host stays the public host end to end", async () => {
+  const w = await world({ mutual: true });
+  try {
+    await assert.rejects(w.send(), "no client certificate");
+    await assert.rejects(w.send({ tlsOptions: { cert: w.tls.stranger.cert, key: w.tls.stranger.key } }), "a stranger's certificate");
+    assert.equal(w.edge.seen.length, 0, "nothing reached the edge");
+    const ok = await w.send({ tlsOptions: { cert: w.tls.tunnel.cert, key: w.tls.tunnel.key } });
+    assert.equal(ok.status, 200);
+    assert.equal(w.edge.seen[0].headers.host, HOST, "the server certificate names the public host; Host is not rewritten");
+  } finally { await w.close(); }
+  assert.throws(() => loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: "127.0.0.1:8443", CONNECTOR_RELAY_TLS_CERT: "/t/c",
+    CONNECTOR_RELAY_TLS_KEY: "/t/k", CONNECTOR_RELAY_EDGE_SOCKET: "/e/edge.sock", CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: "/c",
+    CONNECTOR_RELAY_CLIENT_CA: "ca.pem" }), { reason: "client_ca" });
+});
