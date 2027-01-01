@@ -20,6 +20,7 @@ const CSRF_COOKIE = "__Host-office-csrf-test";
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const WORKSPACE = "/api/workspace";
 const TEST_SEAT_BOARD = "/test-seat/board";
+const LOCAL_CLAIM = "/auth/local-claim";
 const LOGOUT = "/auth/logout";
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
 const DOT_PNG = "/avatars/dot.png";
@@ -185,7 +186,7 @@ function sameOriginNavigation(headers) {
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
   googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng,
-  testSeatBoard } = {}) {
+  testSeatBoard, ownerClaim } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -227,6 +228,13 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   if (testSeatOn && (loginOn || emailOn || snapshotOn || dotPng !== undefined)) {
     throw new TypeError("The real-seat Test board runs without synthetic sign-in, the synthetic snapshot or a portrait");
   }
+  // The owner-only local claim (office-account-owner-bootstrap.mjs): one POST route that turns
+  // an owner-held one-time code into a session, only beside the real-seat board.
+  const claimOn = on && ownerClaim !== undefined;
+  if (claimOn && (!testSeatOn || typeof ownerClaim?.consume !== "function" || ownerClaim.scope?.environment !== "test" ||
+      ownerClaim.scope.accountOfficeId !== scope?.officeId)) {
+    throw new TypeError("The local claim needs the real-seat board and a claim service for this server's Account office");
+  }
   // The Office page reads the board instead of the synthetic snapshot only in this mode.
   const testSeatPage = officeOn && testSeatOn;
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
@@ -256,6 +264,36 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (!address || headers.host?.length !== 1 || headers.host[0] !== `127.0.0.1:${address.port}` ||
         (headers.origin && (headers.origin.length !== 1 || headers.origin[0] !== origin))) {
       return refuse(res, 403, "forbidden");
+    }
+    if (claimOn && req.url === LOCAL_CLAIM) {
+      if (req.method !== "POST") return refuse(res, 405, "method_not_allowed", { Allow: "POST" });
+      // A same-origin fetch only: this exact Origin, Fetch Metadata if any, and a custom
+      // header no form or navigation can send. The code is never in the URL or a log.
+      const marker = headers["x-account-claim"];
+      if (!headers.origin || !intended(headers) || marker?.length !== 1 || marker[0] !== "1") return refuse(res, 403, "forbidden");
+      const body = await jsonFields(req, ["code"]);
+      if (!body) return refuse(res, 400, "invalid_request");
+      if (active >= maxActive) return reply(res, 503, { available: false });
+      let result;
+      try {
+        result = await withinDeadline(requestTimeoutMs, async signal => {
+          active++;
+          try {
+            const claimed = await ownerClaim.consume(body.code);
+            return signal.aborted ? null : claimed;
+          } finally { active--; }
+        });
+      } catch {
+        // The outcome may be unknown; nothing is set.
+        return reply(res, 503, { available: false });
+      }
+      if (result === null) return reply(res, 503, { available: false });
+      if (result?.status !== "claimed" || !OPAQUE.test(result.token ?? "") || !OPAQUE.test(result.csrf ?? "") ||
+          !Number.isSafeInteger(result.maxAgeSeconds) || result.maxAgeSeconds < 3600 || result.maxAgeSeconds > 28800) {
+        return reply(res, 401, { available: false });
+      }
+      return reply(res, 204, null, { "Set-Cookie": [setCookie(COOKIE, result.token, result.maxAgeSeconds),
+        setCookie(CSRF_COOKIE, result.csrf, result.maxAgeSeconds, false)] });
     }
     if (testSeatOn && req.url === TEST_SEAT_BOARD) {
       if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
@@ -371,7 +409,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         return refuse(res, 400, "invalid_request");
       }
       const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn,
-        officeLink: snapshotOn || testSeatPage, testSeat: testSeatPage });
+        officeLink: snapshotOn || testSeatPage, testSeat: testSeatOn, localClaim: claimOn });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);

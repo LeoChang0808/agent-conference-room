@@ -127,6 +127,8 @@ const copy = {
     localEmailLoginIntro:"本機 Docker Test · 合成資料。可使用合成 Test Google 登入和合成 Test Email 登入；驗證碼只會出現在假信箱，不會寄出真實郵件。帳號連結和真實登入服務目前無法使用。",
     localTestOnly:"本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。",
     testSeatIntro:"本機 Test。這裡不提供任何登入；只有已核准 owner 的既有登入能唯讀查看辦公室的 Test 真實座席任務區。帳號工作區仍是合成資料。",
+    claimLabel:"一次性本機領取碼", claimSubmit:"領取本機 owner session", claimHelp:"只有 owner 在這台電腦上由 operator 寫出的檔案裡才有這個碼。5 分鐘內有效，只能用一次。這不是登入頁。",
+    claimFailed:"領取碼無法使用。請 operator 重新發一個。",
     googleTestOnly:"請使用獲准的 Google 測試帳號。工作區僅顯示合成資料。", google:"使用 Google 登入", or:"或使用 Email", email:"合成 Email 地址", send:"發送驗證碼", resend:"重新發送",
     otp:"八位數驗證碼", verify:"驗證並登入", sent:"若地址符合條件，將收到驗證碼。", working:"正在處理…",
     oauthFailed:"Google 登入未完成，請重試。", failed:"操作未完成，請重試。", otpFailed:"驗證碼無法使用，請重試。",
@@ -144,6 +146,8 @@ const copy = {
     localEmailLoginIntro:"Local Docker Test · Synthetic data. Synthetic Test Google sign-in and synthetic Test Email sign-in are available. Codes appear only in a fake mailbox; no real email is sent. Account linking and real sign-in providers are unavailable.",
     localTestOnly:"Local Docker Test · Synthetic data. Google sign-in, Email verification and account linking are currently unavailable.",
     testSeatIntro:"Local Test. No sign-in is offered here; only an approved owner's existing session can read the Office's Test real-seat task board, read-only. The account workspace is still synthetic data.",
+    claimLabel:"One-time local claim code", claimSubmit:"Claim the local owner session", claimHelp:"Only the owner has this code, in the file the operator wrote on this computer. It works once, within 5 minutes. This is not a sign-in page.",
+    claimFailed:"That claim code can't be used. Ask the operator for a new one.",
     googleTestOnly:"Use an approved Google Test account. The workspace contains synthetic data only.", google:"Continue with Google", or:"or use Email", email:"Synthetic email address", send:"Send verification code", resend:"Resend code",
     otp:"Eight-digit verification code", verify:"Verify and sign in", sent:"If the address is eligible, a code will be sent.", working:"Working…",
     oauthFailed:"Google sign-in did not complete. Try again.", failed:"The request did not complete. Try again.", otpFailed:"The code could not be verified. Try again.",
@@ -182,6 +186,8 @@ function render() {
   if (syntheticEntry) syntheticEntry.hidden = state !== "signedOut";
   const syntheticEmailEntry = $("synthetic-email-login-entry");
   if (syntheticEmailEntry) syntheticEmailEntry.hidden = state !== "signedOut";
+  const claimForm = $("claim-form");
+  if (claimForm) claimForm.hidden = state !== "signedOut";
   const officeEntry = $("office-entry");
   if (officeEntry) officeEntry.hidden = state !== "workspace";
   $("otp-form").hidden = !email;
@@ -407,11 +413,26 @@ document.querySelectorAll("[data-lang]").forEach(button => button.addEventListen
   language = button.dataset.lang;
   render();
 }));
+// The owner-only local claim: a same-origin fetch with the one-time code in the body only.
+$("claim-form")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  busy = true; notice = ""; render();
+  let claimed = false;
+  try {
+    const response = await fetch("/auth/local-claim", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Account-Claim": "1" }, body: JSON.stringify({ code: $("claim-code").value }) });
+    claimed = response.status === 204;
+  } catch { claimed = false; }
+  $("claim-code").value = "";
+  busy = false;
+  if (!claimed) { notice = "claimFailed"; render(); return; }
+  await refresh();
+});
 void refresh();
 `;
 
 export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false,
-  testSeat = false } = {}) {
+  testSeat = false, localClaim = false } = {}) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
@@ -442,6 +463,14 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
     body = body.replace('<body data-profile="local-preview">', '<body data-profile="local-preview" data-test-seat="true">')
       .replace('data-copy="localTestOnly">本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。',
         'data-copy="testSeatIntro">本機 Test。這裡不提供任何登入；只有已核准 owner 的既有登入能唯讀查看辦公室的 Test 真實座席任務區。帳號工作區仍是合成資料。');
+  }
+  // The owner-only local claim form, only on the real-seat Test page with the claim route mounted.
+  if (path === "/account" && localPreview === true && testSeat === true && localClaim === true &&
+      syntheticLogin !== true && syntheticEmailLogin !== true) {
+    body = body.replace('<div id="signed-out" hidden>', '<form id="claim-form" hidden><label for="claim-code" data-copy="claimLabel">一次性本機領取碼</label>' +
+      '<input id="claim-code" type="password" autocomplete="off" spellcheck="false" maxlength="43" required>' +
+      '<button type="submit" data-copy="claimSubmit">領取本機 owner session</button><p data-copy="claimHelp">只有 owner 在這台電腦上由 operator 寫出的檔案裡才有這個碼。5 分鐘內有效，只能用一次。這不是登入頁。</p></form>' +
+      '<div id="signed-out" hidden>');
   }
   if (path === "/account" && localPreview === true && officeLink === true) {
     body = body.replace('<div class="actions">', '<div class="actions"><a id="office-entry" href="/" data-copy="officeLink" hidden>前往辦公室</a>');
