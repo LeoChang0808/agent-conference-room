@@ -70,6 +70,8 @@ COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg
 COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs
 COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
 COPY cloudflare-room/src/office-room-meeting-thread.mjs cloudflare-room/src/office-room-meeting-thread.mjs
+COPY cloudflare-room/src/office-room-meeting-dispatch.mjs cloudflare-room/src/office-room-meeting-dispatch.mjs
+COPY cloudflare-room/src/office-room-meeting-dispatch-pg.mjs cloudflare-room/src/office-room-meeting-dispatch-pg.mjs
 COPY cloudflare-room/src/office-room-seat-operator-cli.mjs cloudflare-room/src/office-room-seat-operator-cli.mjs
 COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs
 COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs
