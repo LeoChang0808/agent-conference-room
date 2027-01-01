@@ -1,0 +1,9 @@
+{
+  "services": {
+    "core": {
+      "environment": {
+        "AI_OFFICE_EDGE_LINK_TRIAGE": "true"
+      }
+    }
+  }
+}

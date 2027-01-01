@@ -36,6 +36,8 @@
 //                              pairing, socket, control or key directory); the edge itself never reads them
 //   CONNECTOR_EDGE_TENANT, CONNECTOR_EDGE_OFFICE_ID, CONNECTOR_EDGE_ROOM_ID
 //                              the Test room this edge's gateway serves (server-selected); the Dot client is bound to it
+//   CONNECTOR_EDGE_TASK_TRIAGE absent (off) or exactly "true" (N5): Dot's two triage tools of owner task requests, only
+//                              with the Dot client; core must run the triage over its edge link (AI_OFFICE_EDGE_LINK_TRIAGE)
 import { randomBytes } from "node:crypto";
 import { promises as fs, readdirSync } from "node:fs";
 import { createServer, request } from "node:http";
@@ -67,7 +69,7 @@ const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTO
   "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
-  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
+  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE"];
 const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
   "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
@@ -101,6 +103,9 @@ export function loadEdgeConfig(env) {
   if (ids[1] === 0) throw usage("core_gid");
   if (!/^ai-office-edge-link-[a-z0-9][a-z0-9-]{7,47}$/.test(env.CONNECTOR_EDGE_CORE_VOLUME ?? "")) throw usage("core_volume");
   const { oauth, dot } = oauthSettings(env);
+  // N5: Dot's triage tools, only beside the Dot client (its key is bound to the Dot room); the gateway lists them to Dot only.
+  if (env.CONNECTOR_EDGE_TASK_TRIAGE !== undefined && env.CONNECTOR_EDGE_TASK_TRIAGE !== "true") throw usage("task_triage");
+  if (env.CONNECTOR_EDGE_TASK_TRIAGE === "true" && !dot) throw usage("task_triage_dot");
   // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
   for (const settings of [oauth, dot].filter(Boolean)) {
@@ -112,7 +117,7 @@ export function loadEdgeConfig(env) {
   if (ownDirs.some(dir => overlapDirs(dir, dirname(coreSocket)))) throw usage("core_socket_shared");
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreSocket, coreUid: ids[0], coreGid: ids[1], serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
-    oauth, dot });
+    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true" });
 }
 
 /**
@@ -310,7 +315,7 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
   }
   const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: seatGate, allowedHost: config.publicHost,
     bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
-    ...(events ? { events } : {}) });
+    ...(events ? { events } : {}), triageTools: config.triage === true });
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),

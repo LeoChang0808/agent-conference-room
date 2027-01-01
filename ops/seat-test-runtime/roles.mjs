@@ -54,6 +54,10 @@ export async function runPostgres({ signal, say, paths, bin = "/usr/lib/postgres
 export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log = () => {}, env = process.env }) {
   const room = await readConfig(paths.config);
   const edgeSettings = edgeLinkSettings(env); // package M: null unless AI_OFFICE_EDGE_LINK_ENABLED is exactly "true"
+  // N5: triage over the edge link needs core's own triage (AI_OFFICE_TASK_TRIAGE); refused before anything opens.
+  if (edgeSettings?.triage === true && env.AI_OFFICE_TASK_TRIAGE !== "true") {
+    throw Object.assign(new Error("E_EDGE_LINK_TRIAGE"), { code: "E_EDGE_LINK_TRIAGE" });
+  }
   Pool ??= (await import("pg")).default.Pool;
   // Core logs in as seat_core, never the bootstrap superuser; without its password file it refuses.
   let password;
@@ -84,7 +88,8 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
       try {
         edge = await startEdgeLink({ settings: edgeSettings, paths: edgeLinkPaths(dirname(paths.state)), linkSocket: paths.socket,
           linkSecret: paths.linkSecret, room, eventsTenant: events?.tenant ?? null, openStore: scope => createPgRoomStoragePort({ pool, ...scope }),
-          checkpoint, eventsRoute: events?.runtime.route ?? null, killSwitch: killSwitchAt(paths.control), now, sleep, log });
+          checkpoint, eventsRoute: events?.runtime.route ?? null, triage: edgeSettings.triage === true ? triage : null,
+          killSwitch: killSwitchAt(paths.control), now, sleep, log });
       } catch (error) {
         await closeServer(server);
         throw error;
