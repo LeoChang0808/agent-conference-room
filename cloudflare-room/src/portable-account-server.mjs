@@ -189,7 +189,7 @@ function sameOriginNavigation(headers) {
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
   googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng,
-  testSeatBoard, ownerClaim, taskRequests } = {}) {
+  testSeatBoard, ownerClaim, taskRequests, taskRequestDecisions } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -246,6 +246,12 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       (testSeatBoard.scope?.officeId !== undefined && (taskRequests.scope.officeId !== testSeatBoard.scope.officeId ||
         taskRequests.scope.roomId !== testSeatBoard.scope.roomId)))) {
     throw new TypeError("Task requests need the real-seat board and a service for this server's Account office and room");
+  }
+  // N3: Dot's decisions shown on the owner's own requests, only beside the task-request routes, for the same scope.
+  const decisionsOn = taskRequestsOn && taskRequestDecisions !== undefined;
+  if (taskRequestDecisions !== undefined && (!taskRequestsOn || typeof taskRequestDecisions?.read !== "function" ||
+      ["environment", "accountOfficeId", "officeId", "roomId"].some(key => taskRequestDecisions.scope?.[key] !== taskRequests.scope[key]))) {
+    throw new TypeError("Task-request decisions need the task-request routes and a reader for the same scope");
   }
   // The Office page reads the board instead of the synthetic snapshot only in this mode.
   const testSeatPage = officeOn && testSeatOn;
@@ -681,6 +687,16 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         try {
           const tokenHash = digest(token);
           const done = write ? await taskRequests.submit({ tokenHash, csrfHash: proof, ...input }) : await taskRequests.list({ tokenHash });
+          // N3: the same owner's decisions, read with the same session digest; any refusal reads as unknown.
+          if (!write && decisionsOn && done?.available === true) {
+            const read = await taskRequestDecisions.read({ tokenHash });
+            if (read?.available !== true || !(read.decisions instanceof Map)) return signal.aborted ? null : { available: false };
+            done.requests = done.requests.map(request => {
+              const decision = read.decisions.get(request.requestId);
+              return { ...request, status: decision ? decision.status : request.status,
+                decision: decision ? { decidedAt: decision.decidedAt, taskIds: [...decision.taskIds] } : null };
+            });
+          }
           return signal.aborted ? null : done;
         } finally { active--; }
       });
