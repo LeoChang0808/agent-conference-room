@@ -1,0 +1,31 @@
+# N7 outbound-only registration canary — review proposal, HOLD live
+
+This is a minimal source-only preflight, not a launcher, Cloudflare connector or approval. The first eventual canary is **outbound named Test Tunnel registration only** (not MCP ingress, VPC Service, a public Worker/domain route, origin transport, production, or real agent action). Do not run a real Tunnel during this local preparation. See the fixed DNS, endpoint policy/renderer, and pinned Cloudflared bootstrap feasibility notes.
+
+## Review manifest
+
+`ops/connector-registration-preflight/preflight.mjs` accepts strict trusted plain-data inputs, not request data. Default OFF. Its enabled result is always `liveReady:false`, which means only immutable inputs were reviewable; it does not prove owner identity, guard installation, image signature, active DNS, TLS or registration.
+
+- Exact cached ARM64 official Cloudflared local image ID from the prior offline verification, forced QUIC/IPv4, no update, no protocol/DNS fallback, diagnostic prechecks enabled, metrics on loopback only. Read-only root, read-only token and single verified resolver file mount, no host network, published port, extra connector capabilities, Worker/VPC Service/public route. No token contents, host paths, arbitrary extra arguments, or runnable command accepted or emitted.
+- Owner independently reviews and binds the exact full fixed DNS snapshot digest and the deterministic rendered endpoint policy SHA-256. The module recompiles the DNS policy and renders from its same complete approved IPv4 set (no DNS endpoint), compares both independently supplied digests and checks the DNS approval covers the canary window. A changed TXT, name, address, expiry, deny snapshot or renderer output invalidates approval. Object key order is canonicalized; review array order is significant for DNS digest. Endpoint rendering has its own deterministic normalization.
+- The trusted separate operator approval carries explicitly scoped issued-at/expiry and requested duration, at most 300 seconds total; require enough remaining time before review ends. A launcher must independently recheck freshness/digests, authenticated owner intent and irreversible timeout/kill using a process monotonic deadline bounded by the approval wall clock and 300 seconds; reject clock rollback/restart and no automatic retries. These are not implemented by the pure function.
+
+## Before a separately approved actual canary
+
+1. Owner verifies a disposable named **Test** Tunnel exists in their account, no public hostname, private network route, VPC Service, Worker binding or production attachment. Confirm separate disable/revoke control and permission for precisely outbound registration (not data delivery). Review the real region-specific official discovery snapshot and endpoint/host/gateway/LAN deny inventory outside tracked config. Record the precise review digests and time limit; no actual endpoint records or secrets in repository.
+2. Packaging must prove actual fixed DNS responder, holder shared isolated Linux namespace, exact read-only resolver mount, exact approved firewall hash installed before any connector process, deny-by-default throughout launch/restart/kill, no NET_ADMIN in connector and no generic DNS/TCP443/IPv6/host/LAN path. Existing rendered policy is a proposal, not installation evidence. For registration-only leave the origin absent/unreachable, do not install TLS/Edge/production or expose metrics/ports; the renderer's narrow local TCP8443 rule does not authorize an origin service in this test. Prove no other service on that local endpoint. Prove counters/readback on the exact applied rules and safe abort if namespace or digest differs. Validate actual route/gateway policy in the isolated environment before allowing egress.
+3. Owner must supply a short-lived/disposable named Tunnel credential through a secure local owner-only file handoff (not chat, terminal output, environment variable, Git, shell argument contents, or logs). Future trusted launcher must use fixed mTLS-safe file handling (no symlink or unexpected owner/mode, read-only bind only to connector, local restrictive mode 0600, no copying to image, no printed token); validate official token-file support as already documented. Do not request or access a credential now.
+4. Only after separate explicit approval and actual packaging attestation, run the pinned connector with documented token-file interface and forced QUIC/IPv4/no-autoupdate under supervised 5-minute maximum. Start the fixed DNS/guard first, prechecks retained and verify the actual connector resolver queries stay local. Monitor redacted local status and packet counters, no packet payload/token or board/company data in logs. Positive outcome requires actual intended named Tunnel registration readback from the owner-authorized Cloudflare control plane, exact restricted egress observed, no unexpected DNS or outbound destination/route, no origin/application request. A successful process exit, HTTP status or synthetic test is not registration proof.
+5. Stop at first unexpected DNS, destination, route, missing guard/readback, clock/expiry or other failure; stop at expiry regardless. Stop connector and verify zero surviving processes/connection, close deny guard, revoke the disposable Test credential via the owner's independently controlled path and verify no surviving connector/route; clean only disposable local files. Never loosen the guard to retry. The original successful registration (if observed) does not authorize public ingress, MCP provider wake, VPC/Edge traffic or any real data.
+
+Current gate: no actual token, real endpoint/region approval, running Cloudflared wire proof, integrated DNS+guard package, or separate owner permission for real outbound registration verified here. No command to launch the real connector is supplied. HOLD live.
+
+## Local evidence
+
+Run pure tests on the existing pinned offline Node QA image with network-none/read-only/cap-drop ALL:
+
+```sh
+node --test ops/connector-registration-preflight/preflight.test.mjs ops/connector-egress-policy/render.test.mjs ops/connector-egress-policy/policy.test.mjs
+```
+
+The fixture's .invalid names and invented public-shaped IPv4 strings are not actual Cloudflare DNS records and are never contacted. No runtime files or deployment changes in this patch.
