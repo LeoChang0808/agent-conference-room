@@ -45,6 +45,7 @@ COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth
 COPY cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-seat-gate-client.mjs
 COPY cloudflare-room/src/office-core-seat-gate.mjs cloudflare-room/src/office-core-seat-gate.mjs
 COPY cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/office-core-service-identity.mjs
+COPY cloudflare-room/src/office-edge-link-key.mjs cloudflare-room/src/office-edge-link-key.mjs
 COPY cloudflare-room/src/office-mcp-events-core-client.mjs cloudflare-room/src/office-mcp-events-core-client.mjs
 COPY cloudflare-room/src/office-mcp-events-core.mjs cloudflare-room/src/office-mcp-events-core.mjs
 COPY cloudflare-room/src/office-mcp-events-delivery.mjs cloudflare-room/src/office-mcp-events-delivery.mjs
@@ -75,6 +76,7 @@ COPY ops/seat-test-runtime/account-preview.mjs ops/seat-test-runtime/account-pre
 COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
 COPY ops/seat-test-runtime/db-roles.mjs ops/seat-test-runtime/db-roles.mjs
+COPY ops/seat-test-runtime/edge-link.mjs ops/seat-test-runtime/edge-link.mjs
 COPY ops/seat-test-runtime/events.mjs ops/seat-test-runtime/events.mjs
 COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
 COPY ops/seat-test-runtime/layout.mjs ops/seat-test-runtime/layout.mjs

@@ -30,6 +30,7 @@
 !cloudflare-room/src/office-core-seat-gate-client.mjs
 !cloudflare-room/src/office-core-seat-gate.mjs
 !cloudflare-room/src/office-core-service-identity.mjs
+!cloudflare-room/src/office-edge-link-key.mjs
 !cloudflare-room/src/office-mcp-events-core-client.mjs
 !cloudflare-room/src/office-mcp-events-core.mjs
 !cloudflare-room/src/office-mcp-events-delivery.mjs
@@ -60,6 +61,7 @@
 !ops/seat-test-runtime/account.mjs
 !ops/seat-test-runtime/copy-data.mjs
 !ops/seat-test-runtime/db-roles.mjs
+!ops/seat-test-runtime/edge-link.mjs
 !ops/seat-test-runtime/events.mjs
 !ops/seat-test-runtime/files.mjs
 !ops/seat-test-runtime/layout.mjs

@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { createServer } from "node:http";
+import { dirname } from "node:path";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createSeatCheckpoint } from "../../cloudflare-room/src/office-room-seat-authority.mjs";
 import { createCoreSeatGateHandler, createCoreSeatGateNodeListener } from "../../cloudflare-room/src/office-core-seat-gate.mjs";
@@ -13,6 +14,7 @@ import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudfl
 import { killSwitchAt, markReady, ownerDirectory, readConfig, readOwnerFile } from "./files.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
 import { buildEventsClient, eventsEnabled, startCoreEvents } from "./events.mjs";
+import { edgeLinkPaths, edgeLinkSettings, startEdgeLink } from "./edge-link.mjs";
 import { startCluster } from "./pg-cluster.mjs";
 import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_CORE_USER, DB_HOST, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
 
@@ -51,6 +53,7 @@ export async function runPostgres({ signal, say, paths, bin = "/usr/lib/postgres
  */
 export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log = () => {}, env = process.env }) {
   const room = await readConfig(paths.config);
+  const edgeSettings = edgeLinkSettings(env); // package M: null unless AI_OFFICE_EDGE_LINK_ENABLED is exactly "true"
   Pool ??= (await import("pg")).default.Pool;
   // Core logs in as seat_core, never the bootstrap superuser; without its password file it refuses.
   let password;
@@ -72,8 +75,19 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
     const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
       createCoreSeatGateNodeListener(handler, { maxBodyBytes: CORE_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
     await listenOnSocket(server, paths.socket);
+    let edge = null;
+    if (edgeSettings) {
+      try {
+        edge = await startEdgeLink({ settings: edgeSettings, paths: edgeLinkPaths(dirname(paths.state)), linkSocket: paths.socket,
+          linkSecret: paths.linkSecret, room, tenant: events?.tenant ?? null, openStore: scope => createPgRoomStoragePort({ pool, ...scope }),
+          checkpoint, eventsRoute: events?.runtime.route ?? null, killSwitch: killSwitchAt(paths.control), now, sleep, log });
+      } catch (error) {
+        await closeServer(server);
+        throw error;
+      }
+    }
     events?.start();
-    return { room, events, close: async () => { await events?.stop(); await closeServer(server); await pool.end(); } };
+    return { room, events, edge, close: async () => { await edge?.close(); await events?.stop(); await closeServer(server); await pool.end(); } };
   } catch (error) {
     await pool.end();
     throw error;
