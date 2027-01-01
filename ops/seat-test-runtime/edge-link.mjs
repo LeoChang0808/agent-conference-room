@@ -16,7 +16,10 @@
 //     a fixed 404. N5: Dot's triage of owner task requests (N3) reaches the seat gate path only when
 //     AI_OFFICE_EDGE_LINK_TRIAGE is also exactly "true" and core itself runs the triage (AI_OFFICE_TASK_TRIAGE); the
 //     triage decides Dot, scopes, revocation, expiry and the room again inside its own transaction. On the events path core inspects the bearer itself and accepts only the Dot seat, on the first
-//     inspection and on every recheck G1 asks for.
+//     inspection and on every recheck G1 asks for. N7-A4: the meeting path (/internal/meeting/v1) only when
+//     AI_OFFICE_EDGE_LINK_MEETING is also exactly "true" and core itself runs meetings (AI_OFFICE_MEETING): a second
+//     instance of A2's meeting link handler with this link's identity, Host, nonces and bounds, over core's own strict
+//     meetings and seat gate; core decides room, chair, seat, authority and phase again, as on the gateway's link.
 // Everything behind it is the core's existing handlers: the P1 "test-seat" gate with the room lock and checkpoint
 // decides every operation (revocation, expiry, epoch), and events keep their transaction recheck.
 import { createServer } from "node:http";
@@ -26,6 +29,7 @@ import { dirname, join } from "node:path";
 import { createCoreSeatGateHandler, createCoreSeatGateNodeListener, CORE_SEAT_GATE_PATH } from "../../cloudflare-room/src/office-core-seat-gate.mjs";
 import { createCoreEventsHandler, createCoreLinkRouter, CORE_EVENTS_PATH } from "../../cloudflare-room/src/office-mcp-events-core.mjs";
 import { EDGE_LINK_HOST, edgeLinkIdentity, readEdgeLinkKeyFile, sameSecret } from "../../cloudflare-room/src/office-edge-link-key.mjs";
+import { createMeetingLinkHandler, MEETING_LINK_PATH } from "../../cloudflare-room/src/office-meeting-link.mjs";
 import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
 import { readOwnerFile } from "./files.mjs";
 import { GATE_LIMITS } from "./layout.mjs";
@@ -35,6 +39,7 @@ export const EDGE_LINK_GID = "AI_OFFICE_EDGE_LINK_GID";
 export const EDGE_LINK_TENANT = "AI_OFFICE_EDGE_LINK_TENANT";
 export const EDGE_LINK_VOLUME = "AI_OFFICE_EDGE_LINK_VOLUME";
 export const EDGE_LINK_TRIAGE = "AI_OFFICE_EDGE_LINK_TRIAGE"; // N5: absent (off) or exactly "true"; only with the edge link on
+export const EDGE_LINK_MEETING = "AI_OFFICE_EDGE_LINK_MEETING"; // N7-A4: absent (off) or exactly "true"; needs the edge link and AI_OFFICE_MEETING
 // The shared socket volume of one Test deployment: an explicit name with its own suffix, never a fixed global name,
 // so two deployments on one host cannot share a socket volume by default. compose.edge-link.json and the edge's
 // compose file both take it from the same variable, and only the intended edge mounts it.
@@ -43,6 +48,8 @@ export const EDGE_LINK_VOLUME_NAME = /^ai-office-edge-link-[a-z0-9][a-z0-9-]{7,4
 export const EDGE_LINK_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 8, callTimeoutMs: 10000, clockSkewMs: 5000,
   maxNonces: 4096 });
 export const EDGE_LINK_EVENTS_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 4, callTimeoutMs: 10000, clockSkewMs: 5000,
+  maxNonces: 4096 });
+export const EDGE_LINK_MEETING_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxInFlight: 4, callTimeoutMs: 10000, clockSkewMs: 5000,
   maxNonces: 4096 });
 
 const coded = code => Object.assign(new Error(code), { code });
@@ -63,7 +70,9 @@ export function edgeLinkPaths(root = "/") {
  */
 export function edgeLinkSettings(env = {}) {
   if (env[EDGE_LINK_FLAG] === undefined) {
-    if ([EDGE_LINK_GID, EDGE_LINK_TENANT, EDGE_LINK_VOLUME, EDGE_LINK_TRIAGE].some(name => env[name] !== undefined)) throw coded("E_EDGE_LINK_SETTINGS");
+    if ([EDGE_LINK_GID, EDGE_LINK_TENANT, EDGE_LINK_VOLUME, EDGE_LINK_TRIAGE, EDGE_LINK_MEETING].some(name => env[name] !== undefined)) {
+      throw coded("E_EDGE_LINK_SETTINGS");
+    }
     return null;
   }
   if (env[EDGE_LINK_FLAG] !== "true") throw coded("E_EDGE_LINK_SETTINGS");
@@ -74,7 +83,12 @@ export function edgeLinkSettings(env = {}) {
   const volume = env[EDGE_LINK_VOLUME];
   if (typeof volume !== "string" || !EDGE_LINK_VOLUME_NAME.test(volume)) throw coded("E_EDGE_LINK_VOLUME");
   if (env[EDGE_LINK_TRIAGE] !== undefined && env[EDGE_LINK_TRIAGE] !== "true") throw coded("E_EDGE_LINK_TRIAGE");
-  return Object.freeze({ gid: Number(text), tenant, volume, ...(env[EDGE_LINK_TRIAGE] === "true" ? { triage: true } : {}) });
+  // N7-A4: the meeting path only beside core's own meetings (A2), refused before a pool or socket opens.
+  if (env[EDGE_LINK_MEETING] !== undefined && (env[EDGE_LINK_MEETING] !== "true" || env.AI_OFFICE_MEETING !== "true")) {
+    throw coded("E_EDGE_LINK_MEETING");
+  }
+  return Object.freeze({ gid: Number(text), tenant, volume, ...(env[EDGE_LINK_TRIAGE] === "true" ? { triage: true } : {}),
+    ...(env[EDGE_LINK_MEETING] === "true" ? { meeting: true } : {}) });
 }
 
 /**
@@ -153,7 +167,7 @@ const processIds = () => ({ uid: process.getuid(), gid: process.getgid() });
  * The router behind the edge socket: the seat gate, and the events path only with an events route. Both use the
  * edge link identity and Host, and their own nonce caches and bounds.
  */
-export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, triage, now, sleep, log = () => {} }) {
+export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, triage, meeting, now, sleep, log = () => {} }) {
   // N5: core's own triage for this room, only when passed (the seat gate refuses a triage for any other room).
   const seatGate = createCoreSeatGateHandler({ enabled: true, killSwitch, openStore, checkpoint, now, sleep, ...room,
     gateLimits: GATE_LIMITS, identity, allowedHost: EDGE_LINK_HOST, limits: EDGE_LINK_LIMITS,
@@ -173,6 +187,12 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
       limits: EDGE_LINK_EVENTS_LIMITS, inspect: dotOnly, route: eventsRoute, now, sleep,
       log: entry => log({ link: "edge", path: "events", ...entry }) });
   }
+  // N7-A4: core's own strict meetings and seat gate inspection, only when passed; this link's identity, Host and bounds.
+  if (meeting) {
+    routes[MEETING_LINK_PATH] = createMeetingLinkHandler({ enabled: true, killSwitch, identity, allowedHost: EDGE_LINK_HOST,
+      limits: EDGE_LINK_MEETING_LIMITS, room: { environment: room.environment, officeId: room.officeId, roomId: room.roomId },
+      threads: meeting.threads, inspect: meeting.inspect, now, sleep, log: entry => log({ link: "edge", path: "meeting", ...entry }) });
+  }
   return createCoreLinkRouter(routes);
 }
 
@@ -182,10 +202,14 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
  * when core events run (it must equal settings.tenant), else null.
  */
 export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, eventsTenant = null, openStore,
-  checkpoint, eventsRoute = null, triage = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds(), probe = probeSocket }) {
+  checkpoint, eventsRoute = null, triage = null, meeting = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds(),
+  probe = probeSocket }) {
   if (!settings) throw coded("E_EDGE_LINK_OFF");
   // N5: the triage goes over the edge link exactly when asked for, and only core's own triage can be passed.
   if ((settings.triage === true) !== (triage !== null)) throw coded("E_EDGE_LINK_TRIAGE");
+  // N7-A4: the meeting likewise, and only with core's meetings (threads and its seat gate inspection).
+  if ((settings.meeting === true) !== (meeting !== null) ||
+    meeting !== null && (typeof meeting?.inspect !== "function" || typeof meeting.threads !== "object")) throw coded("E_EDGE_LINK_MEETING");
   if (typeof settings.tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(settings.tenant)) throw coded("E_EDGE_LINK_TENANT");
   if (eventsTenant !== null && eventsTenant !== settings.tenant) throw coded("E_EDGE_LINK_TENANT");
   if (dirname(paths.socket) === dirname(linkSocket) || paths.dir !== dirname(paths.socket)) throw coded("E_EDGE_LINK_SHARED");
@@ -204,10 +228,11 @@ export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSoc
   const expected = { tenant: settings.tenant, officeId: room.officeId, roomId: room.roomId };
   const identity = edgeLinkIdentity(key, expected);
   const handler = createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log,
-    ...(triage !== null ? { triage } : {}) });
+    ...(triage !== null ? { triage } : {}), ...(meeting !== null ? { meeting } : {}) });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createCoreSeatGateNodeListener(handler, { maxBodyBytes: EDGE_LINK_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
   await listenOnEdgeLink(server, paths.socket, settings.gid, ids, { probe });
   return Object.freeze({ socketPath: paths.socket, binding: expected, events: Boolean(eventsRoute), triage: triage !== null,
+    meeting: meeting !== null,
     close: () => closeServer(server) });
 }

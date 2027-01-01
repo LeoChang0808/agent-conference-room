@@ -1,0 +1,263 @@
+// N7-A4: the three seats' meeting through the real-provider connector edge: the edge process (real config, no
+// injected gate) reaches core's meeting path only over core's edge link socket, signed with the edge link key, and
+// core's handler (A2's, a second instance with the edge identity) decides room, chair, seat and authority again over
+// the real N7 core. Core's meetings here run over an in-memory transaction, with the room's own P1 gate and its
+// internal all-seat authority snapshot. No database, TCP port or network; fictional bearers, keys, client and text.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { chmod, chown, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { OfficeAuthError } from "../../cloudflare-room/src/office-auth-fixture.mjs";
+import { newEdgeLinkKeyText } from "../../cloudflare-room/src/office-edge-link-key.mjs";
+import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
+import { createOfficeMcpEventsRuntime } from "../../cloudflare-room/src/office-mcp-events-runtime.mjs";
+import { createMemoryEventsBackend } from "../../cloudflare-room/src/office-mcp-events-store.mjs";
+import { createSyntheticCallback } from "../../cloudflare-room/src/office-mcp-events-synthetic-callback.mjs";
+import { DELIVERY_LIMITS } from "../../cloudflare-room/test/contracts/mcp-events-delivery-cases.mjs";
+import { EVENT_LIMITS, TENANT, driver, seats, sleep } from "../../cloudflare-room/test/contracts/mcp-events-integration-world.mjs";
+import { ROOM, setup, LIMITS } from "../../cloudflare-room/test/contracts/room-seat-authority-cases.mjs";
+import { createRoomMeetingThreads } from "../../cloudflare-room/src/office-room-meeting-thread.mjs";
+import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
+import { edgeLinkPaths, edgeLinkSettings, startEdgeLink } from "../seat-test-runtime/edge-link.mjs";
+import { loadEdgeConfig, startConnectorEdge } from "./edge.mjs";
+
+const ROOT = process.getuid() === 0;
+const EDGE_GID = ROOT ? 64532 : process.getgid();
+const IDS = ROOT ? { uid: 0, gid: 0 } : { uid: process.getuid(), gid: 2147480000 };
+if (ROOT && !process.getgroups().includes(EDGE_GID)) process.setgroups([...process.getgroups(), EDGE_GID]);
+const HOST = "office-test.example.invalid";
+const BINDING = { tenant: TENANT, officeId: ROOM.officeId, roomId: ROOM.roomId };
+const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
+const MEETING_TOOLS = ["office_meeting_contribute", "office_meeting_decide", "office_meeting_open", "office_meeting_read"];
+const realSleep = (ms, signal) => new Promise(resolve => {
+  if (signal?.aborted) return resolve();
+  const timer = setTimeout(resolve, ms);
+  signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+});
+
+/**
+ * Core's strict meetings for this in-memory room: the real N7 core (authority-bound) over an in-memory transaction,
+ * with the room's own P1 gate for inspection and its internal all-seat authority snapshot. Not the PostgreSQL adapter.
+ */
+function coreMeetings(room, now) {
+  let data = new Map();
+  const authority = createSeatCredentialTaskGate({ openStore: room.openStore, ...ROOM, now, limits: LIMITS, requestsPerMinute: 60,
+    cursorTtlMs: 900000, enabled: true, profile: "test-seat", checkpoint: room.checkpoint, internalMeetingAuthority: true });
+  let queue = Promise.resolve();
+  const runInRoom = work => {
+    const attempt = queue.then(async () => {
+      const copy = new Map([...data].map(([key, value]) => [key, structuredClone(value)]));
+      // As Dot's PostgreSQL adapter does: the snapshot authenticates the bearer this transaction inspected.
+      let acting;
+      const result = await work({ get: async key => structuredClone(copy.get(key)), put: async (key, value) => { copy.set(key, structuredClone(value)); },
+        inspect: bearer => { acting = bearer; return room.gate.inspect(bearer); }, authority: () => authority.meetingAuthority(acting),
+        requestOpen: async id => id === REQUEST_ID });
+      data = copy;
+      return result;
+    });
+    queue = attempt.catch(() => {});
+    return attempt;
+  };
+  const threads = createRoomMeetingThreads({ runInRoom, ...ROOM, now, enabled: true, authorityRequired: true });
+  return { threads, inspect: bearer => room.gate.inspect(bearer), data: () => data };
+}
+
+async function world({ events = false, coreMeeting = true, edgeMeeting = true } = {}) {
+  const room = await setup(driver);
+  const now = () => room.clock.value;
+  const root = await mkdtemp(join(tmpdir(), "n5-edge-triage-"));
+  await chmod(root, 0o755);
+  const paths = edgeLinkPaths(join(root, "core"));
+  await mkdir(paths.dir, { recursive: true });
+  if (ROOT) await chown(paths.dir, 0, EDGE_GID);
+  await chmod(paths.dir, 0o2710);
+  const keyText = newEdgeLinkKeyText(BINDING);
+  await mkdir(join(root, "core/secrets/edge-link"), { recursive: true, mode: 0o700 });
+  await writeFile(paths.key, keyText, { mode: 0o600 });
+  await mkdir(join(root, "core/secrets/link"), { recursive: true, mode: 0o700 });
+  const linkSecret = join(root, "core/secrets/link/key.json");
+  await writeFile(linkSecret, JSON.stringify({ keyId: "svc-seat-test-0a0b0c0d", secret: randomBytes(32).toString("base64url") }), { mode: 0o600 });
+  const dirs = {};
+  for (const name of ["s", "control", "key", "dotpair"]) { dirs[name] = join(root, "edge", name); await mkdir(dirs[name], { recursive: true, mode: 0o700 }); }
+  await chmod(join(root, "edge"), 0o700);
+  await writeFile(join(dirs.key, "key.json"), keyText, { mode: 0o600 });
+  await writeFile(join(dirs.control, "run"), "");
+  const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(dirs.s, "edge.sock"),
+    CONNECTOR_EDGE_CONTROL: dirs.control, CONNECTOR_EDGE_CORE_SOCKET: paths.socket, CONNECTOR_EDGE_CORE_UID: String(IDS.uid),
+    CONNECTOR_EDGE_CORE_GID: String(EDGE_GID), CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-test-0a1b2c3d",
+    CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "key.json"), CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: "aioffice-dot-fictional",
+    CONNECTOR_EDGE_DOT_REDIRECT_URI: "https://chatgpt.com/aioffice-fictional-test-callback", CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"),
+    CONNECTOR_EDGE_TENANT: BINDING.tenant, CONNECTOR_EDGE_OFFICE_ID: BINDING.officeId, CONNECTOR_EDGE_ROOM_ID: BINDING.roomId,
+    ...(edgeMeeting ? { CONNECTOR_EDGE_MEETING: "true" } : {}) };
+  const runtime = events ? (() => {
+    const callback = createSyntheticCallback({ hosts: ["dot-callback.office-synthetic.net"] });
+    return createOfficeMcpEventsRuntime({ enabled: true, killSwitch: () => false, tenant: TENANT, ...ROOM, openStore: room.openStore,
+      checkpoint: room.checkpoint, eventsBackend: createMemoryEventsBackend(), sealingKey: randomBytes(32), transport: callback.transport,
+      resolve: callback.resolve, limits: { events: EVENT_LIMITS, delivery: DELIVERY_LIMITS, batchSize: 10, intervalMs: 60000 }, now, sleep });
+  })() : null;
+  const meetings = coreMeetings(room, now);
+  const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT, ...(coreMeeting ? { meeting: true } : {}) }, paths,
+    linkSocket: join(root, "core/link/core.sock"), linkSecret, room: ROOM, eventsTenant: events ? TENANT : null, openStore: room.openStore,
+    checkpoint: room.checkpoint, eventsRoute: runtime?.route ?? null, meeting: coreMeeting ? { threads: meetings.threads, inspect: meetings.inspect } : null,
+    killSwitch: () => false, now, sleep: realSleep, ids: IDS });
+  const edge = await startConnectorEdge(loadEdgeConfig(env), { now });
+  const bearer = await seats(room);
+  bearer.grok = (await room.operator.issue({ seat: "grok", ttlMs: 86400000 })).bearer;
+  return { room, bearer, meetings, socket: env.CONNECTOR_EDGE_SOCKET, core,
+    cleanup: async () => { await edge.close(); await core.close(); await room.cleanup(); await rm(root, { recursive: true, force: true }); } };
+}
+
+function mcp(socketPath, bearer, message, session) {
+  const body = JSON.stringify(message);
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, method: "POST", path: "/mcp", headers: { host: HOST, "x-forwarded-proto": "https",
+      authorization: `Bearer ${bearer}`, "content-type": "application/json", accept: "application/json, text/event-stream",
+      "content-length": Buffer.byteLength(body), ...(session ? { "mcp-session-id": session.id, "mcp-protocol-version": session.version } : {}) } }, res => {
+      const chunks = [];
+      res.on("data", chunk => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+async function open(socketPath, bearer) {
+  const init = await mcp(socketPath, bearer, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: GATEWAY_PROTOCOL_VERSIONS.at(-1),
+    capabilities: {}, clientInfo: { name: "fixture", version: "1" } } });
+  assert.equal(init.status, 200);
+  const session = { id: init.headers["mcp-session-id"], version: JSON.parse(init.body).result.protocolVersion };
+  await mcp(socketPath, bearer, { jsonrpc: "2.0", method: "notifications/initialized" }, session);
+  let next = 2;
+  const rpc = async (method, params) => { const r = await mcp(socketPath, bearer, { jsonrpc: "2.0", id: next++, method, params }, session);
+    return r.status === 200 ? JSON.parse(r.body) : { httpStatus: r.status }; };
+  return { capabilities: JSON.parse(init.body).result.capabilities, rpc,
+    tools: async () => (await rpc("tools/list", {})).result.tools.map(tool => tool.name).filter(name => MEETING_TOOLS.includes(name)).sort(),
+    call: (name, args) => rpc("tools/call", { name, arguments: args }) };
+}
+const payload = reply => {
+  if (!reply.result?.content) throw new Error("unexpected reply " + JSON.stringify(reply));
+  return JSON.parse(reply.result.content[0].text);
+};
+
+const CONTENT = {
+  proposal: seat => ({ text: seat + " proposes a fictional plan", evidence: "fictional evidence", uncertainty: "none known" }),
+  review: seat => ({ reviews: ["dot", "claude", "grok"].filter(peer => peer !== seat).map(of => ({ of, text: seat + " on " + of })) }),
+  revision: seat => ({ text: seat + " agrees", unresolved: [] }),
+};
+const acceptance = [{ id: "c1", check: "A fictional check", evidence: "A fictional note" }];
+const DECISION = { requestId: REQUEST_ID, summary: "Each seat takes one part", evidence: ["dot", "claude", "grok"].map(seat => ({ seat, phase: "revision" })),
+  workstreams: [{ id: "ws-build", owner: "claude", verifier: "grok", title: "Fictional build", acceptance },
+    { id: "ws-fixture", owner: "dot", verifier: "claude", title: "Fictional fixture", acceptance, delegate: "codex" }] };
+const failed = reply => Boolean(reply.error || reply.result?.isError || reply.httpStatus);
+
+for (const events of [false, true]) {
+  test(`core events ${events ? "on" : "off"}: one meeting from open to decision through the edge and the edge link`, async () => {
+    const w = await world({ events });
+    try {
+      const dot = await open(w.socket, w.bearer.dot), claude = await open(w.socket, w.bearer.claude), grok = await open(w.socket, w.bearer.grok);
+      assert.deepEqual(await dot.tools(), MEETING_TOOLS);
+      assert.deepEqual(await claude.tools(), ["office_meeting_contribute", "office_meeting_read"], "open and decide are Dot's");
+      assert.ok(failed(await claude.call("office_meeting_open", { requestId: REQUEST_ID, agenda: "Plan" })));
+      const opened = payload(await dot.call("office_meeting_open", { requestId: REQUEST_ID, agenda: "Plan the fictional request" }));
+      assert.deepEqual([opened.phase, opened.authorityStatus, opened.replayed], ["proposal", "current", false]);
+      const seats = { dot, claude, grok };
+      for (const phase of ["proposal", "review", "revision"]) for (const seat of ["claude", "grok", "dot"]) {
+        const answer = payload(await seats[seat].call("office_meeting_contribute", { requestId: REQUEST_ID, phase, content: CONTENT[phase](seat) }));
+        assert.equal(answer.authorityStatus, "current");
+      }
+      const decided = payload(await dot.call("office_meeting_decide", DECISION));
+      assert.deepEqual([decided.decision.decidedBy, decided.replayed, decided.authorityStatus], ["dot", false, "current"]);
+      const view = payload(await claude.call("office_meeting_read", { requestId: REQUEST_ID }));
+      assert.equal(view.phase, "decided");
+      assert.equal(JSON.stringify(view).match(/generation|epoch|grant|aot_/), null, "no pin, counter, grant or bearer crosses the link");
+      assert.equal(w.meetings.data().get("meeting-thread:" + REQUEST_ID).phase, "decided", "core stored it");
+    } finally { await w.cleanup(); }
+  });
+}
+
+test("core decides again: a revoked seat is refused and the unfinished meeting goes stale; nothing is written", async () => {
+  const w = await world();
+  try {
+    const dot = await open(w.socket, w.bearer.dot), claude = await open(w.socket, w.bearer.claude);
+    payload(await dot.call("office_meeting_open", { requestId: REQUEST_ID, agenda: "Plan the fictional request" }));
+    const before = JSON.stringify([...w.meetings.data()]);
+    await w.room.operator.revoke({ seat: "grok" });
+    assert.ok(failed(await claude.call("office_meeting_contribute", { requestId: REQUEST_ID, phase: "proposal", content: CONTENT.proposal("claude") })));
+    assert.equal(JSON.stringify([...w.meetings.data()]), before);
+    assert.equal(payload(await claude.call("office_meeting_read", { requestId: REQUEST_ID })).authorityStatus, "stale");
+    await w.room.operator.revoke({ seat: "claude" });
+    assert.equal((await claude.call("office_meeting_read", { requestId: REQUEST_ID })).httpStatus, 401);
+  } finally { await w.cleanup(); }
+});
+
+test("both switches are needed: edge on with core off reaches no meeting; core on with edge off lists no tool", async () => {
+  const coreOff = await world({ coreMeeting: false });
+  try {
+    assert.equal(coreOff.core.meeting, false);
+    const dot = await open(coreOff.socket, coreOff.bearer.dot);
+    assert.deepEqual(await dot.tools(), MEETING_TOOLS, "the edge lists them, but core has no meeting path on its edge link");
+    assert.ok(failed(await dot.call("office_meeting_open", { requestId: REQUEST_ID, agenda: "Plan" })));
+    assert.equal(coreOff.meetings.data().size, 0);
+  } finally { await coreOff.cleanup(); }
+  const edgeOff = await world({ edgeMeeting: false });
+  try {
+    const dot = await open(edgeOff.socket, edgeOff.bearer.dot);
+    assert.deepEqual(await dot.tools(), []);
+    assert.ok(failed(await dot.call("office_meeting_open", { requestId: REQUEST_ID, agenda: "Plan" })));
+    assert.equal(edgeOff.meetings.data().size, 0);
+  } finally { await edgeOff.cleanup(); }
+});
+
+test("switches: each absent or exactly true; the edge's needs the Dot client, core's needs the edge link and core's meetings", async () => {
+  const base = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: "/run/e/edge.sock",
+    CONNECTOR_EDGE_CONTROL: "/run/c", CONNECTOR_EDGE_CORE_SOCKET: "/run/l/core.sock", CONNECTOR_EDGE_CORE_UID: "999",
+    CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-test-0a1b2c3d", CONNECTOR_EDGE_SERVICE_KEY: "/run/k/key.json" };
+  const dot = { CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: "aioffice-dot-fictional",
+    CONNECTOR_EDGE_DOT_REDIRECT_URI: "https://chatgpt.com/aioffice-fictional-test-callback", CONNECTOR_EDGE_DOT_PAIRING: "/run/p/pairing.json",
+    CONNECTOR_EDGE_TENANT: TENANT, CONNECTOR_EDGE_OFFICE_ID: ROOM.officeId, CONNECTOR_EDGE_ROOM_ID: ROOM.roomId };
+  assert.equal(loadEdgeConfig({ ...base, ...dot }).meeting, false, "off by default");
+  assert.equal(loadEdgeConfig({ ...base, ...dot, CONNECTOR_EDGE_MEETING: "true" }).meeting, true);
+  for (const value of ["TRUE", "1", "false", ""]) {
+    assert.throws(() => loadEdgeConfig({ ...base, ...dot, CONNECTOR_EDGE_MEETING: value }), { reason: "meeting" }, value);
+  }
+  assert.throws(() => loadEdgeConfig({ ...base, CONNECTOR_EDGE_MEETING: "true" }), { reason: "meeting_dot" });
+  const link = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532", AI_OFFICE_EDGE_LINK_TENANT: TENANT,
+    AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d" };
+  assert.equal(edgeLinkSettings(link).meeting, undefined, "off by default");
+  assert.equal(edgeLinkSettings({ ...link, AI_OFFICE_MEETING: "true", AI_OFFICE_EDGE_LINK_MEETING: "true" }).meeting, true);
+  assert.throws(() => edgeLinkSettings({ ...link, AI_OFFICE_EDGE_LINK_MEETING: "true" }), { code: "E_EDGE_LINK_MEETING" }, "needs core's meetings");
+  for (const value of ["TRUE", "1", "false", ""]) {
+    assert.throws(() => edgeLinkSettings({ ...link, AI_OFFICE_MEETING: "true", AI_OFFICE_EDGE_LINK_MEETING: value }), { code: "E_EDGE_LINK_MEETING" }, value);
+  }
+  assert.throws(() => edgeLinkSettings({ AI_OFFICE_MEETING: "true", AI_OFFICE_EDGE_LINK_MEETING: "true" }), { code: "E_EDGE_LINK_SETTINGS" }, "needs the edge link");
+  const room = await setup(driver);
+  const root = await mkdtemp(join(tmpdir(), "a4-edge-meeting-core-"));
+  try {
+    const common = { paths: edgeLinkPaths(join(root, "core")), linkSocket: join(root, "core/link/core.sock"), linkSecret: join(root, "none.json"),
+      room: ROOM, openStore: room.openStore, checkpoint: room.checkpoint, killSwitch: () => false, now: () => room.clock.value, sleep: realSleep, ids: IDS };
+    const meetings = coreMeetings(room, () => room.clock.value);
+    await assert.rejects(startEdgeLink({ ...common, settings: { gid: EDGE_GID, tenant: TENANT, meeting: true } }), { code: "E_EDGE_LINK_MEETING" });
+    await assert.rejects(startEdgeLink({ ...common, settings: { gid: EDGE_GID, tenant: TENANT }, meeting: { threads: meetings.threads,
+      inspect: meetings.inspect } }), { code: "E_EDGE_LINK_MEETING" });
+  } finally {
+    await room.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("compose: both meeting switches are separate overrides; the plain files keep them off", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const json = path => JSON.parse(readFileSync(join(here, path), "utf8"));
+  assert.deepEqual(json("../seat-test-runtime/compose.edge-link-meeting.json"),
+    { services: { core: { environment: { AI_OFFICE_EDGE_LINK_MEETING: "true" } } } });
+  assert.deepEqual(json("compose.connector-edge-meeting.json"), { services: { "connector-edge": { environment: { CONNECTOR_EDGE_MEETING: "true" } } } });
+  const text = ["../seat-test-runtime/compose.json", "../seat-test-runtime/compose.edge-link.json", "../seat-test-runtime/compose.meeting.json",
+    "compose.connector-edge.json", "compose.connector-edge-triage.json"].map(path => readFileSync(join(here, path), "utf8")).join("\n");
+  assert.equal(text.includes("AI_OFFICE_EDGE_LINK_MEETING"), false);
+  assert.equal(text.includes("CONNECTOR_EDGE_MEETING"), false);
+});

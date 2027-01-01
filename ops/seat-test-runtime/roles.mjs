@@ -99,6 +99,8 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
         edge = await startEdgeLink({ settings: edgeSettings, paths: edgeLinkPaths(dirname(paths.state)), linkSocket: paths.socket,
           linkSecret: paths.linkSecret, room, eventsTenant: events?.tenant ?? null, openStore: scope => createPgRoomStoragePort({ pool, ...scope }),
           checkpoint, eventsRoute: events?.runtime.route ?? null, triage: edgeSettings.triage === true ? triage : null,
+          // N7-A4: the meeting path on the edge link, only with AI_OFFICE_EDGE_LINK_MEETING (which needs AI_OFFICE_MEETING).
+          meeting: edgeSettings.meeting === true ? (await import("./edge-link-meeting.mjs")).edgeLinkMeetingSource({ pool, room, checkpoint, now }) : null,
           killSwitch: killSwitchAt(paths.control), now, sleep, log });
       } catch (error) {
         await closeServer(server);

@@ -38,6 +38,10 @@
 //                              the Test room this edge's gateway serves (server-selected); the Dot client is bound to it
 //   CONNECTOR_EDGE_TASK_TRIAGE absent (off) or exactly "true" (N5): Dot's two triage tools of owner task requests, only
 //                              with the Dot client; core must run the triage over its edge link (AI_OFFICE_EDGE_LINK_TRIAGE)
+//   CONNECTOR_EDGE_MEETING     absent (off) or exactly "true" (N7-A4): the four meeting tools (open and decide for Dot,
+//                              read and contribute for each seat), only with the Dot client (its key is bound to the Dot
+//                              room); forwarded on the same edge link socket and key to core's meeting path
+//                              (AI_OFFICE_EDGE_LINK_MEETING), where core decides everything again
 import { randomBytes } from "node:crypto";
 import { promises as fs, readdirSync } from "node:fs";
 import { createServer, request } from "node:http";
@@ -49,6 +53,7 @@ import { overlapDirs } from "../../cloudflare-room/src/office-connector-pairing-
 import { createCoreSeatGateClient } from "../../cloudflare-room/src/office-core-seat-gate-client.mjs";
 import { EDGE_LINK_HOST, edgeLinkIdentity, readEdgeLinkKeyFile } from "../../cloudflare-room/src/office-edge-link-key.mjs";
 import { createCoreEventsClient } from "../../cloudflare-room/src/office-mcp-events-core-client.mjs";
+import { createMeetingLinkClient, meetingGateOperations } from "../../cloudflare-room/src/office-meeting-link-client.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 
 // First-Test values, well inside each module's bounds. Not a production policy.
@@ -59,6 +64,8 @@ export const EDGE_OAUTH_LIMITS = Object.freeze({ pendingTtlMs: 600000, codeTtlMs
   requestsPerMinute: 30, maxFormBytes: 2048, callTimeoutMs: 5000 });
 export const EDGE_CLIENT_LIMITS = Object.freeze({ timeoutMs: 4500, maxOutstanding: 16, maxResponseBytes: 65536 });
 export const EDGE_EVENTS_CLIENT_LIMITS = Object.freeze({ timeoutMs: 4500, maxOutstanding: 4, maxResponseBytes: 65536 });
+// A decided meeting view can hold every contribution and the decision; still inside A2's client bounds.
+export const EDGE_MEETING_CLIENT_LIMITS = Object.freeze({ timeoutMs: 4500, maxOutstanding: 4, maxResponseBytes: 262144 });
 export const EDGE_LISTENER_LIMITS = Object.freeze({ maxBodyBytes: 16384, bodyTimeoutMs: 5000, maxHeaderCount: 48 });
 export const BEARER_PATTERN = /^aot_[A-Za-z0-9_-]{43}$/;
 
@@ -69,7 +76,7 @@ const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTO
   "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
-  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE"];
+  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE", "CONNECTOR_EDGE_MEETING"];
 const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
   "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
@@ -106,6 +113,9 @@ export function loadEdgeConfig(env) {
   // N5: Dot's triage tools, only beside the Dot client (its key is bound to the Dot room); the gateway lists them to Dot only.
   if (env.CONNECTOR_EDGE_TASK_TRIAGE !== undefined && env.CONNECTOR_EDGE_TASK_TRIAGE !== "true") throw usage("task_triage");
   if (env.CONNECTOR_EDGE_TASK_TRIAGE === "true" && !dot) throw usage("task_triage_dot");
+  // N7-A4: the meeting tools, likewise only beside the Dot client; the gateway lists open and decide to Dot only.
+  if (env.CONNECTOR_EDGE_MEETING !== undefined && env.CONNECTOR_EDGE_MEETING !== "true") throw usage("meeting");
+  if (env.CONNECTOR_EDGE_MEETING === "true" && !dot) throw usage("meeting_dot");
   // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
   for (const settings of [oauth, dot].filter(Boolean)) {
@@ -117,7 +127,7 @@ export function loadEdgeConfig(env) {
   if (ownDirs.some(dir => overlapDirs(dir, dirname(coreSocket)))) throw usage("core_socket_shared");
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreSocket, coreUid: ids[0], coreGid: ids[1], serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
-    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true" });
+    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true", meeting: env.CONNECTOR_EDGE_MEETING === "true" });
 }
 
 /**
@@ -302,7 +312,7 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
     if (settings.codePath && await fs.readdir(dirname(settings.codePath)).then(() => true, () => false)) throw usage("code_dir_visible");
   }
   const killSwitch = controlKillSwitch(config.controlDir);
-  let seatGate = gate, events = injectedEvents;
+  let seatGate = gate, events = injectedEvents, meetingOps = {};
   if (!seatGate) {
     await checkCoreSocket(config);
     const identity = await readServiceIdentity(config.serviceKeyPath, config.dot ? { ...config.dot.room } : undefined);
@@ -312,10 +322,18 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
     // Core's MCP Events go over the same link for the Dot seat only (core checks the seat itself as well).
     if (config.dot) events = createCoreEventsClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity,
       limits: EDGE_EVENTS_CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
+    // N7-A4: the meeting operations over the same link socket and key, for the Dot room (core refuses any other room).
+    if (config.meeting) {
+      const client = createMeetingLinkClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity, limits: EDGE_MEETING_CLIENT_LIMITS,
+        room: { environment: "test", officeId: config.dot.room.officeId, roomId: config.dot.room.roomId }, now,
+        random: size => randomBytes(size), transport });
+      const inspect = seatGate.inspect;
+      meetingOps = meetingGateOperations({ client, inspect: (bearer, options) => inspect(bearer, options) });
+    }
   }
-  const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: seatGate, allowedHost: config.publicHost,
+  const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: { ...seatGate, ...meetingOps }, allowedHost: config.publicHost,
     bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
-    ...(events ? { events } : {}), triageTools: config.triage === true });
+    ...(events ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true });
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),
