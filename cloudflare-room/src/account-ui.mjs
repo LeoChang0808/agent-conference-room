@@ -107,7 +107,7 @@ textarea{resize:vertical;min-height:96px}#task-form label+input,#task-form label
 .task-list{list-style:none;margin:0 0 16px;padding:0;display:grid;gap:8px}
 .task-list li{padding:10px 12px;border:1px solid #d7e5eb;border-radius:10px;background:#f7fafc;overflow-wrap:anywhere}
 .task-list strong{display:block}.task-list small{display:block;color:#536c7b}.task-list p{margin:6px 0 0;white-space:pre-wrap;color:#34495a}
-.task-note{font-size:.9rem}.task-links{list-style:none;margin:8px 0 0;padding:0 0 0 12px;border-left:3px solid #c5dbe5;display:grid;gap:6px}
+.meeting-freshness{margin-top:5px;color:#835624!important;font-weight:650}.task-note{font-size:.9rem}.task-links{list-style:none;margin:8px 0 0;padding:0 0 0 12px;border-left:3px solid #c5dbe5;display:grid;gap:6px}
 .task-links li{padding:6px 8px;background:#fff}#task-requests h3{font-size:1.05rem;margin:18px 0 8px}
 .google{width:100%;background:#fff;color:#183149;border:1px solid #9cb3c4}.secondary{background:#e6eef4;color:#193c54}
 .divider{display:flex;align-items:center;gap:10px;margin:17px 0;color:#536c7b;font-size:.85rem}
@@ -162,6 +162,9 @@ const copy = {
     noLastEvent:"不在目前讀取的事件內",
     meetingShow:"顯示討論狀態", meetingNone:"這個需求沒有已記錄的討論。", meetingUnknown:"目前無法讀取這個需求的討論狀態，不代表沒有討論。",
     meetingRetry:"再讀一次討論狀態",
+    meetingStale:"已 1 分鐘以上未更新；以下僅為上次讀取的紀錄，不代表目前狀態。",
+    meetingReadTimeUnknown:"伺服器讀取時間無法確認。",
+    meetingWatchHelp:"只自動讀取最近選擇的待處理需求，每 30 秒一次，最多 5 分鐘；讀取不代表任何席位在線或被喚醒。",
     "summary.closed":"整體：所有任務已結案", "summary.checked":"整體：所有任務已核對", "summary.waiting":"整體：有任務等待 Dot 核對",
     "summary.cancelled":"整體：有任務已取消，請看各任務", "summary.progress":"整體：進行中", "summary.unknown":"整體：部分任務狀態未知",
     "state.assigned":"已指派", "state.acknowledged":"已確認", "state.in_progress":"進行中", "state.blocked":"受阻", "state.reported":"已回報，待核對",
@@ -212,6 +215,9 @@ const copy = {
     meetingShow:"Show discussion status", meetingNone:"No discussion is recorded for this request.",
     meetingUnknown:"This request's discussion status can't be read right now; that doesn't mean there is none.",
     meetingRetry:"Read discussion status again",
+    meetingStale:"Not refreshed for at least a minute; this is the previous snapshot, not current status.",
+    meetingReadTimeUnknown:"The server's read time cannot be confirmed.",
+    meetingWatchHelp:"Only the most recently selected pending request refreshes every 30 seconds, for up to 5 minutes. Reading does not prove seat presence or a wake.",
     "summary.closed":"Overall: every task is closed", "summary.checked":"Overall: every task has been checked", "summary.waiting":"Overall: a task is waiting for Dot's check",
     "summary.cancelled":"Overall: a task was cancelled; see each task", "summary.progress":"Overall: in progress", "summary.unknown":"Overall: some task states are unknown",
     "state.assigned":"Assigned", "state.acknowledged":"Acknowledged", "state.in_progress":"In progress", "state.blocked":"Blocked", "state.reported":"Reported, awaiting check",
@@ -264,6 +270,7 @@ function render() {
   renderLink();
   document.querySelectorAll(".panel button").forEach(button => { button.disabled = busy; });
   renderTasks();
+  scheduleMeetingTimer();
 }
 
 async function refresh() {
@@ -504,21 +511,71 @@ const taskPanel = $("task-requests");
 const SEATS = { dot:"Dot", claude:"Claude Duet", grok:"Grok Bot" };
 const REQUEST_STATUSES = ["pending","accepted","declined"];
 let taskIntent, taskNotice = "", taskBusy = false, taskRequests, taskBoard;
-// N7 (B3): one request's meeting status, fetched only when the owner asks for it, and only when the server mounted the
-// reader (#meeting-status-on exists). It is drawn by the Office meeting view the page loads beside this script; what
-// it shows is only what the server returned, and nothing here acts on it.
+// N7 (B3): a read-only meeting snapshot; the owner must opt in to selecting a request. The
+// most recently selected pending request can refresh for a short, finite window while visible.
+// Neither the timer nor any snapshot establishes agent presence, wake, or authorization.
 const meetingPanel = Boolean($("meeting-status-on"));
 const MEETING_REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// Each selected request (one the owner pressed) keeps its own read. Every read carries a number and only the newest read
-// for that request may land, so a slower older answer never covers a newer one. Unknown is never kept: it offers a
-// retry, and #task-reload reads every selected request again. A read that doesn't answer in time becomes unknown.
 const meetings = new Map();
 const MEETING_TIMEOUT_MS = 15000;
-let meetingSeq = 0, taskReadSeq = 0;
+const MEETING_REFRESH_MS = 30000;
+const MEETING_STALE_MS = 60000;
+const MEETING_WATCH_MS = 300000;
+const ACTIVE_MEETING_PHASES = ["proposal", "review", "revision", "awaiting_decision"];
+let meetingSeq = 0, taskReadSeq = 0, meetingTimer, meetingWatch;
+const meetingTick = () => typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+const meetingAge = entry => Math.max(0, Date.now() - entry.receivedAt, meetingTick() - entry.receivedTick);
+const snapshot = entry => entry.state === "none" || entry.state === "shown";
+function stopMeetingTimer() {
+  if (meetingTimer !== undefined && typeof clearTimeout === "function") clearTimeout(meetingTimer);
+  meetingTimer = undefined;
+}
 function clearMeetings() {
+  stopMeetingTimer();
+  meetingWatch = undefined;
   for (const entry of meetings.values()) entry.abort?.();
   meetings.clear();
 }
+function watchMeeting(requestId) {
+  meetingWatch = { requestId, until:Date.now() + MEETING_WATCH_MS, untilTick:meetingTick() + MEETING_WATCH_MS };
+}
+function watchedSnapshot() {
+  if (!meetingWatch || Date.now() >= meetingWatch.until || meetingTick() >= meetingWatch.untilTick ||
+      busy || taskBusy || document.hidden || state !== "workspace") return null;
+  const request = taskRequests?.requests.find(row => row.requestId === meetingWatch.requestId);
+  const entry = meetings.get(meetingWatch.requestId);
+  if (request?.status !== "pending" || !entry || !snapshot(entry)) return null;
+  // No persisted meeting yet may turn into an open meeting; unknown/error is never a claimed absence.
+  // A terminal or explicitly retired meeting stops automatic reads. Unconfirmed authority stays unconfirmed.
+  if (entry.state === "shown" && (!ACTIVE_MEETING_PHASES.includes(entry.meeting.phase) ||
+      !["current", "unconfirmed"].includes(entry.meeting.authorityStatus) ||
+      globalThis.officeMeetingView?.presentMeeting(entry.meeting).state !== entry.meeting.phase)) return null;
+  return { requestId:meetingWatch.requestId, entry };
+}
+// One timer, never a hidden/background loop. Old snapshots (including terminal ones) receive an
+// age label. Only the explicit active selection may issue a GET. The timer never sends a wake or mutation.
+function scheduleMeetingTimer() {
+  stopMeetingTimer();
+  if (!meetingPanel || state !== "workspace" || !taskRequests || document.hidden || typeof setTimeout !== "function") return;
+  let wait = Infinity;
+  for (const entry of meetings.values()) if (snapshot(entry) && meetingAge(entry) < MEETING_STALE_MS) {
+    wait = Math.min(wait, MEETING_STALE_MS - meetingAge(entry));
+  }
+  const active = watchedSnapshot();
+  if (active) wait = Math.min(wait, Math.max(0, MEETING_REFRESH_MS - meetingAge(active.entry)));
+  if (Number.isFinite(wait)) meetingTimer = setTimeout(meetingTimerTick, Math.max(1, Math.ceil(wait)));
+}
+function meetingTimerTick() {
+  stopMeetingTimer();
+  if (!meetingPanel || document.hidden || state !== "workspace") return;
+  const active = watchedSnapshot();
+  if (active && meetingAge(active.entry) >= MEETING_REFRESH_MS) void readMeeting(active.requestId).then(render);
+  render();
+}
+if (meetingPanel) document.addEventListener?.("visibilitychange", () => {
+  if (document.hidden) stopMeetingTimer();
+  else meetingTimerTick();
+});
 function meetingButton(requestId, key) {
   const button = node("button", label(key), "secondary");
   button.type = "button";
@@ -529,23 +586,36 @@ function meetingBlock(requestId) {
   const box = node("div", undefined, "task-meeting");
   const entry = meetings.get(requestId);
   const view = globalThis.officeMeetingView;
-  const readAt = () => entry.checkedAt && at(entry.checkedAt) ? [node("small", label("taskReadAt") + " " + at(entry.checkedAt))] : [];
+  const readAt = () => entry.checkedAt && at(entry.checkedAt) ?
+    node("small", label("taskReadAt") + " " + at(entry.checkedAt)) : node("small", label("meetingReadTimeUnknown"));
+  const snapshotNotice = () => {
+    if (meetingAge(entry) >= MEETING_STALE_MS) {
+      const stale = node("small", label("meetingStale"), "meeting-freshness");
+      stale.setAttribute("role", "status");
+      box.append(stale);
+    }
+  };
+  const snapshotFooter = () => box.append(readAt(), meetingButton(requestId, "meetingRetry"));
   if (!entry) box.append(meetingButton(requestId, "meetingShow"));
   else if (entry.state === "loading") box.append(node("small", label("working")));
-  else if (entry.state === "none") box.append(node("small", label("meetingNone")), ...readAt());
+  else if (entry.state === "none") { snapshotNotice(); box.append(node("small", label("meetingNone"))); snapshotFooter(); }
   else if (entry.state === "shown" && view) {
+    snapshotNotice();
     const cut = taskBoard?.board.truncated;
     const board = taskBoard ? { tasks: taskBoard.board.tasks, events: taskBoard.board.events,
       ...(cut && typeof cut === "object" ? { truncated: { tasks: cut.tasks === true, events: cut.events === true } } : {}) } : null;
-    view.renderMeeting(document, box, view.presentMeeting(entry.meeting, { locale: language === "en" ? "en" : "zh-TW", board }));
-    box.append(...readAt());
+    const content = node("div");
+    view.renderMeeting(document, content, view.presentMeeting(entry.meeting, { locale: language === "en" ? "en" : "zh-TW", board }));
+    box.append(content);
+    snapshotFooter();
   } else box.append(node("small", label("meetingUnknown")), meetingButton(requestId, "meetingRetry"));
   return box;
 }
 // Starts a new read for one request and returns when it has landed or been superseded. Only the read whose number is
 // still the request's current one may write; an older read is aborted where the page can, and ignored either way.
 function readMeeting(requestId) {
-  if (!MEETING_REQUEST.test(requestId)) return Promise.resolve();
+  if (!meetingPanel || state !== "workspace" || !MEETING_REQUEST.test(requestId) ||
+      !taskRequests?.requests.some(row => row.requestId === requestId)) return Promise.resolve();
   meetings.get(requestId)?.abort?.();
   const token = ++meetingSeq;
   const controller = typeof AbortController === "function" ? new AbortController() : undefined;
@@ -566,10 +636,12 @@ function readMeeting(requestId) {
       }
     } catch { next = { state: "unknown" }; }
     finally { if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer); }
-    if (state === "workspace" && meetings.get(requestId)?.token === token) meetings.set(requestId, { ...next, token });
+    if (state === "workspace" && meetings.get(requestId)?.token === token) meetings.set(requestId, { ...next, token, receivedAt:Date.now(), receivedTick:meetingTick() });
   })();
 }
 async function loadMeeting(requestId) {
+  if (!meetingPanel || state !== "workspace" || !taskRequests?.requests.some(row => row.requestId === requestId)) return;
+  watchMeeting(requestId);
   const read = readMeeting(requestId);
   render();
   await read;
@@ -578,12 +650,14 @@ async function loadMeeting(requestId) {
 // #task-reload: read the selected requests again beside the list and the board; a request no longer listed is dropped.
 function reloadMeetings() {
   if (!meetingPanel) return;
+  if (meetingWatch && meetings.has(meetingWatch.requestId)) watchMeeting(meetingWatch.requestId);
   for (const requestId of [...meetings.keys()]) void readMeeting(requestId).then(render);
 }
 function dropUnlistedMeetings() {
   if (!taskRequests) { clearMeetings(); return; }
   const listed = new Set(taskRequests.requests.map(request => request.requestId));
   for (const [requestId, entry] of [...meetings]) if (!listed.has(requestId)) { entry.abort?.(); meetings.delete(requestId); }
+  if (meetingWatch && !listed.has(meetingWatch.requestId)) meetingWatch = undefined;
 }
 const label = key => copy[language][key] ?? "";
 const at = value => {
@@ -844,6 +918,7 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
     // N7 (B3): the meeting status reader, only beside the task requests; the view scripts load beside app.js.
     if (meetingStatus === true) {
       body = body.replace('<section id="task-requests"', '<div id="meeting-status-on" hidden></div><section id="task-requests"')
+        .replace('<form id="task-form">', '<p class="task-note" data-copy="meetingWatchHelp">只自動讀取最近選擇的待處理需求，每 30 秒一次，最多 5 分鐘；讀取不代表任何席位在線或被喚醒。</p><form id="task-form">')
         .replace('<script type="module" src="/account/app.js"></script>',
           '<script type="module" src="/account/app.js"></script>\n<script type="module" src="/account/meeting-panel.js"></script>');
     }

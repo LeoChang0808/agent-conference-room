@@ -22,14 +22,18 @@ const decided = id => ownerStatusFromStoredProjection({ schema: "ai-office.meeti
 const URL1 = `/api/task-requests/${R1}/meeting`, URL2 = `/api/task-requests/${R2}/meeting`;
 const ok = body => ({ status: 200, ok: true, json: async () => body });
 const SHOWN = id => ok({ available: true, meeting: decided(id), checkedAt: "2027-01-01T09:30:00.000Z" });
+const ACTIVE = (id, phase = "proposal", authorityStatus = "unconfirmed") => ok({ available: true,
+  meeting: { ...ownerStatusFromStoredProjection({ schema:"ai-office.meeting-thread.v2", agenda:"Plan the fictional launch",
+    phase, version:4, submitted:phase === "awaiting_decision" ? [] : ["dot"], decision:null }, id), authorityStatus },
+  checkedAt:"2027-01-01T09:32:00.000Z" });
 const NONE = ok({ available: true, meeting: null, checkedAt: "2027-01-01T09:31:00.000Z" });
 const DOWN = { status: 503, ok: false, json: async () => ({ available: false }) };
 
 const ZH = { show: "顯示討論狀態", none: "這個需求沒有已記錄的討論。", unknown: "目前無法讀取這個需求的討論狀態，不代表沒有討論。",
-  retry: "再讀一次討論狀態", decision: "Dot 的決定（主持人決定，不代表三席一致同意）", working: "正在處理…" };
+  retry: "再讀一次討論狀態", stale: "已 1 分鐘以上未更新", decision: "Dot 的決定（主持人決定，不代表三席一致同意）", working: "正在處理…" };
 const EN = { show: "Show discussion status", none: "No discussion is recorded for this request.",
   unknown: "This request's discussion status can't be read right now; that doesn't mean there is none.",
-  retry: "Read discussion status again" };
+  retry: "Read discussion status again", stale: "Not refreshed for at least a minute" };
 
 function fakeNode(tag, id) {
   return { tag, id, hidden: false, disabled: false, value: "", textContent: "", className: "", type: "", dataset: {}, children: [], listeners: {},
@@ -46,6 +50,13 @@ async function page({ requests = [R1, R2] } = {}) {
   const nodes = new Map([...html.matchAll(/\sid="([^"]+)"/g)].map(([, id]) => [id, fakeNode("x", id)]));
   const langs = ["zh", "en"].map(lang => Object.assign(fakeNode("button"), { dataset: { lang } }));
   const calls = [], held = {}, timers = [];
+  let now = Date.parse("2027-01-01T09:31:00.000Z");
+  let visibility;
+  const document = { hidden:false, addEventListener(event, callback) { if (event === "visibilitychange") visibility=callback; },
+    documentElement: {}, title: "", cookie: "__Host-office-csrf-test=fictional", body: { dataset: { profile: "local-preview", testSeat: "true" } },
+    getElementById: id => nodes.get(id) ?? null, querySelectorAll: selector => selector === "[data-lang]" ? langs : [],
+    createElement: tag => fakeNode(tag) };
+  class FakeDate extends Date { static now() { return now; } }
   let denyList = false, denyWorkspace = false;
   const rows = () => requests.map(id => ({ requestId: id, requestKey: "k".repeat(32), title: "Fictional " + id[0], description: "",
     status: "pending", createdAt: "2027-01-01T00:00:00.000Z" }));
@@ -68,12 +79,10 @@ async function page({ requests = [R1, R2] } = {}) {
     throw new Error("unexpected fetch " + path);
   };
   runInNewContext(await accountUi("/account/app.js", true).text(), {
-    document: { documentElement: {}, title: "", cookie: "__Host-office-csrf-test=fictional", body: { dataset: { profile: "local-preview", testSeat: "true" } },
-      getElementById: id => nodes.get(id) ?? null, querySelectorAll: selector => selector === "[data-lang]" ? langs : [],
-      createElement: tag => fakeNode(tag) },
-    fetch, URL, URLSearchParams, Error, Number, JSON, String, Array, Map, Set, Date, Promise, Uint8Array, TypeError, btoa, RegExp, Boolean, Object,
+    document,
+    fetch, URL, URLSearchParams, Error, Number, JSON, String, Array, Map, Set, Date:FakeDate, Promise, Uint8Array, TypeError, btoa, RegExp, Boolean, Object,
     AbortController,
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms, due:now+ms }); return timers.length; },
     clearTimeout: id => { if (timers[id - 1]) timers[id - 1].cleared = true; },
     crypto: { getRandomValues: bytes => bytes },
     location: { href: "http://127.0.0.1:18080/account" }, history: { replaceState() {} },
@@ -100,6 +109,10 @@ async function page({ requests = [R1, R2] } = {}) {
     fail: async (path, n) => { held[path][n].reject(new TypeError("network down")); await settle(); },
     expire: async () => { for (const timer of timers) if (!timer.cleared && !timer.fired) { timer.fired = true; timer.fn(); } await settle(); },
     english: async () => { langs[1].listeners.click(); await settle(); },
+    advance: async ms => { now += ms; for (const timer of [...timers]) if (!timer.cleared && !timer.fired && timer.due <= now) {
+      timer.fired = true; timer.fn();
+    } await settle(); },
+    hidden: async value => { document.hidden=value; visibility(); await settle(); },
   };
 }
 
@@ -218,7 +231,7 @@ test("a read that doesn't answer in time becomes unknown with a retry, and its l
   await p.press(R1, ZH.retry);
   await p.release(URL1, 1, SHOWN(R1));
   assert.ok(p.text(R1).includes(DECISION.summary));
-  assert.ok(p.timers.every(timer => timer.cleared || timer.fired), "no deadline is left running after the read lands");
+  assert.ok(p.timers.filter(timer => timer.ms === 15000).every(timer => timer.cleared || timer.fired), "no fetch deadline is left running after the read lands");
 });
 
 test("a request no longer listed after reload is dropped, and its reply lands nowhere", async () => {
@@ -253,4 +266,94 @@ test("auth refresh discards the former identity's meeting, including a late pend
  await p.release(URL1,1,SHOWN(R1));
  p.denyWorkspace(false); await p.refreshIdentity();
  assert.ok(p.text(R1).includes(ZH.show)); assert.ok(!p.text(R1).includes(DECISION.summary));
+});
+
+
+test("only the latest selected pending meeting refreshes at 30s; superseded selected snapshots visibly age", async () => {
+ const p=await page();
+ assert.equal(p.meetingCalls(URL1),0);
+ await p.advance(60000);
+ assert.equal(p.meetingCalls(URL1),0,"unselected request never auto-reads");
+ await p.press(R1); await p.release(URL1,0,ACTIVE(R1));
+ await p.press(R2); await p.release(URL2,0,NONE);
+ await p.advance(29999);
+ assert.equal(p.meetingCalls(URL2),1);
+ await p.advance(1);
+ assert.equal(p.meetingCalls(URL1),1); assert.equal(p.meetingCalls(URL2),2);
+ await p.release(URL2,1,ACTIVE(R2,"review"));
+ await p.advance(30000);
+ assert.equal(p.meetingCalls(URL2),3);
+ assert.ok(p.text(R1).includes(ZH.stale)); assert.ok(p.button(R1,ZH.retry));
+ assert.ok(p.text(R1).includes("只顯示已寫入的提交，不代表任何席位是否在線"));
+ await p.release(URL2,2,SHOWN(R2));
+ await p.advance(30000);
+ assert.equal(p.meetingCalls(URL2),3,"decided stops periodic read");
+ await p.advance(30000);
+ assert.ok(p.text(R2).includes(ZH.stale));
+ assert.ok(p.text(R2).includes(DECISION.summary),"last read remains marked as a snapshot");
+ await p.english(); assert.ok(p.text(R1).includes(EN.stale)); assert.ok(p.text(R2).includes(EN.stale));
+ await p.press(R2,EN.retry); await p.release(URL2,3,NONE);
+ assert.ok(!p.text(R2).includes(EN.stale),"fresh successful read clears stale");
+});
+
+test("automatic watch ends after 5 minutes even with a pending request, each read gets only the usual deadline", async () => {
+ const p=await page();
+ await p.press(R1); await p.release(URL1,0,ACTIVE(R1,"awaiting_decision"));
+ for(let i=1;i<10;i++){
+   await p.advance(30000);
+   assert.equal(p.meetingCalls(URL1),i+1);
+   await p.release(URL1,i,ACTIVE(R1,"awaiting_decision"));
+ }
+ await p.advance(30000);
+ assert.equal(p.meetingCalls(URL1),10,"watch is finite; no tenth automatic call");
+ await p.advance(30000);
+ assert.ok(p.text(R1).includes(ZH.stale));
+ await p.advance(600000);
+ assert.equal(p.meetingCalls(URL1),10);
+ assert.ok(p.timers.every(timer=>timer.cleared||timer.fired),"no timer left after the expired watch and stale display");
+});
+
+test("hidden page does not poll; return within the watch rereads, unknown stops, and retired authority never polls", async () => {
+ const p=await page();
+ await p.press(R1); await p.release(URL1,0,ACTIVE(R1));
+ await p.hidden(true); await p.advance(90000);
+ assert.equal(p.meetingCalls(URL1),1);
+ await p.hidden(false); assert.equal(p.meetingCalls(URL1),2);
+ await p.release(URL1,1,DOWN);
+ await p.advance(120000); assert.equal(p.meetingCalls(URL1),2);
+ assert.ok(p.text(R1).includes(ZH.unknown));
+ await p.press(R1,ZH.retry); await p.release(URL1,2,ACTIVE(R1,"proposal","stale"));
+ await p.advance(60000);
+ assert.equal(p.meetingCalls(URL1),3); assert.ok(p.text(R1).includes(ZH.stale));
+ assert.ok(p.button(R1,ZH.retry));
+ await p.hidden(true); await p.advance(600000); await p.hidden(false);
+ assert.equal(p.meetingCalls(URL1),3);
+});
+
+test("logout and denied list invalidate a watched snapshot, including older in-flight automatic read", async () => {
+ const p=await page();
+ await p.press(R1); await p.release(URL1,0,ACTIVE(R1));
+ await p.advance(30000); assert.equal(p.meetingCalls(URL1),2);
+ p.denyWorkspace(true); await p.logout();
+ assert.equal(p.held[URL1][1].signal.aborted,true);
+ await p.release(URL1,1,ACTIVE(R1)); await p.advance(120000);
+ assert.equal(p.meetingCalls(URL1),2);
+ p.denyWorkspace(false); await p.refreshIdentity(); assert.ok(p.text(R1).includes(ZH.show));
+ await p.press(R1); await p.release(URL1,2,NONE);
+ p.denyList(true); await p.reload();
+ assert.equal(p.held[URL1][3].signal.aborted,true);
+ await p.release(URL1,3,ACTIVE(R1)); await p.advance(120000);
+ assert.equal(p.meetingCalls(URL1),4);
+ p.denyList(false); await p.submit(); assert.ok(p.text(R1).includes(ZH.show));
+});
+
+test("manual reload supersedes automatic in-flight read exactly like an explicit read", async () => {
+ const p=await page();
+ await p.press(R1); await p.release(URL1,0,ACTIVE(R1));
+ await p.advance(30000); assert.equal(p.meetingCalls(URL1),2);
+ await p.reload(); assert.equal(p.meetingCalls(URL1),3);
+ assert.equal(p.held[URL1][1].signal.aborted,true);
+ await p.release(URL1,2,NONE);
+ await p.release(URL1,1,SHOWN(R1));
+ assert.ok(p.text(R1).includes(ZH.none)); assert.ok(!p.text(R1).includes(DECISION.summary));
 });
