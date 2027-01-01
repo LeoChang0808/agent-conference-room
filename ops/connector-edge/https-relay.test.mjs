@@ -9,9 +9,11 @@ import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createConnectorEdge } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { CLAUDE_HOSTED_REDIRECT_URI, createConnectorEdge, createMemoryPairingStore, sealPairing } from "../../cloudflare-room/src/office-connector-edge.mjs";
+import { createHash } from "node:crypto";
+import { handleIngress } from "../connector-ingress-worker/worker.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { EDGE_GATEWAY_LIMITS, EDGE_LISTENER_LIMITS } from "./edge.mjs";
+import { EDGE_GATEWAY_LIMITS, EDGE_LISTENER_LIMITS, EDGE_OAUTH_LIMITS } from "./edge.mjs";
 import { connect as netConnect } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { link, symlink } from "node:fs/promises";
@@ -70,20 +72,23 @@ async function fakeEdge(dir) {
 }
 
 /** The real connector edge and MCP gateway on a Unix socket, over a stand-in seat gate (one fictional Claude bearer). */
-async function realEdge(dir) {
+async function realEdge(dir, oauth = false) {
   const denied = () => Object.assign(new Error("denied"), { code: "E_UNAUTHENTICATED", status: 401 });
   const scopes = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
-  const gate = { inspect: async bearer => { if (bearer !== BEARER) throw denied(); return { seat: "claude", scopes: [...scopes] }; } };
+  const gate = { inspect: async bearer => { if (bearer !== BEARER) throw denied(); return { seat: "claude", scopes: [...scopes], expiresAt: Date.now() + 3600000 }; } };
   for (const op of ["write", "readTask", "readEvent", "readInbox", "ackInbox"]) gate[op] = async () => ({ op });
   const sleep = (ms, signal) => new Promise(ok => { const t = setTimeout(ok, ms); signal?.addEventListener("abort", () => { clearTimeout(t); ok(); }); });
   const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate, allowedHost: HOST, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/,
     limits: EDGE_GATEWAY_LIMITS, now: Date.now, sleep });
-  const edge = createConnectorEdge({ enabled: true, killSwitch: () => false, publicHost: HOST, gateway, now: Date.now, sleep });
+  const clientId="aioffice-csrf-fixture";
+  const pairing=oauth?sealPairing({bearer:BEARER,bearerExpiresAt:Date.now()+3500000,clientId,ttlMs:600000,now:Date.now}):null;
+  const edge = createConnectorEdge({ enabled: true, killSwitch: () => false, publicHost: HOST, gateway, now: Date.now, sleep,
+    ...(oauth?{oauth:{enabled:true,clientId,pairings:createMemoryPairingStore(pairing.record),inspect:gate.inspect,limits:EDGE_OAUTH_LIMITS}}:{}) });
   const server = createServer(createGatewayNodeListener(edge, EDGE_LISTENER_LIMITS));
   const socketPath = join(dir, "edge.sock");
   await new Promise(ok => server.listen(socketPath, ok));
   await chmod(socketPath, 0o600);
-  return { seen: [], behaviour: {}, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
+  return { seen: [], behaviour: {}, socketPath, pairingCode:pairing?.code,clientId, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
 }
 
 async function world(options = {}) {
@@ -105,7 +110,7 @@ async function build(dir, opened, { oauth = false, unix = false, real = false })
   for (const d of [edgeDir, control, listenDir]) await mkdir(d, { mode: 0o700 });
   await chmod(listenDir, 0o700);
   await writeFile(join(control, "run"), "");
-  const edge = real ? await realEdge(edgeDir) : await fakeEdge(edgeDir);
+  const edge = real ? await realEdge(edgeDir,oauth) : await fakeEdge(edgeDir);
   opened.push(() => edge.close());
   const env = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: unix ? join(listenDir, "relay.sock") : "127.0.0.1:0",
     CONNECTOR_RELAY_TLS_CERT: tls.certPath, CONNECTOR_RELAY_TLS_KEY: tls.keyPath, CONNECTOR_RELAY_EDGE_SOCKET: edge.socketPath,
@@ -573,4 +578,61 @@ test("A2.2: replacing the edge socket or its directory after start, even as the 
     await second?.close();
     await v.close().catch(() => {});
   }
+});
+
+test("actual Worker -> mTLS relay -> real OAuth edge: only genuine same-origin consent, token and MCP browser Origin still denied", async()=>{
+ const w=await world({oauth:true,real:true});const origin="https://"+HOST;
+ const bindingCalls=[];
+ try{
+  const binding={fetch:async req=>{
+   const u=new URL(req.url),headers=Object.fromEntries(req.headers);bindingCalls.push(headers);
+   const body=req.body?Buffer.from(await req.arrayBuffer()).toString("utf8"):"";
+   const res=await w.send({method:req.method,path:u.pathname+u.search,headers,body});
+   return new Response([204,205,304].includes(res.status)?null:res.body,{status:res.status,headers:res.headers});
+  }};
+  const env={INGRESS_ENABLED:"true",INGRESS_PUBLIC_HOST:HOST,INGRESS_OAUTH:"true",EDGE:binding};
+  const get=path=>handleIngress(new Request(origin+path),env);
+  const post=(path,fields,extra={})=>{
+   const body=typeof fields==="string"?fields:new URLSearchParams(fields).toString();
+   return handleIngress(new Request(origin+path,{method:"POST",body,headers:{"content-type":typeof fields==="string"?"application/json":"application/x-www-form-urlencoded","content-length":String(Buffer.byteLength(body)),...extra}}),env);
+  };
+  const verifier="v".repeat(43),challenge=createHash("sha256").update(verifier).digest("base64url");
+  const query="/authorize?"+new URLSearchParams({client_id:w.edge.clientId,response_type:"code",redirect_uri:CLAUDE_HOSTED_REDIRECT_URI,
+   code_challenge:challenge,code_challenge_method:"S256",state:"fictional-state",resource:origin+"/mcp"}).toString();
+  const page=await get(query);assert.equal(page.status,200);assert.equal(page.headers.get("referrer-policy"),"same-origin");
+  const id=/name="request" value="([A-Za-z0-9_-]{22})"/.exec(await page.text())?.[1];assert.ok(id);
+  const fields={request:id,pairing_code:w.edge.pairingCode};
+  for(const headers of [{},{origin:"null"},{"origin":"https://cross.invalid"},{"origin":origin,"sec-fetch-site":"cross-site"},{"origin":origin,"sec-fetch-site":"same-site"}]){
+   const denied=await post("/authorize",fields,headers);assert.equal(denied.status,403);assert.equal(denied.headers.get("referrer-policy"),"no-referrer");
+   assert.equal(denied.headers.get("location"),null);
+  }
+  const accepted=await post("/authorize",fields,{origin,"sec-fetch-site":"same-origin",referer:origin+"/never-forward"});
+  assert.equal(accepted.status,302);assert.equal(accepted.headers.get("referrer-policy"),"no-referrer");
+  assert.equal(bindingCalls.at(-1).origin,origin);assert.equal(bindingCalls.at(-1)["sec-fetch-site"],"same-origin");assert.equal(bindingCalls.at(-1).referer,undefined);
+  const location=new URL(accepted.headers.get("location"));assert.equal(location.origin+location.pathname,CLAUDE_HOSTED_REDIRECT_URI);
+  const code=location.searchParams.get("code");assert.ok(code);
+  const grant={grant_type:"authorization_code",client_id:w.edge.clientId,redirect_uri:CLAUDE_HOSTED_REDIRECT_URI,code,code_verifier:verifier};
+  assert.equal((await post("/token",grant,{origin})).status,400);
+  assert.equal(bindingCalls.at(-1).origin,origin);
+  const token=await post("/token",grant);assert.equal(token.status,200);assert.equal((await token.json()).access_token,BEARER);
+  const initialize=JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:GATEWAY_PROTOCOL_VERSIONS.at(-1),capabilities:{},clientInfo:{name:"fixture",version:"1"}}});
+  const auth={authorization:"Bearer "+BEARER,accept:"application/json, text/event-stream"};
+  assert.equal((await post("/mcp",initialize,{...auth,origin})).status,403);
+  assert.equal((await post("/mcp",initialize,auth)).status,200);
+ }finally{await w.close();}
+});
+
+test("relay rejects raw and comma-joined duplicate security headers, route-specific forwarding",async()=>{
+ const w=await world({oauth:true});try{
+  for(const header of ["Origin","Sec-Fetch-Site"]){
+   const raw=["Host",HOST,"Content-Type","application/x-www-form-urlencoded","Content-Length","2",header,"same-origin",header,"same-origin"];
+   assert.equal((await w.send({path:"/authorize",rawHeaders:raw,body:"{}"})).status,400);
+   assert.equal((await w.send({path:"/authorize",headers:{[header]:"same-origin, same-origin"},body:"{}"})).status,400);
+  }
+  assert.equal(w.edge.seen.length,0);
+  for(const [path,site] of [["/authorize","same-origin"],["/token",undefined],["/mcp",undefined]]){
+   assert.equal((await w.send({path,headers:{origin:"https://"+HOST,"sec-fetch-site":"same-origin",referer:"https://"+HOST+"/private"},body:"{}"})).status,200);
+   const forwarded=w.edge.seen.at(-1).headers;assert.equal(forwarded.origin,"https://"+HOST);assert.equal(forwarded["sec-fetch-site"],site);assert.equal(forwarded.referer,undefined);
+  }
+ }finally{await w.close();}
 });

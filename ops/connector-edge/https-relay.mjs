@@ -47,7 +47,7 @@ const KNOWN = ["CONNECTOR_RELAY_ENABLED", "CONNECTOR_RELAY_LISTEN", "CONNECTOR_R
 const FORWARD = ["host", "content-type", "content-length", "accept", "authorization", "mcp-session-id", "mcp-protocol-version"];
 // Headers whose duplicates are refused outright (a second copy could be read differently by two parsers): every header
 // that is forwarded, every forwarding header, and the hop-by-hop controls.
-const SINGLE = [...FORWARD, "transfer-encoding", "connection", "x-forwarded-proto", "x-forwarded-for", "x-forwarded-host", "forwarded"];
+const SINGLE = [...FORWARD, "origin", "sec-fetch-site", "transfer-encoding", "connection", "x-forwarded-proto", "x-forwarded-for", "x-forwarded-host", "forwarded"];
 // Connection may only say close or keep-alive: nominating any other header as hop-by-hop is refused, since the relay
 // would otherwise forward a header a proxy in front meant to drop (or drop one the edge needs).
 const CONNECTION = ["close", "keep-alive"];
@@ -250,6 +250,7 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     for (let i = 0; i < rawHeaders.length; i += 2) {
       const name = String(rawHeaders[i]).toLowerCase(), value = String(rawHeaders[i + 1]);
       if (SINGLE.includes(name) && seen.has(name)) return ["duplicate", fixed(400)];
+      if (["origin", "sec-fetch-site"].includes(name) && value.includes(",")) return ["duplicate", fixed(400)];
       seen.set(name, value);
     }
     if (seen.get("host") !== publicHost) return ["host", fixed(421)];
@@ -269,7 +270,9 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     if ((method === "GET" || method === "DELETE") && Number(seen.get("content-length") ?? 0) !== 0) return ["body", fixed(400)];
     if (!Buffer.isBuffer(body) || body.length !== Number(seen.get("content-length") ?? 0)) return ["length", fixed(400)];
     const headers = { "x-forwarded-proto": "https" };
-    for (const name of FORWARD) if (seen.has(name)) headers[name] = seen.get(name);
+    const securityHeaders = bare === EDGE_PATHS.authorize && method === "POST" ? ["origin", "sec-fetch-site"]
+      : bare === EDGE_PATHS.token || bare === EDGE_PATHS.mcp ? ["origin"] : [];
+    for (const name of [...FORWARD, ...securityHeaders]) if (seen.has(name)) headers[name] = seen.get(name);
     // GET /authorize creates a pending pairing challenge at the edge, so it counts as a change too.
     const mutating = MUTATING.includes(method) || bare === EDGE_PATHS.authorize;
     return [null, { method, path, headers, body }, mutating];

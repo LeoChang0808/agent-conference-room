@@ -1,7 +1,8 @@
 // Claude Duet's OAuth front must answer byte for byte as it did before the Dot client was added. This runs one
 // fixed, deterministic Claude-only script (fake clock, counter randomness, fake seat gate, memory pairing store)
 // and compares the SHA-256 of every response (status, headers, body) and every log entry with the value recorded
-// from the package C module at 5c2578e, before the Dot change.
+// from the package C module at 5c2578e, before the Dot change. The one intentional later consent form header
+// change is asserted explicitly and normalized only in that response before comparison.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -83,7 +84,15 @@ export async function claudeScript(modules = { createConnectorEdge, createMemory
 
 export const digestOf = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-test("Claude's OAuth front answers exactly as before the Dot client was added", async () => {
+test("Claude's OAuth front is unchanged apart from the deliberate same-origin form referrer policy", async () => {
   const result = await claudeScript();
+  // Preserve the historical baseline, normalizing only the four successful consent
+  // pages whose policy must change for the real browser Origin to survive.
+  const forms = result.responses.filter(r => r.status === 200 && r.body?.includes('<form method="post" action="/authorize">'));
+  assert.equal(forms.length, 4);
+  for (const r of forms) {
+    assert.equal(r.headers["referrer-policy"], "same-origin");
+    r.headers = { ...r.headers, "referrer-policy": "no-referrer" };
+  }
   assert.equal(digestOf(result), CLAUDE_GOLDEN_SHA256);
 });

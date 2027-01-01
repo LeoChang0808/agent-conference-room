@@ -435,11 +435,14 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     const form = `<form method="post" action="${EDGE_PATHS.authorize}"><input type="hidden" name="request" value="${escape(id)}">` +
       `<label>Pairing code <input name="pairing_code" autocomplete="off" spellcheck="false" required></label> ` +
       `<button type="submit">Connect</button></form>`;
+    // The actual consent form must retain its browser-generated same-origin POST Origin.
+    // "no-referrer" can serialize it as null. Other HTML and the 302 remain no-referrer;
+    // this policy never sends a referrer to another origin.
     return ["authorize_page", html(200, page(`Connect the AI Office Test ${profile.label} seat`, [
       `Seat: ${profile.seat}. Test data only.`,
       `After you enter the pairing code, you go back to ${new URL(profile.redirectUri).host}, which then holds this seat's credential until it expires.`,
       `Scopes: ${EDGE_SCOPES.join(", ")}.`,
-    ], form), {}, profile)];
+    ], form), { "referrer-policy": "same-origin" }, profile)];
   }
 
   async function authorizeSubmit(request) {

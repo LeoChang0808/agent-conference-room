@@ -58,7 +58,7 @@ test("default off: anything but exactly right settings answers 503 with no subre
   assert.equal(edge.calls.length, 0);
 });
 
-test("one exact call: fixed URL and Host, six headers only, manual redirects, the body as sent", async () => {
+test("one exact non-browser call: fixed URL and Host, six base headers only, manual redirects, body as sent", async () => {
   const edge = fakeEdge();
   const response = await handleIngress(post("/mcp", INIT, { authorization: `Bearer ${BEARER}`, accept: "application/json, text/event-stream",
     "mcp-protocol-version": "2025-06-18", "x-forwarded-proto": "http", "x-forwarded-for": "203.0.113.9", forwarded: "for=1.2.3.4",
@@ -477,4 +477,23 @@ test("redirect trust boundary: the Worker checks shape only; the exact registere
   assert.equal(response.status, 302);
   const source = await (await import("node:fs/promises")).readFile(new URL("worker.mjs", import.meta.url), "utf8");
   assert.ok(source.replace(/\s*\/\/\s*|\s*\*\s*/g, " ").includes("the edge enforces the exact registered redirect URI"));
+});
+
+test("route-specific CSRF evidence survives as sent; joined duplicates fail before VPC", async () => {
+  const edge = fakeEdge();
+  for(const [path,expected] of [["/authorize",{"origin":ORIGIN,"sec-fetch-site":"same-origin"}],["/token",{"origin":ORIGIN}],["/mcp",{"origin":ORIGIN}]]){
+    const headers={origin:ORIGIN,"sec-fetch-site":"same-origin",referer:ORIGIN+"/secret-query"};
+    assert.equal((await handleIngress(post(path,"{}",headers),env(edge))).status,200);
+    const sent=edge.calls.at(-1).headers;
+    assert.deepEqual(Object.fromEntries(["origin","sec-fetch-site","referer"].filter(k=>k in sent).map(k=>[k,sent[k]])),expected);
+  }
+  assert.equal((await handleIngress(new Request(ORIGIN+"/authorize",{headers:{origin:ORIGIN,"sec-fetch-site":"same-origin"}}),env(edge))).status,200);
+  assert.equal(edge.calls.at(-1).headers.origin,undefined);assert.equal(edge.calls.at(-1).headers["sec-fetch-site"],undefined);
+  const before=edge.calls.length;
+  for(const header of ["origin","sec-fetch-site"]){
+    const values=new Headers({"content-length":"2","content-type":"application/x-www-form-urlencoded"});
+    values.append(header,"same-origin");values.append(header,"same-origin");
+    assert.equal((await handleIngress(new Request(ORIGIN+"/authorize",{method:"POST",headers:values,body:"{}"}),env(edge))).status,400);
+  }
+  assert.equal(edge.calls.length,before);
 });

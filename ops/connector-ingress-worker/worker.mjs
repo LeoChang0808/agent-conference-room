@@ -7,7 +7,8 @@
 //   host name (503, no subrequest);
 // - accepts only the edge's exact routes and methods (POST/DELETE /mcp; the four OAuth routes only with
 //   INGRESS_OAUTH="true"), the exact Host, https, a query only on GET /authorize; everything else 400/404/405/421;
-// - forwards only six request headers, refuses transfer-encoding and joined duplicates, requires Content-Length on
+// - forwards only six base headers plus route-specific Origin / Sec-Fetch-Site security evidence, refuses
+//   transfer-encoding and joined duplicates, requires Content-Length on
 //   POST and reads at most 16 KiB (the edge listener's limit, as session A's relay); no body on GET/DELETE;
 // - calls env.EDGE.fetch (the single Workers VPC Service binding) once, to https://<public host><path>, with
 //   redirect "manual" and no retry; one finite 15 s deadline covers admission, the binding call and the response, even
@@ -44,10 +45,10 @@ export const INGRESS_PATHS = Object.freeze({
 });
 
 const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
-// Request headers that go on; Host comes from the fixed URL. Everything else is dropped.
+// Base request headers; Host comes from the fixed URL. Security evidence is added only by the route-specific rules.
 const FORWARD = ["content-type", "content-length", "accept", "authorization", "mcp-session-id", "mcp-protocol-version"];
 // Headers a Fetch runtime joins with ", " when sent twice; a comma in them means a duplicate (or a bad value).
-const SINGLE = ["authorization", "content-length", "content-type", "mcp-session-id", "mcp-protocol-version", "host"];
+const SINGLE = ["authorization", "content-length", "content-type", "mcp-session-id", "mcp-protocol-version", "host", "origin", "sec-fetch-site"];
 // Hop-by-hop and proxy headers: refused outright (a client cannot nominate a header to be dropped or kept this way).
 const HOP = ["transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-connection", "proxy-authorization"];
 // The only Connection values accepted; any other token nominates a header as hop-by-hop and is refused.
@@ -184,7 +185,11 @@ async function admit(request, settings, state) {
   if (rawQuery && !(path === INGRESS_PATHS.authorize && method === "GET")) return [fixed(404, "not_found")];
   if (rawQuery && url.search.length - 1 > INGRESS_LIMITS.maxQueryLength) return [fixed(414, "uri_too_long")];
   const headers = new Headers();
-  for (const name of FORWARD) {
+  // Preserve browser security evidence only where the existing edge consumes it.
+  // /token and /mcp must see an Origin when supplied so they can reject browser calls.
+  const securityHeaders = path === INGRESS_PATHS.authorize && method === "POST" ? ["origin", "sec-fetch-site"]
+    : path === INGRESS_PATHS.token || path === INGRESS_PATHS.mcp ? ["origin"] : [];
+  for (const name of [...FORWARD, ...securityHeaders]) {
     const value = request.headers.get(name);
     if (value === null) continue;
     if (value.length > INGRESS_LIMITS.maxHeaderValueLength) {
