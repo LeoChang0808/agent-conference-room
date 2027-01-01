@@ -101,6 +101,8 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
           checkpoint, eventsRoute: events?.runtime.route ?? null, triage: edgeSettings.triage === true ? triage : null,
           // N7-A4: the meeting path on the edge link, only with AI_OFFICE_EDGE_LINK_MEETING (which needs AI_OFFICE_MEETING).
           meeting: edgeSettings.meeting === true ? (await import("./edge-link-meeting.mjs")).edgeLinkMeetingSource({ pool, room, checkpoint, now }) : null,
+          // N7-A4 fix: the edge link's seat gate keeps core's meeting-only lifecycle whenever core's meetings are on.
+          meetingLifecycle: meetingOn,
           killSwitch: killSwitchAt(paths.control), now, sleep, log });
       } catch (error) {
         await closeServer(server);

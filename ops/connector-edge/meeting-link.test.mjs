@@ -23,6 +23,7 @@ import { EVENT_LIMITS, TENANT, driver, seats, sleep } from "../../cloudflare-roo
 import { ROOM, setup, LIMITS } from "../../cloudflare-room/test/contracts/room-seat-authority-cases.mjs";
 import { createRoomMeetingThreads } from "../../cloudflare-room/src/office-room-meeting-thread.mjs";
 import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
+import { created } from "../../cloudflare-room/test/contracts/mcp-events-integration-world.mjs";
 import { edgeLinkPaths, edgeLinkSettings, startEdgeLink } from "../seat-test-runtime/edge-link.mjs";
 import { loadEdgeConfig, startConnectorEdge } from "./edge.mjs";
 
@@ -67,7 +68,7 @@ function coreMeetings(room, now) {
   return { threads, inspect: bearer => room.gate.inspect(bearer), data: () => data };
 }
 
-async function world({ events = false, coreMeeting = true, edgeMeeting = true } = {}) {
+async function world({ events = false, coreMeeting = true, edgeMeeting = true, coreMeetingsOn = coreMeeting } = {}) {
   const room = await setup(driver);
   const now = () => room.clock.value;
   const root = await mkdtemp(join(tmpdir(), "n5-edge-triage-"));
@@ -104,6 +105,7 @@ async function world({ events = false, coreMeeting = true, edgeMeeting = true } 
   const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT, ...(coreMeeting ? { meeting: true } : {}) }, paths,
     linkSocket: join(root, "core/link/core.sock"), linkSecret, room: ROOM, eventsTenant: events ? TENANT : null, openStore: room.openStore,
     checkpoint: room.checkpoint, eventsRoute: runtime?.route ?? null, meeting: coreMeeting ? { threads: meetings.threads, inspect: meetings.inspect } : null,
+    meetingLifecycle: coreMeetingsOn,
     killSwitch: () => false, now, sleep: realSleep, ids: IDS });
   const edge = await startConnectorEdge(loadEdgeConfig(env), { now });
   const bearer = await seats(room);
@@ -260,4 +262,72 @@ test("compose: both meeting switches are separate overrides; the plain files kee
     "compose.connector-edge.json", "compose.connector-edge-triage.json"].map(path => readFileSync(join(here, path), "utf8")).join("\n");
   assert.equal(text.includes("AI_OFFICE_EDGE_LINK_MEETING"), false);
   assert.equal(text.includes("CONNECTOR_EDGE_MEETING"), false);
+});
+
+// N7-A4 fix: core's meetings on means the edge link's seat gate keeps core's meeting-only lifecycle, whether or not the
+// meeting tools are exposed on the edge. A linked v2 task is seeded directly in the room store (a stand-in for a task
+// that N7-WORK's internal creation made; nothing here can create one).
+const LINKED = `tr-${REQUEST_ID}-1`;
+async function seedLinked(room) {
+  await room.openStore({ ...ROOM, enabled: true, meetingTaskRecords: true }).transaction(async tx => {
+    const old = await tx.get("task:t-old");
+    await tx.put("task:" + LINKED, { ...old, taskId: LINKED, title: "Fictional linked task", schema: "ai-office.task.v2",
+      meeting: { requestId: REQUEST_ID, workstreamId: "ws-build", ordinal: 1, decisionVersion: 11, verifier: "grok" }, verificationEventId: null });
+  });
+}
+const code = reply => JSON.parse(reply.result.content[0].text).code;
+
+for (const exposure of [false, true]) {
+  test(`core meetings on, edge meeting tools ${exposure ? "on" : "off"}: the edge link's seat gate is core's meeting-only lifecycle`, async () => {
+    const w = await world({ coreMeeting: exposure, edgeMeeting: exposure, coreMeetingsOn: true });
+    try {
+      // An older ordinary task, written before meetings (the room's plain gate), and one linked v2 task.
+      const first = await w.room.gate.write(w.bearer.dot, created("t-old"));
+      await seedLinked(w.room);
+      const dot = await open(w.socket, w.bearer.dot), claude = await open(w.socket, w.bearer.claude);
+      const fresh = await dot.call("office_task_write", created("t-fresh"));
+      assert.equal(fresh.result?.isError, true);
+      assert.equal(code(fresh), "E_MEETING_ONLY_CREATION", "a fresh ordinary task is refused");
+      const replay = payload(await dot.call("office_task_write", created("t-old")));
+      assert.deepEqual(replay, first, "the older task's exact replay answers as before");
+      assert.equal(Object.keys(await w.room.records()).some(key => key.endsWith(":task:t-fresh")), false, "no task was stored");
+      for (const seat of [dot, claude]) {
+        const linked = payload(await seat.call("office_task_read", { taskId: LINKED }));
+        assert.deepEqual([linked.schema, linked.meeting.workstreamId], ["ai-office.task.v2", "ws-build"], "a linked v2 task reads through the edge");
+      }
+      assert.equal(payload(await claude.call("office_task_read", { taskId: "t-old" })).schema, "ai-office.task.v1");
+      assert.equal((await dot.tools()).includes("office_meeting_dispatch"), false, "no internal creation or dispatch is exposed");
+    } finally { await w.cleanup(); }
+  });
+}
+
+test("core meetings off: the edge link's seat gate is unchanged (fresh ordinary tasks as before)", async () => {
+  const w = await world({ coreMeeting: false, edgeMeeting: false });
+  try {
+    const dot = await open(w.socket, w.bearer.dot);
+    assert.equal(payload(await dot.call("office_task_write", created("t-fresh"))).event.type, "task.created");
+  } finally { await w.cleanup(); }
+});
+
+test("startEdgeLink: the meeting path needs core's meeting lifecycle; the lifecycle is exactly true or false; roles passes meetingOn", async () => {
+  const room = await setup(driver);
+  const root = await mkdtemp(join(tmpdir(), "a4-edge-lifecycle-"));
+  try {
+    const common = { paths: edgeLinkPaths(join(root, "core")), linkSocket: join(root, "core/link/core.sock"), linkSecret: join(root, "none.json"),
+      room: ROOM, openStore: room.openStore, checkpoint: room.checkpoint, killSwitch: () => false, now: () => room.clock.value, sleep: realSleep, ids: IDS };
+    const meetings = coreMeetings(room, () => room.clock.value);
+    const meeting = { threads: meetings.threads, inspect: meetings.inspect };
+    await assert.rejects(startEdgeLink({ ...common, settings: { gid: EDGE_GID, tenant: TENANT, meeting: true }, meeting, meetingLifecycle: false }),
+      { code: "E_EDGE_LINK_MEETING" });
+    await assert.rejects(startEdgeLink({ ...common, settings: { gid: EDGE_GID, tenant: TENANT }, meetingLifecycle: "true" }), { code: "E_EDGE_LINK_MEETING" });
+    const { createEdgeLinkHandler } = await import("../seat-test-runtime/edge-link.mjs");
+    assert.throws(() => createEdgeLinkHandler({ identity: { keyId: "k", verify: () => false }, killSwitch: () => false, openStore: room.openStore,
+      checkpoint: room.checkpoint, room: ROOM, now: common.now, sleep: realSleep, meetingLifecycle: 1 }), TypeError);
+  } finally {
+    await room.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+  const roles = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../seat-test-runtime/roles.mjs"), "utf8");
+  assert.match(roles, /meetingLifecycle: meetingOn,/);
+  assert.match(roles, /startCoreEvents\(\{[^}]*meetingOn \}\)/, "Dot's events flag stays");
 });

@@ -49,6 +49,11 @@ Override files: `ops/seat-test-runtime/compose.edge-link-meeting.json` and `ops/
 - Dispatch (planned, v3): the edge instance accepts `meetingDispatch` only with `AI_OFFICE_EDGE_LINK_MEETING_DISPATCH`;
   core then calls the same server-side `createPgMeetingDispatch` as A3's gateway path, with v3's exact input and answer
   allowlists. `createMeetingTask` is never reachable.
+- **Seat gate lifecycle (fix):** whenever core's meetings are on (`AI_OFFICE_MEETING`), the edge link's seat gate uses
+  the same meeting-only lifecycle as core's own link (`meetingTasks`, `meetingOnlyCreation`), whether or not the meeting
+  tools are exposed on the edge: a fresh ordinary `task.created` is refused with `E_MEETING_ONLY_CREATION`, linked v2
+  tasks read, older tasks' exact replays answer as before. Internal creation is never reachable. The meeting path on
+  the edge link is refused without it.
 - The kill switch and the edge link's body and time limits apply unchanged.
 
 ## 4. The connector edge (`edge.mjs`)

@@ -167,11 +167,16 @@ const processIds = () => ({ uid: process.getuid(), gid: process.getgid() });
  * The router behind the edge socket: the seat gate, and the events path only with an events route. Both use the
  * edge link identity and Host, and their own nonce caches and bounds.
  */
-export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, triage, meeting, now, sleep, log = () => {} }) {
+export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, triage, meeting, meetingLifecycle = false, now,
+  sleep, log = () => {} }) {
+  if (typeof meetingLifecycle !== "boolean") throw new TypeError("meetingLifecycle must be true or false");
   // N5: core's own triage for this room, only when passed (the seat gate refuses a triage for any other room).
   const seatGate = createCoreSeatGateHandler({ enabled: true, killSwitch, openStore, checkpoint, now, sleep, ...room,
     gateLimits: GATE_LIMITS, identity, allowedHost: EDGE_LINK_HOST, limits: EDGE_LINK_LIMITS,
-    log: entry => log({ link: "edge", path: "seat-gate", ...entry }), ...(triage ? { triage } : {}) });
+    log: entry => log({ link: "edge", path: "seat-gate", ...entry }), ...(triage ? { triage } : {}),
+    // N7-A4 fix: with core's meetings on, the same meeting-only lifecycle policy as core's own link (MEETING_LIFECYCLE_GATE):
+    // a fresh ordinary task.created is refused, v2 meeting tasks open, exact replays of older tasks stay. Never internal create.
+    ...(meetingLifecycle ? { meetingTasks: true, meetingOnlyCreation: true } : {}) });
   const routes = { [CORE_SEAT_GATE_PATH]: seatGate };
   if (eventsRoute) {
     const gate = createSeatCredentialTaskGate({ openStore, ...room, now, limits: GATE_LIMITS.limits,
@@ -202,14 +207,15 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
  * when core events run (it must equal settings.tenant), else null.
  */
 export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSocket, linkSecret, room, eventsTenant = null, openStore,
-  checkpoint, eventsRoute = null, triage = null, meeting = null, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds(),
+  checkpoint, eventsRoute = null, triage = null, meeting = null, meetingLifecycle = false, killSwitch, now = Date.now, sleep, log = () => {}, ids = processIds(),
   probe = probeSocket }) {
   if (!settings) throw coded("E_EDGE_LINK_OFF");
   // N5: the triage goes over the edge link exactly when asked for, and only core's own triage can be passed.
   if ((settings.triage === true) !== (triage !== null)) throw coded("E_EDGE_LINK_TRIAGE");
   // N7-A4: the meeting likewise, and only with core's meetings (threads and its seat gate inspection).
   if ((settings.meeting === true) !== (meeting !== null) ||
-    meeting !== null && (typeof meeting?.inspect !== "function" || typeof meeting.threads !== "object")) throw coded("E_EDGE_LINK_MEETING");
+    meeting !== null && (typeof meeting?.inspect !== "function" || typeof meeting.threads !== "object") ||
+    typeof meetingLifecycle !== "boolean" || settings.meeting === true && meetingLifecycle !== true) throw coded("E_EDGE_LINK_MEETING");
   if (typeof settings.tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(settings.tenant)) throw coded("E_EDGE_LINK_TENANT");
   if (eventsTenant !== null && eventsTenant !== settings.tenant) throw coded("E_EDGE_LINK_TENANT");
   if (dirname(paths.socket) === dirname(linkSocket) || paths.dir !== dirname(paths.socket)) throw coded("E_EDGE_LINK_SHARED");
@@ -228,7 +234,7 @@ export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSoc
   const expected = { tenant: settings.tenant, officeId: room.officeId, roomId: room.roomId };
   const identity = edgeLinkIdentity(key, expected);
   const handler = createEdgeLinkHandler({ identity, killSwitch, openStore, checkpoint, room, eventsRoute, now, sleep, log,
-    ...(triage !== null ? { triage } : {}), ...(meeting !== null ? { meeting } : {}) });
+    ...(triage !== null ? { triage } : {}), ...(meeting !== null ? { meeting } : {}), meetingLifecycle });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createCoreSeatGateNodeListener(handler, { maxBodyBytes: EDGE_LINK_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
   await listenOnEdgeLink(server, paths.socket, settings.gid, ids, { probe });
