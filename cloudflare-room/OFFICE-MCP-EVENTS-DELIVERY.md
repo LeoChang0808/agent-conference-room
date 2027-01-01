@@ -1,0 +1,67 @@
+# MCP Events 簽章投遞與 outbox（G2，選用、預設關閉）
+
+接在 [G1](OFFICE-MCP-EVENTS.md) 之後：把已提交的 Office 完成報告變成不可變的 MCP 事件，用 Standard Webhooks 簽章送到 Dot 訂閱的 callback。**沒有任何真實傳送**：DNS resolver 與 HTTPS transport 都是注入的，測試只用 mock。callback 回 2xx 只代表「收到」，**不是接受、也不是叫醒**；Dot 仍要用自己的憑證拉 inbox 才算開始（與 outbox 的 hint 模式同一條規則）。
+
+```
+signWebhook({ keys, id, timestamp, body })                 → "v1,<base64> [v1,<base64>]"
+isPublicAddress(address)                                   → boolean
+createDestinationGuard({ resolve })                        → { check(url) }            // 連線當下解析、全部公開才通過、釘住位址
+createCallbackVerifier({ transport, guard, limits, now, sleep })            → { verify() }   // G1 的 verifier
+createCompletionEmitter({ enabled, killSwitch, backend, confirmCommitted, tenant, environment, officeId, roomId, now })
+createReplay({ now })                                                        // G1 的 replay hook
+createDeliveryWorker({ enabled, killSwitch, backend, secretBox, transport, guard, authority, tenant, …room, limits, now, sleep })
+  → { runOnce(), stats() }
+```
+
+transport 介面（mock 以外尚未實作）：`post({ address, family, port: 443, servername, host, path, headers, body, timeoutMs, maxResponseBytes, signal }) → { status, body }`。必須連到 `address`、TLS 驗 `servername`、不跟隨轉址、讀到 `maxResponseBytes + 1` 就停。
+
+## 依文件實作的部分（已讀官方頁面）
+
+- 信封欄位固定順序 `eventId`、`name`、`timestamp`（ISO 8601，UTC）、`data`、`cursor`；一個請求一個事件，body ≤ 262144 bytes（超過在本地就標為 `rejected_too_large`，不送）。
+- header：`content-type: application/json`、`webhook-id`（= eventId）、`webhook-timestamp`（Unix 秒）、`webhook-signature`、`x-mcp-subscription-id`。簽章 `v1,` + base64(HMAC-SHA256(key, `id.timestamp.body`))，key 是 `whsec_` 後 base64 解碼的 bytes；已用 Standard Webhooks 規格的測試向量驗證。body 每次都是同一組 bytes；重試保留 eventId，時間與簽章重算。輪替期間兩把 key 都簽（空白分隔）。
+- 驗證 challenge：每次新的 256-bit 隨機值、用完即丟；要 2xx 且 JSON body 的 `challenge` 以固定時間比較相同。
+- 只用 HTTPS、不跟隨轉址（3xx 視為錯誤），私有／本機／保留位址一律擋，驗證與投遞都在連線當下檢查。timeout ≤ 10 秒。
+- 410、413 不重試。
+
+## 文件沒寫、這裡自己決定的（推論，待 Leo 確認）
+
+- **410：** 除了不重試，也把訂閱設為 `suspended`，之後的事件不再排入；ChatGPT 下一次 refresh（`events/subscribe`）會恢復 `active`。
+- **404、429、5xx、其他 4xx、3xx、timeout、連線錯誤：** 指數退避重試（`baseBackoffMs × 2^(n-1)`，上限 `maxBackoffMs`），最多 `maxAttempts` 次後 `dead`。文件沒有定義這些狀態碼，也沒有次數。
+- **只收 DNS 名稱、只收 443：** 不收 IP 字面值 callback，TLS 才能驗主機名。
+- 沒有 `Retry-After` 處理。
+
+## 安全與正確性
+
+- **post-commit：** emitter 只在 `confirmCommitted({ taskId, officeEventId })` 恰好回 `true` 才產生事件；第一次 emit 決定不透明的 128-bit `evt_…` 與時間，之後同一來源的 emit 都回同一個事件（`duplicate`），不重新排入。沒有符合的訂閱時照樣記錄事件（`unmatched`），日後帶 cursor refresh 可以補送。
+- **durable retry：** 每筆投遞 `dlv:<owner digest>:<subscription>:<event>`；claim 在 transaction 內用 `FOR UPDATE SKIP LOCKED` 取得 lease（attempt 先加一），網路呼叫在 transaction 外，結果只有 lease token 還相符才寫回（過期 lease 的舊 worker 被擋下）。lease 至少是 timeout 的 3 倍。重啟後同一 eventId 再送；接收端用 `webhook-id` 去重。
+- **每次送之前重查：** 訂閱存在、擁有者相同、`active`、未過期、仍符合 filter；`authority.isActive({ owner })` 恰好 `true`（這個租戶的 Dot 席位仍有未撤銷、未過期的憑證與 grant）；kill switch（送之前才開啟就把 attempt 還回去、不送）；目的地當下解析。任何一項不過就 `dropped`（`unsubscribed`、`suspended`、`expired`、`unmatched`、`revoked`、`owner_mismatch`、`secret_unavailable`），不送出。
+- **cursor：** 訂閱的 `ackSeq` 永遠不跳過還在等的事件。refresh 帶 cursor 時只補排沒有投遞記錄的事件，已確認的不會重送；落後超過 `maxReplayEvents` 就回 `truncated: true`。
+- **租戶隔離：** owner digest 把租戶、房間、Dot 席位放進每個 key 的前綴；worker 只 claim 自己前綴；事件、訂閱、投遞的擁有者任一不符就丟棄；不同租戶用不同的 secret box 金鑰，互相打不開；同一個來源在兩個租戶是兩個不同事件。
+- 日誌與 `stats()` 只有數量，沒有 secret、URL、body 或 ID。
+
+## 整合計畫（審查通過後才做，現在沒有改任何既有檔案）
+
+1. **P2 gateway（`src/office-mcp-gateway.mjs`）**，新增選填參數 `events`（G1 instance，每個 gateway instance 一個租戶）：
+   - `initialize`：`capabilities: { tools: {}, ...(events?.capability(seen) ? { events: {} } : {}) }`（第 286 行）。
+   - 第 301 行的方法白名單加上 `events/list`、`events/subscribe`、`events/unsubscribe`：同樣要求 session 已 initialized，交給 `events.handle({ principal: seen, method, params })`，把 `{ result }`／`{ error }` 原樣包成 JSON-RPC 回應；principal 就是這次請求 `gate.inspect` 的結果，不另外驗證。
+   - `events/subscribe` 會同步等 callback 驗證（≤ 10 秒），要確認 gateway 的 `callTimeoutMs` 足夠，並把這段算進每個憑證進行中的請求上限。
+   - 日誌原因加 `events:list`、`events:subscribe`、`events:unsubscribe`、`events:callback_error`。
+2. **P1 seat gate／core adapter（A 的檔案）**：`authority.isActive({ owner })` 接到 core 內部呼叫，讀該租戶 Test 房 Dot 席位的 active 憑證與 grant（同 `inspect` 的判斷，但不需要 bearer）。需要新增一個 core operation，A 的 wire format 要改。
+3. **outbox（`office-room-worker.mjs` hint 模式）**：Lead 報告 commit 後的 post-commit kick 旁邊多呼叫 `emitter.emit({ taskId, officeEventId })`；`confirmCommitted` 讀 task model 確認該事件已提交。失敗只記錄，不影響 outbox 與 Dot 的輪詢。
+4. **runtime（C 的 connector edge 或 portable runtime）**：建立 PG backend、secret box 金鑰（每租戶一把，tmpfs 檔案唯讀掛載，不進 env、不進 log）、真 transport（`https.request({ host: address, servername, lookup 不用, agent: false, maxRedirects: 0 })`，限制 response 大小）、`dns.promises.lookup(host, { all: true })` resolver、定時 `runOnce()`。
+5. **wake 驗證（`tests/wake-verification/`）**：把「MCP Events webhook」加入支援機制清單是另一個要審查的變更；判定仍然是 Dot 用自己憑證拉取才算叫醒，webhook 2xx 只算 hint 已送達。
+6. 真正上線還需要 Leo 另外核准：公開 callback 以外的任何網路、ChatGPT 端的 plugin／帳號資格、每個租戶的 Dot 席位與金鑰。個人帳號目前不連接、不遷移。
+
+## 未做、未定
+
+- 真 HTTPS transport 與 DNS resolver（只有介面與 mock；沒有開 port、沒有連線測試）。
+- 帳號資格、ChatGPT 是否真的依事件叫醒 Dot：未驗證。
+- `dlv`／`evt` 記錄沒有清理；`maxReplayEvents` 以外的歷史視為已截斷。
+- 單一投遞一次只有一個 worker 在送；lease 過期時可能重複送出同一個 eventId（接收端去重）。
+
+## 測試
+
+```sh
+node --test test/office-mcp-events-delivery.test.mjs                                                    # 13
+ROOM_PG_BIN=/usr/lib/postgresql/16/bin node --test test/office-mcp-events-delivery-pg.integration.mjs     # 1 組 13 子項，非 root
+```
