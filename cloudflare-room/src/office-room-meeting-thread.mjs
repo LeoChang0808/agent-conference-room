@@ -1,5 +1,5 @@
 // N7 draft, default off: the shared meeting thread of the three seats, tied to one owner task request, in one
-// real-seat Test room. Design: /mnt/project-files/tri-agent/n7-meeting-core-design.md.
+// real-seat Test room. Design: docs/n7-meeting-core-design.md.
 //
 // The three seats (Dot, Claude Duet, Grok Bot) discuss and divide the work together before any execution assignment,
 // with the legacy meeting's phases (core.mjs): proposal -> review -> revision, each seat exactly once per phase, the
