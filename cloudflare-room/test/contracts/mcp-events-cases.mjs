@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
-  CALLBACK_ENDPOINT_ERROR, COMPLETION_EVENT, createOfficeMcpEvents, createSecretBox, decodeCursor, ownerKey,
+  CALLBACK_ENDPOINT_ERROR, COMPLETION_EVENT, createOfficeMcpEvents, createSecretBox, decodeCursor, encodeCursor, generationKey, ownerKey,
   sequenceKey, subscriptionKey,
 } from "../../src/office-mcp-events.mjs";
 
@@ -11,27 +11,35 @@ export const LIMITS = Object.freeze({ defaultTtlMs: 3600000, maxTtlMs: 86400000,
   maxSubscriptionsPerOwner: 3, rotationMs: 300000, maxReplayEvents: 50 });
 export const ROOM = Object.freeze({ tenant: "tenant-company-a", environment: "test", officeId: "office-test-g1", roomId: "room-test-g1" });
 export const ROOM_B = Object.freeze({ tenant: "tenant-personal-b", environment: "test", officeId: "office-test-g1", roomId: "room-test-g1" });
-export const DOT = Object.freeze({ seat: "dot", scopes: ["office.task:read", "office.inbox:read", "office.inbox:ack"] });
+const START = 1_800_000_000_000;
+/** The server-built principal: the seat gate's inspect result plus the server's own tenant and room binding. */
+export const DOT = Object.freeze({ ...ROOM, seat: "dot", scopes: ["office.task:read", "office.inbox:read", "office.inbox:ack"],
+  expiresAt: START + 30 * 86400000 });
 export const URL_A = "https://receiver.example.net/mcp-events/cbA1";
 export const secret = (size = 32) => "whsec_" + randomBytes(size).toString("base64");
 
 export function harness(backend, overrides = {}) {
-  let time = 1_800_000_000_000;
+  let time = START;
   let kill = false;
   const calls = [];
+  const authorityCalls = [];
   let outcome = { ok: true };
+  let authorityAnswer = () => ({ active: true, expiresAt: START + 20 * 86400000 });
+  const dot = Object.freeze({ ...DOT, tenant: overrides.tenant ?? ROOM.tenant });
   const sealKey = randomBytes(32);
   const events = createOfficeMcpEvents({
     enabled: true, killSwitch: () => kill, backend, secretBox: createSecretBox(sealKey), ...ROOM, limits: LIMITS, now: () => time,
     verifier: { async verify(input) { calls.push(input); if (typeof outcome === "function") return outcome(input); return outcome; } },
+    authority: { async current(input) { authorityCalls.push(input); return authorityAnswer(authorityCalls.length); } },
     ...overrides,
   });
-  const sub = (params, principal = DOT) => events.handle({ principal, method: "events/subscribe", params });
+  const sub = (params, principal = dot) => events.handle({ principal, method: "events/subscribe", params });
+  const unsub = (params, principal = dot) => events.handle({ principal, method: "events/unsubscribe", params });
   const params = (extra = {}) => ({ name: COMPLETION_EVENT, arguments: {}, delivery: { mode: "webhook", url: URL_A, secret: extra.secret ?? SECRET }, cursor: null, ...extra.params });
   return {
-    events, calls, sub, params, sealKey,
+    events, calls, sub, unsub, params, sealKey, dot, authorityCalls,
     advance: ms => { time += ms; }, now: () => time,
-    setKill: value => { kill = value; }, setOutcome: value => { outcome = value; },
+    setKill: value => { kill = value; }, setOutcome: value => { outcome = value; }, setAuthority: fn => { authorityAnswer = fn; },
     records: prefix => backend.transaction(tx => tx.list(prefix, 100)),
     get: key => backend.transaction(tx => tx.get(key)),
     put: (key, value) => backend.transaction(tx => tx.put(key, value)),
@@ -43,35 +51,34 @@ const owner = ownerKey(ROOM);
 export const CASES = [
   ["off, killed or non-Dot principals see nothing", async ({ backend }) => {
     const off = harness(backend(), { enabled: false });
-    assert.equal(off.events.capability(DOT), undefined);
-    assert.equal((await off.events.handle({ principal: DOT, method: "events/list" })).error.code, -32601);
+    assert.equal(off.events.capability(off.dot), undefined);
+    assert.equal((await off.events.handle({ principal: off.dot, method: "events/list" })).error.code, -32601);
     const killed = harness(backend(), { killSwitch: () => { throw new Error("unknown"); } });
-    assert.equal(killed.events.capability(DOT), undefined);
+    assert.equal(killed.events.capability(killed.dot), undefined);
     const h = harness(backend());
-    assert.deepEqual(h.events.capability(DOT), {});
-    for (const principal of [{ seat: "grok", scopes: DOT.scopes }, { seat: "claude", scopes: DOT.scopes },
-      { seat: "dot", scopes: ["office.task:read"] }, null, "dot"]) {
+    assert.deepEqual(h.events.capability(h.dot), {});
+    for (const principal of [{ ...DOT, seat: "grok" }, { ...DOT, seat: "claude" }, { ...DOT, scopes: ["office.task:read"] }, null, "dot"]) {
       assert.equal(h.events.capability(principal), undefined);
       assert.equal((await h.sub(h.params(), principal)).error.code, -32601);
     }
     assert.equal(h.calls.length, 0);
-    assert.equal((await h.events.handle({ principal: DOT, method: "events/emit" })).error.code, -32601);
+    assert.equal((await h.events.handle({ principal: h.dot, method: "events/emit" })).error.code, -32601);
   }],
   ["events/list returns the one completion event", async ({ backend }) => {
     const h = harness(backend());
-    const { result } = await h.events.handle({ principal: DOT, method: "events/list", params: { cursor: null } });
+    const { result } = await h.events.handle({ principal: h.dot, method: "events/list", params: { cursor: null } });
     assert.equal(result.events.length, 1);
     assert.equal(result.events[0].name, COMPLETION_EVENT);
     assert.deepEqual(result.events[0].delivery, ["webhook"]);
     assert.deepEqual(result.events[0].payloadSchema.required, ["taskId", "officeEventId"]);
-    assert.equal((await h.events.handle({ principal: DOT, method: "events/list", params: { cursor: "next" } })).error.code, -32602);
+    assert.equal((await h.events.handle({ principal: h.dot, method: "events/list", params: { cursor: "next" } })).error.code, -32602);
   }],
   ["subscribe verifies once, stores the secret sealed and answers deterministically", async ({ backend }) => {
     const h = harness(backend());
     const first = await h.sub(h.params());
     assert.match(first.result.id, /^sub_[A-Za-z0-9_-]{43}$/);
     assert.equal(first.result.refreshBefore, new Date(h.now() + LIMITS.defaultTtlMs).toISOString());
-    assert.equal(decodeCursor(first.result.cursor), 0);
+    assert.equal(decodeCursor(first.result.cursor).seq, 0);
     assert.equal(first.result.truncated, false);
     assert.equal(h.calls.length, 1);
     assert.deepEqual(h.calls[0], { subscriptionId: first.result.id, url: URL_A, secret: SECRET });
@@ -130,9 +137,10 @@ export const CASES = [
       assert.equal(answer.error?.code, -32602, JSON.stringify(params));
     }
     assert.equal((await h.sub(undefined)).error.code, -32602);
-    assert.equal((await h.events.handle({ principal: DOT, method: "events/subscribe", params: [] })).error.code, -32602);
+    assert.equal((await h.events.handle({ principal: h.dot, method: "events/subscribe", params: [] })).error.code, -32602);
     assert.equal(h.calls.length, 0);
-    const ahead = await h.sub({ ...h.params(), cursor: "cur_AAAAAAAAAAk" });
+    const first = (await h.sub(h.params())).result;
+    const ahead = await h.sub({ ...h.params(), cursor: encodeCursor(decodeCursor(first.cursor).epoch, 9) });
     assert.equal(ahead.error.code, -32602, "a cursor past the owner's head is refused");
   }],
   ["ttlMs is bounded and never granted as non-expiring", async ({ backend }) => {
@@ -165,7 +173,7 @@ export const CASES = [
   ["unsubscribe is idempotent and only by the original identity", async ({ backend }) => {
     const h = harness(backend());
     const id = (await h.sub(h.params())).result.id;
-    const unsub = params => h.events.handle({ principal: DOT, method: "events/unsubscribe", params });
+    const unsub = params => h.events.handle({ principal: h.dot, method: "events/unsubscribe", params });
     assert.equal((await unsub({ name: COMPLETION_EVENT, arguments: { taskId: "task-a1" }, delivery: { url: URL_A } })).result !== undefined, true);
     assert.ok(await h.get(subscriptionKey(id)), "other arguments leave it alone");
     assert.deepEqual(await unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } }), { result: {} });
@@ -195,10 +203,10 @@ export const CASES = [
     const h = harness(backend());
     await h.put(sequenceKey(owner), { seq: 9 });
     const fresh = await h.sub(h.params());
-    assert.equal(decodeCursor(fresh.result.cursor), 9);
-    const behind = await h.sub({ ...h.params(), cursor: "cur_AAAAAAAAAAM" });
+    assert.equal(decodeCursor(fresh.result.cursor).seq, 9);
+    const behind = await h.sub({ ...h.params(), cursor: encodeCursor(decodeCursor(fresh.result.cursor).epoch, 3) });
     assert.equal(behind.result.truncated, true);
-    assert.equal(decodeCursor(behind.result.cursor), 9);
+    assert.equal(decodeCursor(behind.result.cursor).seq, 9);
     const current = await h.sub({ ...h.params(), cursor: fresh.result.cursor });
     assert.equal(current.result.truncated, false);
   }],
@@ -221,11 +229,12 @@ export const CASES = [
     assert.equal((await a.get(subscriptionKey(idA))).owner, a.events.owner);
     assert.equal((await a.get(subscriptionKey(idB))).owner, b.events.owner);
     // A principal naming the other tenant is refused outright.
-    assert.equal((await a.sub(a.params(), { ...DOT, tenant: ROOM_B.tenant })).error.code, -32601);
-    assert.equal(a.events.capability({ ...DOT, tenant: ROOM_B.tenant }), undefined);
-    assert.deepEqual(a.events.capability({ ...DOT, tenant: ROOM.tenant }), {});
+    assert.equal((await a.sub(a.params(), { ...a.dot, tenant: ROOM_B.tenant })).error.code, -32601);
+    assert.equal((await a.sub(a.params(), b.dot)).error.code, -32601, "B's principal never reaches A");
+    assert.equal(a.events.capability(b.dot), undefined);
+    assert.deepEqual(a.events.capability({ ...a.dot }), {});
     // Unsubscribing in B leaves A's subscription alone.
-    await b.events.handle({ principal: DOT, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
+    await b.events.handle({ principal: b.dot, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
     assert.equal(await a.get(subscriptionKey(idB)), null);
     assert.ok(await a.get(subscriptionKey(idA)));
     // Quotas are per tenant: B fills its own without touching A's.
@@ -236,7 +245,98 @@ export const CASES = [
     const planted = await a.get(subscriptionKey(idA));
     await a.put(subscriptionKey(idA), { ...planted, owner: b.events.owner });
     assert.equal((await a.sub(a.params())).error.code, -32603);
-    await a.events.handle({ principal: DOT, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
+    await a.events.handle({ principal: a.dot, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } } });
     assert.ok(await a.get(subscriptionKey(idA)), "A cannot delete a record it does not own");
+  }],
+  ["a principal without the exact server binding is refused before anything happens", async ({ backend }) => {
+    const h = harness(backend());
+    const without = name => { const copy = { ...h.dot }; delete copy[name]; return copy; };
+    for (const principal of [without("tenant"), without("environment"), without("officeId"), without("roomId"), without("expiresAt"),
+      without("seat"), without("scopes"), { ...h.dot, roomId: "room-test-other" }, { ...h.dot, officeId: "office-test-other" },
+      { ...h.dot, environment: "production" }, { ...h.dot, expiresAt: h.now() }, { ...h.dot, expiresAt: "later" }, {}, undefined]) {
+      assert.equal(h.events.capability(principal), undefined, JSON.stringify(principal));
+      assert.equal((await h.events.handle({ principal, method: "events/subscribe", params: h.params() })).error.code, -32601, JSON.stringify(principal));
+      assert.equal((await h.events.handle({ principal, method: "events/list" })).error.code, -32601);
+    }
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.authorityCalls.length, 0);
+  }],
+  ["the live grant is checked before the challenge, after it and under the owner lock", async ({ backend }) => {
+    for (const failAt of [1, 2, 3]) {
+      for (const answer of [{ active: false, expiresAt: START + 86400000 }, { active: true, expiresAt: START }, "throw", { active: "yes", expiresAt: START + 86400000 }]) {
+        const h = harness(backend());
+        h.setAuthority(n => {
+          if (n !== failAt) return { active: true, expiresAt: START + 86400000 };
+          if (answer === "throw") throw new Error("core unavailable");
+          return answer;
+        });
+        // A fresh secret each time, so a shared database's verification cache never skips the challenge.
+        assert.equal((await h.sub(h.params({ secret: secret() }))).error.code, -32601, `call ${failAt}`);
+        assert.equal(h.calls.length, failAt === 1 ? 0 : 1, "no challenge is sent for a revoked seat");
+        assert.equal((await h.records("sub:")).length, 0);
+        assert.equal(h.authorityCalls.length, failAt);
+        assert.deepEqual(h.authorityCalls[0], { owner: h.events.owner });
+      }
+    }
+    const h = harness(backend());
+    const id = (await h.sub(h.params())).result.id;
+    h.setAuthority(() => ({ active: false, expiresAt: START + 86400000 }));
+    assert.equal((await h.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } })).error.code, -32601);
+    assert.ok(await h.get(subscriptionKey(id)), "a revoked seat cannot unsubscribe either");
+  }],
+  ["a subscription never outlives the live grant or the principal", async ({ backend }) => {
+    const h = harness(backend());
+    h.setAuthority(() => ({ active: true, expiresAt: START + 600000 }));
+    assert.equal((await h.sub(h.params())).result.refreshBefore, new Date(START + 600000).toISOString());
+    h.setAuthority(() => ({ active: true, expiresAt: START + 86400000 }));
+    const short = { ...h.dot, expiresAt: START + 300000 };
+    assert.equal((await h.sub(h.params(), short)).result.refreshBefore, new Date(START + 300000).toISOString());
+  }],
+  ["the verification cache is bound to the exact secret", async ({ backend }) => {
+    const h = harness(backend());
+    const id = (await h.sub(h.params())).result.id;
+    await h.sub(h.params());
+    assert.equal(h.calls.length, 1);
+    const next = secret();
+    h.setOutcome({ ok: false, reason: "challenge_failed" });
+    assert.equal((await h.sub(h.params({ secret: next }))).error.code, CALLBACK_ENDPOINT_ERROR);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].secret, next, "a new secret is verified with itself");
+    const record = await h.get(subscriptionKey(id));
+    assert.equal(record.secrets.length, 1, "an unverified secret is never stored");
+    assert.equal(createSecretBox(h.sealKey).open(record.secrets[0].sealed, id), SECRET);
+    h.setOutcome({ ok: true });
+    await h.sub(h.params({ secret: next }));
+    assert.equal(h.calls.length, 3);
+    assert.equal((await h.get(subscriptionKey(id))).secrets.length, 2);
+  }],
+  ["expired subscriptions never hold quota", async ({ backend }) => {
+    const h = harness(backend());
+    for (const n of [1, 2, 3]) await h.sub(h.params({ params: { arguments: { taskId: "task-q" + n }, ttlMs: 60000 } }));
+    assert.equal((await h.sub(h.params({ params: { arguments: { taskId: "task-q4" } } }))).error.data.reason, "subscription_limit");
+    h.advance(60000);
+    assert.ok((await h.sub(h.params({ params: { arguments: { taskId: "task-q4" } } }))).result);
+    assert.equal((await h.get("own:" + h.events.owner)).ids.length, 1);
+    assert.equal((await h.records("sub:")).length, 1);
+    assert.equal(h.events.stats().pruned, 3);
+  }],
+  ["a refresh keeps the epoch; a resubscribe starts a new one and an old cursor replays nothing", async ({ backend }) => {
+    const h = harness(backend());
+    const first = (await h.sub(h.params())).result;
+    const refreshed = (await h.sub(h.params())).result;
+    const { epoch } = decodeCursor(first.cursor);
+    assert.equal(decodeCursor(refreshed.cursor).epoch, epoch);
+    assert.equal((await h.get(subscriptionKey(first.id))).generation, 2);
+    await h.unsub({ name: COMPLETION_EVENT, arguments: {}, delivery: { url: URL_A } });
+    assert.equal((await h.get(generationKey(first.id))).generation, 2, "the generation survives an unsubscribe");
+    const again = (await h.sub(h.params())).result;
+    assert.equal(again.id, first.id);
+    assert.notEqual(decodeCursor(again.cursor).epoch, epoch);
+    const old = (await h.sub({ ...h.params(), cursor: first.cursor })).result;
+    assert.equal(old.truncated, true, "a cursor from an earlier epoch is never replayed");
+    const record = await h.get(subscriptionKey(first.id));
+    await h.put(subscriptionKey(first.id), { ...record, state: "suspended" });
+    const revived = (await h.sub(h.params())).result;
+    assert.notEqual(decodeCursor(revived.cursor).epoch, decodeCursor(again.cursor).epoch, "reactivation after a 410 is a new epoch");
   }],
 ];

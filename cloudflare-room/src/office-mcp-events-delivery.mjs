@@ -15,13 +15,13 @@
 //   createDeliveryWorker      leased, fenced, durable delivery with bounded retries
 //
 // Record keys (owned by G2): seq:<owner>, evt:<eventId>, eix:<oid>:<seq>, src:<oid>:<digest>,
-// dlv:<oid>:<subscriptionId>:<eventId>, where <oid> is a digest of the owner (tenant, room, Dot).
+// dlv:<oid>:<subscriptionId>:<epoch>:<eventId>, where <oid> is a digest of the owner (tenant, room, Dot).
 
 import { BlockList, isIP } from "node:net";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  COMPLETION_EVENT, TENANT, argumentsMatch, encodeCursor, ownerIndexKey, ownerKey, parseSigningSecret, sequenceKey,
-  subscriptionKey,
+  COMPLETION_EVENT, TENANT, argumentsMatch, encodeCursor, liveAuthority, ownerIndexKey, ownerKey, parseSigningSecret,
+  sequenceKey, subscriptionKey,
 } from "./office-mcp-events.mjs";
 
 export const MAX_EVENT_BODY_BYTES = 262144; // One event per request, at most 256 KiB (the page's limit).
@@ -110,13 +110,24 @@ const withTimeout = async (work, { sleep, timeoutMs }) => {
  * host, path, headers, body, timeoutMs, maxResponseBytes, signal })` resolves { status, body: Buffer } and must
  * never follow a redirect and stop reading after maxResponseBytes + 1 bytes. Resolves { status, body } or
  * { reason } with reason in: blocked_address, unreachable, timeout, redirect, response_too_large, tls.
+ *
+ * `prepare(destination)`, when given, runs after the destination check and before the transport, and gives the
+ * headers and body to send, or { withdraw: reason } to send nothing ({ withdrawn: reason }). Nothing is awaited
+ * between its answer and the transport call, so what it checked last is what the send was allowed on.
  */
-export async function postSigned({ transport, guard, url, headers, body, limits, sleep }) {
+export async function postSigned({ transport, guard, url, headers, body, prepare, limits, sleep }) {
   try {
     return await withTimeout(async signal => {
       const destination = await guard.check(url, { signal });
       if (!destination.ok) return { reason: destination.reason };
       const { ok: _ok, ...target } = destination;
+      if (prepare) {
+        const ready = await prepare(target);
+        if (!object(ready) || ready.withdraw !== undefined || !Buffer.isBuffer(ready.body) || !object(ready.headers)) {
+          return { withdrawn: typeof ready?.withdraw === "string" ? ready.withdraw : "withdrawn" };
+        }
+        ({ headers, body } = ready);
+      }
       const response = await transport.post({ ...target, headers, body, timeoutMs: limits.timeoutMs,
         maxResponseBytes: limits.maxResponseBytes, signal });
       if (!object(response) || !count(response.status, 100) || response.status > 599) return { reason: "unreachable" };
@@ -176,9 +187,11 @@ const ownerOf = ({ tenant, environment, officeId, roomId }) => {
 };
 const activeFor = (subscription, owner, at) => object(subscription) && subscription.owner === owner &&
   subscription.state === "active" && count(subscription.expiresAt, 0) && at < subscription.expiresAt;
-const deliveryKey = (oid, subscriptionId, eventId) => `dlv:${oid}:${subscriptionId}:${eventId}`;
-const pendingDelivery = (owner, subscriptionId, event, at) => ({ state: "pending", owner, subscriptionId, eventId: event.eventId,
-  seq: event.seq, attempts: 0, nextAt: at, createdAt: at });
+// The epoch is part of the key: a delivery queued for one epoch of a subscription can never stand in for another's.
+const epochPrefix = (oid, subscriptionId, epoch) => `dlv:${oid}:${subscriptionId}:${String(epoch).padStart(10, "0")}:`;
+const deliveryKey = (oid, subscription, eventId) => epochPrefix(oid, subscription.id, subscription.epoch) + eventId;
+const pendingDelivery = (owner, subscription, event, at) => ({ state: "pending", owner, subscriptionId: subscription.id,
+  epoch: subscription.epoch, eventId: event.eventId, seq: event.seq, attempts: 0, nextAt: at, createdAt: at });
 
 /**
  * Called after the Office write has committed (from the outbox's post-commit kick, after review). It asks
@@ -223,7 +236,7 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
       for (const id of (await tx.get(ownerIndexKey(owner)))?.ids ?? []) {
         const subscription = await tx.get(subscriptionKey(id));
         if (!activeFor(subscription, owner, at) || subscription.name !== event.name || !argumentsMatch(subscription.arguments, event.data)) continue;
-        await tx.put(deliveryKey(oid, id, event.eventId), pendingDelivery(owner, id, event, at));
+        await tx.put(deliveryKey(oid, subscription, event.eventId), pendingDelivery(owner, subscription, event, at));
         matched++;
       }
       matched ? stats.emitted++ : stats.unmatched++;
@@ -246,8 +259,8 @@ export function createReplay({ now } = {}) {
       const event = await tx.get("evt:" + value.eventId);
       if (!event || event.owner !== subscription.owner || event.name !== subscription.name ||
         !argumentsMatch(subscription.arguments, event.data)) continue;
-      const key = deliveryKey(oid, subscription.id, event.eventId);
-      if (!(await tx.get(key))) await tx.put(key, pendingDelivery(subscription.owner, subscription.id, event, at));
+      const key = deliveryKey(oid, subscription, event.eventId);
+      if (!(await tx.get(key))) await tx.put(key, pendingDelivery(subscription.owner, subscription, event, at));
     }
     return { truncated: false };
   };
@@ -257,45 +270,65 @@ const TERMINAL = new Set(["acknowledged", "gone", "rejected_too_large", "dead", 
 
 /**
  * Leased, fenced delivery for one tenant's Dot. runOnce() claims due deliveries (FOR UPDATE SKIP LOCKED in
- * PostgreSQL), then for each: re-reads the subscription and event, rechecks ownership, expiry, the kill switch
- * and `authority.isActive({ owner })` (exactly true: this tenant's Dot seat still holds an unrevoked, unexpired
- * credential and grant), checks the destination at connection time, signs the exact body once per attempt
- * (new timestamp and signature, same eventId) and posts it. The result is written only while the lease is
- * still this worker's. 2xx = acknowledged (receipt only). 410 = gone: no retry, subscription suspended until
- * a refresh. 413 = no retry. Anything else (3xx, other 4xx, 429, 5xx, timeout, network) retries with
- * exponential backoff up to maxAttempts, then dead.
+ * PostgreSQL). For each it checks the subscription, event and live authority once before the DNS lookup, and
+ * then, after the lookup and immediately before the POST (postSigned's prepare), it asks the authority again and
+ * re-reads, in one transaction, the delivery's lease and the subscription's owner, state, expiry, epoch,
+ * generation and secrets, then reads the kill switch. Signing uses the secrets read there.
+ *
+ * In-flight boundary: an unsubscribe, resubscribe, rotation, expiry, suspension or lease loss committed before that
+ * transaction reads it, a revocation or grant expiry the authority reports before it answers, or a kill switch
+ * engaged before the final read, stops the send. Anything later finds the request already in flight: exactly one
+ * POST, bounded by timeoutMs, whose result is written only under the same lease and only ever touches the
+ * subscription generation it was sent for. The same eventId may then reach the receiver once more after a
+ * crash or a lost ACK; the receiver deduplicates by webhook-id.
+ *
+ * 2xx = acknowledged (receipt only, never acceptance or a wake). 410 = gone: no retry, and the subscription is
+ * suspended only if it is still the generation that was sent. 413 = no retry. 3xx, other 4xx, 429, 5xx,
+ * timeout and network errors retry with exponential backoff up to maxAttempts, then dead.
  */
 export function createDeliveryWorker({ enabled = false, killSwitch, backend, secretBox, transport, guard, authority, tenant,
   environment, officeId, roomId, limits, now, sleep, random = size => randomBytes(size) } = {}) {
   needs(typeof killSwitch === "function" && typeof now === "function" && typeof sleep === "function" && typeof random === "function",
     "A kill switch, clock, sleep and randomness are required");
   needs(typeof backend?.transaction === "function" && typeof secretBox?.open === "function", "A backend and a secret box are required");
-  needs(typeof transport?.post === "function" && typeof guard?.check === "function" && typeof authority?.isActive === "function",
-    "A transport, a destination guard and a delivery authority are required");
+  needs(typeof transport?.post === "function" && typeof guard?.check === "function" && typeof authority?.current === "function",
+    "A transport, a destination guard and a live delivery authority are required");
   limits = checkLimits(limits, Object.keys(DELIVERY_LIMIT_BOUNDS));
   needs(limits.leaseMs >= 3 * limits.timeoutMs && limits.baseBackoffMs <= limits.maxBackoffMs, "The lease must outlive an attempt");
   const owner = ownerOf({ tenant, environment, officeId, roomId });
   const oid = ownerDigest(owner);
-  const stats = { attempts: 0, acknowledged: 0, retried: 0, dead: 0, gone: 0, tooLarge: 0, dropped: 0, fenced: 0 };
+  const stats = { attempts: 0, acknowledged: 0, retried: 0, dead: 0, gone: 0, tooLarge: 0, dropped: 0, fenced: 0, withdrawn: 0 };
   const on = () => { if (enabled !== true) return false; try { return killSwitch() === false; } catch { return false; } };
 
-  async function finish(claim, change, { suspend = false, subscriptionId } = {}) {
+  // Why a subscription can no longer take this delivery, or null.
+  const unfit = (value, subscription, event, at) => {
+    if (value.owner !== owner || !event || event.owner !== owner || (subscription && subscription.owner !== owner)) return "owner_mismatch";
+    if (!subscription) return "unsubscribed";
+    if (subscription.epoch !== value.epoch) return "stale_epoch";
+    if (subscription.state !== "active") return "suspended";
+    if (!(at < subscription.expiresAt)) return "expired";
+    if (subscription.name !== event.name || !argumentsMatch(subscription.arguments, event.data)) return "unmatched";
+    return null;
+  };
+
+  /** Writes the outcome only under this worker's lease; touches the subscription only for the generation it checked. */
+  async function finish(claim, change, { suspend = false, generation } = {}) {
     return backend.transaction(async tx => {
       const current = await tx.get(claim.key);
       if (!current || current.state !== "leased" || current.leaseToken !== claim.leaseToken) { stats.fenced++; return false; }
       const { leaseToken: _t, leaseUntil: _u, ...rest } = current;
       const next = { ...rest, ...change };
       await tx.put(claim.key, next);
-      const subscription = subscriptionId ? await tx.get(subscriptionKey(subscriptionId)) : null;
-      if (subscription && subscription.owner === owner && TERMINAL.has(next.state)) {
-        const mine = await tx.list(`dlv:${oid}:${subscriptionId}:`, 1000);
-        // The cursor never skips an event still awaiting delivery.
+      const subscription = await tx.get(subscriptionKey(current.subscriptionId));
+      if (subscription && subscription.owner === owner && subscription.epoch === current.epoch && TERMINAL.has(next.state)) {
+        // The cursor never skips an event still awaiting delivery in this epoch.
+        const mine = await tx.list(epochPrefix(oid, current.subscriptionId, current.epoch), 1000);
         const values = mine.map(row => row.key === claim.key ? next : row.value);
         const open = values.filter(value => !TERMINAL.has(value.state)).map(value => value.seq);
         subscription.ackSeq = open.length ? Math.min(...open) - 1
           : Math.max(subscription.ackSeq ?? 0, ...values.map(value => value.seq ?? 0));
-        if (suspend) subscription.state = "suspended";
-        await tx.put(subscriptionKey(subscriptionId), subscription);
+        if (suspend && subscription.generation === generation) subscription.state = "suspended";
+        await tx.put(subscriptionKey(current.subscriptionId), subscription);
       }
       return true;
     });
@@ -305,46 +338,63 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
     ? (stats.dead++, { state: "dead", lastReason: reason, finishedAt: now() })
     : (stats.retried++, { state: "pending", nextAt: now() + backoff(claim.value.attempts), lastReason: reason });
   const drop = reason => (stats.dropped++, { state: "dropped", lastReason: reason, finishedAt: now() });
+  const release = claim => ({ state: "pending", nextAt: now(), attempts: claim.value.attempts - 1, lastReason: "off" });
 
   async function deliver(claim) {
     const { value } = claim;
+    // First look, before any name is resolved.
     const [subscription, event] = await backend.transaction(async tx => [await tx.get(subscriptionKey(value.subscriptionId)),
       await tx.get("evt:" + value.eventId)]);
-    const at = now();
-    const sub = value.subscriptionId;
-    if (value.owner !== owner || !event || event.owner !== owner || (subscription && subscription.owner !== owner)) {
-      return finish(claim, drop("owner_mismatch"));
-    }
-    if (!subscription) return finish(claim, drop("unsubscribed"));
-    if (subscription.state !== "active") return finish(claim, drop("suspended"), { subscriptionId: sub });
-    if (!(at < subscription.expiresAt)) return finish(claim, drop("expired"), { subscriptionId: sub });
-    if (subscription.name !== event.name || !argumentsMatch(subscription.arguments, event.data)) {
-      return finish(claim, drop("unmatched"), { subscriptionId: sub });
-    }
-    let active = false;
-    try { active = (await withTimeout(() => authority.isActive({ owner }), { sleep, timeoutMs: limits.timeoutMs })) === true; } catch { active = false; }
-    if (!active) return finish(claim, drop("revoked"), { subscriptionId: sub });
-    if (!on()) return finish(claim, { state: "pending", nextAt: now(), attempts: value.attempts - 1, lastReason: "off" });
-    let keys;
-    try {
-      keys = subscription.secrets.filter(s => s.until === null || s.until > at).map(s => parseSigningSecret(secretBox.open(s.sealed, sub)));
-    } catch { keys = []; }
-    if (keys.length === 0 || keys.some(key => key === null)) return finish(claim, drop("secret_unavailable"), { subscriptionId: sub });
+    const early = unfit(value, subscription, event, now());
+    if (early) return finish(claim, drop(early));
+    if (!(await liveAuthority(authority, owner, now()))) return finish(claim, drop("revoked"));
+    if (!on()) return finish(claim, release(claim));
+
     const body = Buffer.from(JSON.stringify({ eventId: event.eventId, name: event.name, timestamp: event.timestamp,
-      data: { taskId: event.data.taskId, officeEventId: event.data.officeEventId }, cursor: encodeCursor(event.seq) }));
-    if (body.length > MAX_EVENT_BODY_BYTES) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", lastReason: "local_size", finishedAt: at }, { subscriptionId: sub }); }
-    const timestamp = Math.floor(at / 1000);
-    const headers = { "content-type": "application/json", "webhook-id": event.eventId, "webhook-timestamp": String(timestamp),
-      "webhook-signature": signWebhook({ keys, id: event.eventId, timestamp, body }), "x-mcp-subscription-id": sub };
-    stats.attempts++;
-    const answer = await postSigned({ transport, guard, url: subscription.url, headers, body, limits, sleep });
+      data: { taskId: event.data.taskId, officeEventId: event.data.officeEventId }, cursor: encodeCursor(value.epoch, event.seq) }));
+    if (body.length > MAX_EVENT_BODY_BYTES) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", lastReason: "local_size", finishedAt: now() }); }
+
+    let sentGeneration = null;
+    // Immediately before the POST: the authority, then one transaction over the lease and the subscription, then the kill switch.
+    const prepare = async () => {
+      if (!(await liveAuthority(authority, owner, now()))) return { withdraw: "revoked" };
+      const checked = await backend.transaction(async tx => {
+        const lease = await tx.get(claim.key);
+        if (!lease || lease.state !== "leased" || lease.leaseToken !== claim.leaseToken) return { withdraw: "lease_lost" };
+        const current = await tx.get(subscriptionKey(value.subscriptionId));
+        const at = now();
+        const reason = unfit(value, current, event, at);
+        if (reason) return { withdraw: reason };
+        let keys;
+        try {
+          keys = current.secrets.filter(s => s.until === null || s.until > at).map(s => parseSigningSecret(secretBox.open(s.sealed, current.id)));
+        } catch { keys = []; }
+        if (keys.length === 0 || keys.some(key => key === null)) return { withdraw: "secret_unavailable" };
+        return { keys, generation: current.generation, at };
+      });
+      if (checked.withdraw) return checked;
+      if (!on()) return { withdraw: "off" };
+      sentGeneration = checked.generation;
+      const timestamp = Math.floor(checked.at / 1000);
+      stats.attempts++;
+      return { body, headers: { "content-type": "application/json", "webhook-id": event.eventId, "webhook-timestamp": String(timestamp),
+        "webhook-signature": signWebhook({ keys: checked.keys, id: event.eventId, timestamp, body }),
+        "x-mcp-subscription-id": value.subscriptionId } };
+    };
+    const answer = await postSigned({ transport, guard, url: subscription.url, prepare, limits, sleep });
+    if (answer.withdrawn) {
+      stats.withdrawn++;
+      if (answer.withdrawn === "off") return finish(claim, release(claim));
+      if (answer.withdrawn === "lease_lost") { stats.fenced++; return false; }
+      return finish(claim, drop(answer.withdrawn));
+    }
     if (answer.reason) return finish(claim, retry(claim, answer.reason));
     if (answer.status >= 200 && answer.status <= 299) {
       stats.acknowledged++;
-      return finish(claim, { state: "acknowledged", ackStatus: answer.status, finishedAt: now() }, { subscriptionId: sub });
+      return finish(claim, { state: "acknowledged", ackStatus: answer.status, finishedAt: now() });
     }
-    if (answer.status === 410) { stats.gone++; return finish(claim, { state: "gone", finishedAt: now() }, { subscriptionId: sub, suspend: true }); }
-    if (answer.status === 413) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", finishedAt: now() }, { subscriptionId: sub }); }
+    if (answer.status === 410) { stats.gone++; return finish(claim, { state: "gone", finishedAt: now() }, { suspend: true, generation: sentGeneration }); }
+    if (answer.status === 413) { stats.tooLarge++; return finish(claim, { state: "rejected_too_large", finishedAt: now() }); }
     return finish(claim, retry(claim, "http_" + answer.status));
   }
 

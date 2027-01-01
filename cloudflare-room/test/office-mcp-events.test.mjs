@@ -19,8 +19,9 @@ test("helpers: canonical JSON, secrets, URLs and cursors", () => {
   assert.equal(callbackUrl("https://a.example.net:443/x"), "https://a.example.net/x");
   for (const bad of ["https://a.local/x", "https://10.0.0.1/", "https://a.example.net/\\x", "ftp://a.example.net/", "https://a/x",
     "https://a.example.net/x ", "https://xn--.example.net/"]) assert.equal(callbackUrl(bad), null, bad);
-  for (const seq of [0, 1, 255, 2 ** 40, Number.MAX_SAFE_INTEGER]) assert.equal(decodeCursor(encodeCursor(seq)), seq);
-  assert.equal(decodeCursor("cur_____________"), null);
+  for (const seq of [0, 1, 255, 2 ** 40, Number.MAX_SAFE_INTEGER]) assert.deepEqual(decodeCursor(encodeCursor(7, seq)), { epoch: 7, seq });
+  assert.equal(decodeCursor("cur_" + "_".repeat(22)), null);
+  assert.equal(decodeCursor("cur_AAAAAAAAAAk"), null);
   const box = createSecretBox(randomBytes(32));
   const sealed = box.seal("whsec_x", "sub_a");
   assert.equal(box.open(sealed, "sub_a"), "whsec_x");
@@ -29,11 +30,11 @@ test("helpers: canonical JSON, secrets, URLs and cursors", () => {
 
 test("construction refuses undecided limits, rooms and dependencies", () => {
   const base = { killSwitch: () => false, now: () => 0, backend: createMemoryEventsBackend(), secretBox: createSecretBox(randomBytes(32)),
-    verifier: { verify: async () => ({ ok: true }) }, tenant: "tenant-company-a", environment: "test", officeId: "office-test-a", roomId: "room-test-a", limits: LIMITS };
+    verifier: { verify: async () => ({ ok: true }) }, authority: { current: async () => ({ active: true, expiresAt: 1 }) }, tenant: "tenant-company-a", environment: "test", officeId: "office-test-a", roomId: "room-test-a", limits: LIMITS };
   assert.ok(createOfficeMcpEvents(base));
   for (const change of [{ environment: "production" }, { tenant: undefined }, { tenant: "company" }, { officeId: "office-a" }, { roomId: "room-prod" }, { limits: { ...LIMITS, maxTtlMs: 10 ** 10 } },
     { limits: { ...LIMITS, extra: 1 } }, { limits: { ...LIMITS, minTtlMs: LIMITS.defaultTtlMs + 1 } }, { verifier: {} }, { backend: {} },
-    { secretBox: {} }, { killSwitch: undefined }, { replay: 1 }]) {
+    { secretBox: {} }, { killSwitch: undefined }, { replay: 1 }, { authority: {} }]) {
     assert.throws(() => createOfficeMcpEvents({ ...base, ...change }), TypeError, JSON.stringify(Object.keys(change)));
   }
 });

@@ -13,7 +13,9 @@
 // whether that principal is the Dot Test principal of the configured Test room.
 //
 // Contract with G2 (record keys in the shared backend):
-//   sub:<id>           subscription, owned by G1; G2 reads it and may set state "suspended"
+//   sub:<id>           subscription, owned by G1; G2 reads it and may set state "suspended" and ackSeq,
+//                      only while its generation and epoch are the ones it checked
+//   gen:<id>           { generation } the last generation of a subscription id, kept after unsubscribe
 //   own:<owner>        the owner's subscription ids, owned by G1
 //   vfy:<digest>       verification cache by owner and callback URL, owned by G1
 //   seq:<owner>        { seq } the owner's last event sequence, owned by G2; G1 only reads it
@@ -32,7 +34,7 @@ export const EVENTS_LIMIT_BOUNDS = Object.freeze({
 const JSONRPC = Object.freeze({ invalidParams: -32602, notFound: -32601 });
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SUB_ID = /^sub_[A-Za-z0-9_-]{43}$/;
-const CURSOR = /^cur_[A-Za-z0-9_-]{11}$/;
+const CURSOR = /^cur_[A-Za-z0-9_-]{22}$/;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const keysWithin = (value, allowed) => object(value) && Object.keys(value).every(key => allowed.includes(key));
 const count = (value, min) => Number.isSafeInteger(value) && value >= min;
@@ -116,17 +118,21 @@ export function callbackUrl(value) {
   return url.href;
 }
 
-const encodeCursor = seq => {
-  const bytes = Buffer.alloc(8);
-  bytes.writeBigUInt64BE(BigInt(seq));
+/** A cursor names the subscription epoch it was issued in and a sequence; a cursor from another epoch replays nothing. */
+const encodeCursor = (epoch, seq) => {
+  const bytes = Buffer.alloc(16);
+  bytes.writeBigUInt64BE(BigInt(epoch), 0);
+  bytes.writeBigUInt64BE(BigInt(seq), 8);
   return "cur_" + bytes.toString("base64url");
 };
 export const decodeCursor = cursor => {
   if (typeof cursor !== "string" || !CURSOR.test(cursor)) return null;
   const bytes = Buffer.from(cursor.slice(4), "base64url");
-  if (bytes.length !== 8) return null;
-  const seq = bytes.readBigUInt64BE(0);
-  return seq <= BigInt(Number.MAX_SAFE_INTEGER) && encodeCursor(Number(seq)) === cursor ? Number(seq) : null;
+  if (bytes.length !== 16) return null;
+  const epoch = bytes.readBigUInt64BE(0);
+  const seq = bytes.readBigUInt64BE(8);
+  if (epoch > BigInt(Number.MAX_SAFE_INTEGER) || seq > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return encodeCursor(Number(epoch), Number(seq)) === cursor ? { epoch: Number(epoch), seq: Number(seq) } : null;
 };
 export { encodeCursor };
 
@@ -137,8 +143,23 @@ export const subscriptionId = (owner, url, name, args) =>
 export const ownerKey = ({ tenant, environment, officeId, roomId }) => `owner.${tenant}.${environment}.${officeId}.${roomId}.dot`;
 export const TENANT = /^tenant-[a-z0-9-]{1,48}$/;
 export const subscriptionKey = id => "sub:" + id;
+export const generationKey = id => "gen:" + id;
 export const ownerIndexKey = owner => "own:" + owner;
 export const sequenceKey = owner => "seq:" + owner;
+/** The verification cache is bound to the owner, the callback URL and the exact secret that was verified. */
+export const verificationKey = (owner, url, secret) => "vfy:" + sha(["office-mcp-events.verify.v2", owner, url, secret].join("\u0000"));
+
+/**
+ * The live authority answer, as G1 and G2 both require it: exactly { active: true, expiresAt } with expiresAt
+ * (milliseconds, the earlier of the Dot credential's and grant's expiry) still in the future. Anything else,
+ * including a throw, is "not active".
+ */
+export async function liveAuthority(authority, owner, at) {
+  let answer;
+  try { answer = await authority.current({ owner }); } catch { return null; }
+  if (!object(answer) || answer.active !== true || !count(answer.expiresAt, 0) || !(at < answer.expiresAt)) return null;
+  return { expiresAt: answer.expiresAt };
+}
 
 const rpcError = (code, message, data) => ({ error: { code, message, ...(data === undefined ? {} : { data }) } });
 const invalid = () => rpcError(JSONRPC.invalidParams, "Invalid params");
@@ -146,26 +167,32 @@ const unavailable = () => rpcError(JSONRPC.notFound, "Method not found");
 const iso = ms => new Date(ms).toISOString();
 const VERIFY_REASONS = new Set(["challenge_failed", "timeout", "unreachable", "blocked_address", "redirect", "http_status",
   "response_too_large", "tls"]);
+class Withdrawn extends Error {}
 
 /**
- * createOfficeMcpEvents({ enabled, killSwitch, backend, secretBox, verifier, replay, tenant, environment, officeId, roomId,
- *   limits, now }) -> { capability(principal), handle({ principal, method, params }), stats() }
+ * createOfficeMcpEvents({ enabled, killSwitch, backend, secretBox, verifier, authority, replay, tenant, environment,
+ *   officeId, roomId, limits, now }) -> { capability(principal), handle({ principal, method, params }), stats() }
  *
  * `tenant` names one account or workspace namespace; an instance serves exactly one tenant and one room,
  * with its own secret box key, verifier, quota and delivery authority. Subscriptions, ids, verification cache
  * and secrets are all derived from that owner, so one tenant never sees, reuses or refreshes another's.
- * `principal` is what the P1 seat gate's inspect returned for this request: { seat, scopes[, tenant] }. Only
- * seat "dot" with scope "office.inbox:read" in the server-selected Test room may see or use events;
- * for anyone else, and whenever the feature is off, the capability is absent and the methods are
- * "Method not found". `verifier.verify({ subscriptionId, url, secret })` resolves { ok: true } or
- * { ok: false, reason }. `handle` resolves { result } or { error } (a JSON-RPC error object).
+ *
+ * `principal` is built by the server, never from the request: the P1 seat gate's inspect result for this
+ * request ({ seat, scopes, expiresAt }) plus the server's own binding ({ tenant, environment, officeId, roomId }).
+ * Every field must be present and equal this instance's; a missing or different field is "Method not found".
+ * Only seat "dot" with scope "office.inbox:read" passes.
+ *
+ * `authority.current({ owner })` is the live, bearer-free answer for this tenant's Dot seat (see liveAuthority).
+ * It is asked before the callback challenge, after it, and again inside the owner transaction that writes;
+ * a subscription never outlives the live expiry or the principal's.
  */
-export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, secretBox, verifier, replay, tenant, environment,
-  officeId, roomId, limits, now } = {}) {
+export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, secretBox, verifier, authority, replay, tenant,
+  environment, officeId, roomId, limits, now } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function") throw new TypeError("A kill switch and clock are required");
   if (typeof backend?.transaction !== "function") throw new TypeError("An events backend is required");
   if (typeof secretBox?.seal !== "function" || typeof secretBox?.open !== "function") throw new TypeError("A secret box is required");
   if (typeof verifier?.verify !== "function") throw new TypeError("A callback verifier is required");
+  if (typeof authority?.current !== "function") throw new TypeError("A live delivery authority is required");
   if (replay !== undefined && typeof replay !== "function") throw new TypeError("replay must be a function");
   if (environment !== "test" || !/^office-test-[a-z0-9-]{1,48}$/.test(officeId ?? "") || !/^room-test-[a-z0-9-]{1,48}$/.test(roomId ?? "")) {
     throw new TypeError("MCP Events run only in a server-selected Test room");
@@ -177,24 +204,31 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     throw new TypeError("Undecided limit: provide every events limit explicitly, within its bound");
   }
   limits = Object.freeze({ ...limits });
-  const owner = ownerKey({ tenant, environment, officeId, roomId });
-  const stats = { subscribed: 0, refreshed: 0, unsubscribed: 0, verificationFailed: 0, refused: 0 };
+  const binding = Object.freeze({ tenant, environment, officeId, roomId });
+  const owner = ownerKey(binding);
+  const stats = { subscribed: 0, refreshed: 0, unsubscribed: 0, verificationFailed: 0, refused: 0, pruned: 0 };
 
   const on = () => {
     if (enabled !== true) return false;
     try { return killSwitch() === false; } catch { return false; }
   };
-  // A principal that names a tenant must name this one; an instance serves exactly one tenant.
-  const isDot = principal => object(principal) && principal.seat === "dot" && Array.isArray(principal.scopes) &&
-    principal.scopes.includes("office.inbox:read") && (principal.tenant === undefined || principal.tenant === tenant);
   const clock = () => {
     const at = now();
     if (!count(at, 0)) throw new TypeError("The clock must give milliseconds");
     return at;
   };
+  // Server-bound principal: every binding field present and equal, Dot seat, inbox scope, unexpired credential.
+  const bound = principal => object(principal) && Object.entries(binding).every(([name, value]) => principal[name] === value) &&
+    principal.seat === "dot" && Array.isArray(principal.scopes) && principal.scopes.includes("office.inbox:read") &&
+    count(principal.expiresAt, 0) && clock() < principal.expiresAt;
+  const live = async () => {
+    const answer = await liveAuthority(authority, owner, clock());
+    if (!answer) throw new Withdrawn("revoked");
+    return answer;
+  };
 
   function capability(principal) {
-    return on() && isDot(principal) ? {} : undefined;
+    return on() && bound(principal) ? {} : undefined;
   }
 
   async function list(params) {
@@ -210,7 +244,19 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     return Math.min(Math.max(ttlMs, limits.minTtlMs), limits.maxTtlMs);
   }
 
-  async function subscribe(params) {
+  /** Drops index entries whose subscription is gone or expired, so dead entries never hold quota. */
+  async function prune(tx, index, stamp) {
+    const kept = [];
+    for (const id of index.ids) {
+      const record = await tx.get(subscriptionKey(id));
+      if (record && record.owner === owner && stamp < record.expiresAt) { kept.push(id); continue; }
+      if (record && record.owner === owner) await tx.delete(subscriptionKey(id));
+      stats.pruned++;
+    }
+    return { ids: kept };
+  }
+
+  async function subscribe(params, principal) {
     if (!keysWithin(params, ["name", "arguments", "delivery", "cursor", "ttlMs", "_meta"]) || typeof params.name !== "string") return invalid();
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!argumentsValid(params.name, args)) return invalid();
@@ -221,17 +267,18 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     if (url === null || url !== delivery.url) return invalid();
     if (parseSigningSecret(delivery.secret) === null) return invalid();
     if (!(params.ttlMs === undefined || params.ttlMs === null || count(params.ttlMs, 1))) return invalid();
-    let fromSeq = null;
+    let from = null;
     if (params.cursor !== undefined && params.cursor !== null) {
-      fromSeq = decodeCursor(params.cursor);
-      if (fromSeq === null) return invalid();
+      from = decodeCursor(params.cursor);
+      if (from === null) return invalid();
     }
     const id = subscriptionId(owner, url, params.name, args);
 
-    const at = clock();
-    const cacheKey = "vfy:" + sha(["office-mcp-events.verify.v1", owner, url].join("\u0000"));
+    await live(); // Before anything is sent to the callback.
+    // The cache key holds the exact secret: a new or rotated secret is always verified before it is stored.
+    const cacheKey = verificationKey(owner, url, delivery.secret);
     const cached = await backend.transaction(tx => tx.get(cacheKey));
-    if (!(cached && count(cached.until, 0) && at < cached.until)) {
+    if (!(cached && count(cached.until, 0) && clock() < cached.until)) {
       let outcome;
       try {
         outcome = await verifier.verify({ subscriptionId: id, url, secret: delivery.secret });
@@ -247,52 +294,68 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       await backend.transaction(tx => tx.put(cacheKey, { until: clock() + limits.verificationCacheMs }));
     }
     if (!on()) return unavailable();
+    await live(); // After the challenge.
 
     return backend.transaction(async tx => {
       await tx.lock("owner." + owner);
+      const grant = await live(); // Under the owner lock, before the write.
       const stamp = clock();
+      if (!bound(principal)) throw new Withdrawn("principal");
       const existing = await tx.get(subscriptionKey(id));
       if (existing && existing.owner !== owner) throw new Error("E_EVENTS_OWNER"); // Never reuse another owner's record.
-      const index = (await tx.get(ownerIndexKey(owner))) ?? { ids: [] };
+      let index = (await tx.get(ownerIndexKey(owner))) ?? { ids: [] };
       if (!existing && index.ids.length >= limits.maxSubscriptionsPerOwner) {
+        index = await prune(tx, index, stamp);
+        await tx.put(ownerIndexKey(owner), index);
+      }
+      const current = existing && (await tx.get(subscriptionKey(id)));
+      if (!current && index.ids.length >= limits.maxSubscriptionsPerOwner) {
         stats.refused++;
         return rpcError(JSONRPC.invalidParams, "Invalid params", { reason: "subscription_limit" });
       }
       const head = (await tx.get(sequenceKey(owner)))?.seq ?? 0;
-      if (fromSeq !== null && fromSeq > head) return invalid();
+      if (from !== null && from.seq > head) return invalid();
+      const generation = ((await tx.get(generationKey(id)))?.generation ?? 0) + 1;
+      // A live, active, unexpired subscription keeps its epoch (and its queued deliveries) across a refresh.
+      // Anything else starts a new epoch at the head: nothing queued before it is ever delivered.
+      const continues = current && current.state === "active" && stamp < current.expiresAt;
+      const epoch = continues ? current.epoch : generation;
       const sealed = secretBox.seal(delivery.secret, id);
       let secrets;
-      if (existing) {
-        const current = secretBox.open(existing.secrets[0].sealed, id);
-        secrets = current === delivery.secret ? existing.secrets.filter(s => s.until === null || s.until > stamp)
-          : [{ sealed, until: null }, { sealed: existing.secrets[0].sealed, until: stamp + limits.rotationMs }];
+      if (continues) {
+        const previous = secretBox.open(current.secrets[0].sealed, id);
+        secrets = previous === delivery.secret ? current.secrets.filter(s => s.until === null || s.until > stamp)
+          : [{ sealed, until: null }, { sealed: current.secrets[0].sealed, until: stamp + limits.rotationMs }];
       } else {
         secrets = [{ sealed, until: null }];
       }
-      const expiresAt = stamp + grantTtl(params.ttlMs);
+      const expiresAt = Math.min(stamp + grantTtl(params.ttlMs), grant.expiresAt, principal.expiresAt);
       const record = {
         id, owner, name: params.name, arguments: JSON.parse(canonicalJson(args)), url, secrets, state: "active",
-        createdAt: existing?.createdAt ?? stamp, refreshedAt: stamp, expiresAt,
-        ackSeq: existing ? existing.ackSeq : head,
+        generation, epoch, createdAt: continues ? current.createdAt : stamp, refreshedAt: stamp, expiresAt,
+        ackSeq: continues ? current.ackSeq : head,
       };
       let truncated = false;
-      if (fromSeq !== null) {
-        if (replay) {
-          const outcome = await replay({ tx, subscription: record, fromSeq, limit: limits.maxReplayEvents });
+      if (from !== null) {
+        if (from.epoch !== epoch) {
+          truncated = true; // A cursor from another epoch: that history is not this subscription's.
+        } else if (replay) {
+          const outcome = await replay({ tx, subscription: record, fromSeq: from.seq, limit: limits.maxReplayEvents });
           truncated = outcome?.truncated === true;
         } else {
-          truncated = fromSeq < head; // No replay store: history after the cursor is not available.
+          truncated = from.seq < head;
         }
-        record.ackSeq = truncated ? head : Math.min(record.ackSeq, fromSeq);
+        record.ackSeq = truncated ? head : Math.min(record.ackSeq, from.seq);
       }
       await tx.put(subscriptionKey(id), record);
-      if (!existing) await tx.put(ownerIndexKey(owner), { ids: [...index.ids, id] });
-      existing ? stats.refreshed++ : stats.subscribed++;
-      return { result: { id, refreshBefore: iso(expiresAt), cursor: encodeCursor(record.ackSeq), truncated } };
+      await tx.put(generationKey(id), { generation });
+      if (!index.ids.includes(id)) await tx.put(ownerIndexKey(owner), { ids: [...index.ids, id] });
+      continues ? stats.refreshed++ : stats.subscribed++;
+      return { result: { id, refreshBefore: iso(expiresAt), cursor: encodeCursor(epoch, record.ackSeq), truncated } };
     });
   }
 
-  async function unsubscribe(params) {
+  async function unsubscribe(params, principal) {
     if (!keysWithin(params, ["name", "arguments", "delivery", "_meta"]) || typeof params.name !== "string") return invalid();
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!argumentsValid(params.name, args) || !keysWithin(params.delivery, ["url", "mode"]) ||
@@ -302,9 +365,11 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     const id = subscriptionId(owner, url, params.name, args);
     await backend.transaction(async tx => {
       await tx.lock("owner." + owner);
+      await live();
+      if (!bound(principal)) throw new Withdrawn("principal");
       const found = await tx.get(subscriptionKey(id));
       if (found && found.owner === owner) {
-        await tx.delete(subscriptionKey(id));
+        await tx.delete(subscriptionKey(id)); // gen:<id> stays, so a later subscription starts a new epoch.
         const index = (await tx.get(ownerIndexKey(owner))) ?? { ids: [] };
         await tx.put(ownerIndexKey(owner), { ids: index.ids.filter(other => other !== id) });
         stats.unsubscribed++;
@@ -315,11 +380,12 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
 
   const METHODS = { "events/list": list, "events/subscribe": subscribe, "events/unsubscribe": unsubscribe };
   async function handle({ principal, method, params } = {}) {
-    if (!on() || !isDot(principal) || !Object.hasOwn(METHODS, method)) return unavailable();
+    if (!on() || !bound(principal) || !Object.hasOwn(METHODS, method)) return unavailable();
     if (params !== undefined && !object(params)) return invalid();
     try {
-      return await METHODS[method](params);
-    } catch {
+      return await METHODS[method](params, principal);
+    } catch (error) {
+      if (error instanceof Withdrawn) { stats.refused++; return unavailable(); } // Revoked, expired or rebound mid-request.
       return rpcError(-32603, "Internal error"); // No detail leaves: a corrupt record or a backend failure.
     }
   }

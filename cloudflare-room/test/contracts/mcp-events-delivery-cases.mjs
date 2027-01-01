@@ -16,7 +16,8 @@ export const DELIVERY_LIMITS = Object.freeze({ timeoutMs: 5000, maxResponseBytes
   maxBackoffMs: 8000, leaseMs: 30000, batchSize: 10 });
 const EVENT_LIMITS = Object.freeze({ defaultTtlMs: 3600000, maxTtlMs: 86400000, minTtlMs: 60000, verificationCacheMs: 600000,
   maxSubscriptionsPerOwner: 4, rotationMs: 300000, maxReplayEvents: 5 });
-const DOT = Object.freeze({ seat: "dot", scopes: ["office.task:read", "office.inbox:read"] });
+const START = 1_800_000_000_000;
+const principalFor = tenant => Object.freeze({ ...tenant, seat: "dot", scopes: ["office.task:read", "office.inbox:read"], expiresAt: START + 30 * 86400000 });
 export const CALLBACK = "https://receiver.example.net/mcp-events/cbG2";
 const HOSTS = { "receiver.example.net": [{ address: "203.0.114.10", family: 4 }], "rebind.example.net": [{ address: "8.8.4.4", family: 4 }, { address: "10.0.0.7", family: 4 }],
   "private.example.net": [{ address: "192.168.7.7", family: 4 }], "v6.example.net": [{ address: "2001:4860::1", family: 6 }] };
@@ -53,8 +54,12 @@ export function mockTransport() {
   };
 }
 
-export function harness(backend, { tenant = TENANT_A, transport = mockTransport(), authorityActive = () => true, clock } = {}) {
-  const time = clock ?? { now: 1_800_000_000_000 };
+/**
+ * `authorityActive(n)` answers the worker's n-th live authority check (true, false, or a promise of either);
+ * G1's own checks always find the seat active here (G1's cases test them). `resolveHook(host)` may delay a lookup.
+ */
+export function harness(backend, { tenant = TENANT_A, transport = mockTransport(), authorityActive = () => true, clock, resolveHook } = {}) {
+  const time = clock ?? { now: START };
   let kill = false;
   const sealKey = randomBytes(32);
   const secretBox = createSecretBox(sealKey);
@@ -64,24 +69,35 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
     if (time.expire) return setImmediate(resolve);
     signal?.addEventListener("abort", resolve, { once: true });
   });
-  const guard = createDestinationGuard({ resolve: async host => { if (!HOSTS[host]) throw new Error("NXDOMAIN"); return HOSTS[host]; } });
+  const lookups = [];
+  const guard = createDestinationGuard({ resolve: async host => {
+    lookups.push(host);
+    if (resolveHook) await resolveHook(host, lookups.length);
+    if (!HOSTS[host]) throw new Error("NXDOMAIN");
+    return HOSTS[host];
+  } });
+  const dot = principalFor(tenant);
+  const live = active => ({ active: active === true, expiresAt: time.now + 20 * 86400000 });
   const verifier = createCallbackVerifier({ transport, guard, limits: { timeoutMs: DELIVERY_LIMITS.timeoutMs, maxResponseBytes: DELIVERY_LIMITS.maxResponseBytes }, now, sleep });
   const killSwitch = () => kill;
   const events = createOfficeMcpEvents({ enabled: true, killSwitch, backend, secretBox, verifier, replay: createReplay({ now }), ...tenant,
-    limits: EVENT_LIMITS, now });
+    authority: { current: async () => live(true) }, limits: EVENT_LIMITS, now });
   const committed = new Set();
   const emitter = createCompletionEmitter({ enabled: true, killSwitch, backend, ...tenant, now,
     confirmCommitted: async ({ taskId, officeEventId }) => committed.has(taskId + "/" + officeEventId) });
   const authorityCalls = [];
   const worker = (extra = {}) => createDeliveryWorker({ enabled: true, killSwitch, backend, secretBox, transport, guard, ...tenant,
-    authority: { isActive: async input => { authorityCalls.push(input); return authorityActive(input); } }, limits: DELIVERY_LIMITS, now, sleep, ...extra });
+    authority: { current: async input => { authorityCalls.push(input); return live(await authorityActive(authorityCalls.length)); } },
+    limits: DELIVERY_LIMITS, now, sleep, ...extra });
   const secret = newSecret();
-  const subscribe = (extra = {}) => events.handle({ principal: DOT, method: "events/subscribe", params: {
+  const subscribe = (extra = {}) => events.handle({ principal: dot, method: "events/subscribe", params: {
     name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { mode: "webhook", url: extra.url ?? CALLBACK, secret: extra.secret ?? secret },
     cursor: extra.cursor ?? null } });
   const commit = (taskId, officeEventId) => { committed.add(taskId + "/" + officeEventId); return emitter.emit({ taskId, officeEventId }); };
   return {
-    time, transport, guard, verifier, events, emitter, worker, secret, subscribe, commit, committed, authorityCalls, sealKey, secretBox,
+    time, transport, guard, verifier, events, emitter, worker, secret, subscribe, commit, committed, authorityCalls, sealKey, secretBox, dot,
+    lookups, unsubscribe: (extra = {}) => events.handle({ principal: dot, method: "events/unsubscribe",
+      params: { name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { url: extra.url ?? CALLBACK } } }),
     setKill: value => { kill = value; },
     get: key => backend.transaction(tx => tx.get(key)),
     put: (key, value) => backend.transaction(tx => tx.put(key, value)),
@@ -90,6 +106,28 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
   };
 }
 const posts = (transport, kind) => transport.sent.filter(entry => JSON.parse(entry.body.toString()).type === (kind === "verify" ? "verification" : undefined));
+
+/** A promise the test resolves by hand, plus a way to wait until code reaches it. */
+function gate() {
+  let open, reached;
+  const arrived = new Promise(resolve => { reached = resolve; });
+  const released = new Promise(resolve => { open = resolve; });
+  return { wait: () => { reached(); return released; }, arrived, open };
+}
+
+/** What a careful receiver does: signature over the exact bytes, a fresh timestamp, one use per webhook-id. */
+export function receive({ headers, body }, { secret, nowSec, toleranceSec = 300, seen, subscriptionId }) {
+  const id = headers["webhook-id"];
+  const timestamp = Number(headers["webhook-timestamp"]);
+  if (!signatureValid(headers["webhook-signature"] ?? "", secret, id, headers["webhook-timestamp"], body)) return "bad_signature";
+  if (!Number.isSafeInteger(timestamp) || Math.abs(nowSec - timestamp) > toleranceSec) return "stale_timestamp";
+  if (headers["x-mcp-subscription-id"] !== subscriptionId) return "wrong_subscription";
+  const envelope = JSON.parse(body.toString());
+  if (envelope.eventId !== id) return "id_mismatch";
+  if (seen.has(id)) return "duplicate";
+  seen.add(id);
+  return "accepted_receipt";
+}
 
 export const CASES = [
   ["the destination guard resolves at connection time and pins only public answers", async () => {
@@ -154,7 +192,8 @@ export const CASES = [
     assert.equal(envelope.eventId, first.eventId);
     assert.equal(envelope.timestamp, first.timestamp);
     assert.deepEqual(envelope.data, { taskId: "task-g1", officeEventId: "evt-office-1" });
-    assert.equal(decodeCursor(envelope.cursor), 1);
+    assert.equal(decodeCursor(envelope.cursor).seq, 1);
+    assert.equal(decodeCursor(envelope.cursor).epoch, decodeCursor(sub.cursor).epoch);
     assert.equal(sent.headers["webhook-id"], first.eventId);
     assert.equal(sent.headers["x-mcp-subscription-id"], sub.id);
     assert.equal(sent.headers["content-type"], "application/json");
@@ -165,7 +204,7 @@ export const CASES = [
     assert.equal((await h.get(subscriptionKey(sub.id))).ackSeq, 1);
     assert.deepEqual(await worker.runOnce(), { claimed: 0, written: 0 });
     assert.equal(posts(h.transport).length, 1);
-    assert.deepEqual(h.authorityCalls, [{ owner: h.events.owner }]);
+    assert.deepEqual(h.authorityCalls, [{ owner: h.events.owner }, { owner: h.events.owner }], "once before the lookup, once just before the POST");
   }],
   ["only committed completions emit; duplicates keep the same event; unmatched events queue nothing", async ({ backend }) => {
     const h = harness(backend());
@@ -265,7 +304,7 @@ export const CASES = [
     assert.equal(held.state, "pending");
     assert.equal(held.attempts, 0, "a kill switch mid-claim gives the attempt back");
     assert.equal(posts(killing.transport).length, 0);
-    await h.events.handle({ principal: DOT, method: "events/unsubscribe", params: { name: COMPLETION_EVENT, arguments: {}, delivery: { url: CALLBACK } } });
+    await h.unsubscribe();
     await h.worker().runOnce();
     assert.equal((await h.deliveries()).find(d => d.seq === 2).lastReason, "unsubscribed");
     await h.subscribe();
@@ -316,24 +355,25 @@ export const CASES = [
     await h.subscribe({ arguments: { taskId: "task-other" } });
     for (const n of [1, 2, 3]) await h.commit("task-p" + n, "evt-office-" + n);
     const late = (await h.subscribe()).result;
-    assert.equal(decodeCursor(late.cursor), 3);
+    assert.equal(decodeCursor(late.cursor).seq, 3);
+    const epoch = decodeCursor(late.cursor).epoch;
     assert.equal((await h.deliveries()).length, 0, "a new subscription starts at the head");
-    const replayed = (await h.subscribe({ cursor: encodeCursor(1) })).result;
+    const replayed = (await h.subscribe({ cursor: encodeCursor(epoch, 1) })).result;
     assert.equal(replayed.truncated, false);
-    assert.equal(decodeCursor(replayed.cursor), 1);
+    assert.equal(decodeCursor(replayed.cursor).seq, 1);
     assert.deepEqual((await h.deliveries()).map(d => d.seq).sort(), [2, 3]);
-    await h.subscribe({ cursor: encodeCursor(0) });
+    await h.subscribe({ cursor: encodeCursor(epoch, 0) });
     assert.deepEqual((await h.deliveries()).map(d => d.seq).sort(), [1, 2, 3], "no duplicate deliveries");
     await h.worker().runOnce();
     assert.equal(posts(h.transport).length, 3);
     assert.equal((await h.get(subscriptionKey(late.id))).ackSeq, 3);
-    await h.subscribe({ cursor: encodeCursor(0) });
+    await h.subscribe({ cursor: encodeCursor(epoch, 0) });
     await h.worker().runOnce();
     assert.equal(posts(h.transport).length, 3, "a replay never resends an acknowledged event");
     for (const n of [4, 5, 6, 7, 8, 9]) await h.commit("task-p" + n, "evt-office-" + n);
-    const truncated = (await h.subscribe({ cursor: encodeCursor(3) })).result;
+    const truncated = (await h.subscribe({ cursor: encodeCursor(epoch, 3) })).result;
     assert.equal(truncated.truncated, true);
-    assert.equal(decodeCursor(truncated.cursor), 9);
+    assert.equal(decodeCursor(truncated.cursor).seq, 9);
   }],
   ["tenants never share subscriptions, events, deliveries, secrets or workers", async ({ backend }) => {
     const shared = backend();
@@ -359,13 +399,206 @@ export const CASES = [
       posts(b.transport)[0].headers["webhook-timestamp"], posts(b.transport)[0].body));
     // A delivery planted under B's prefix that points at A's subscription and event is dropped, not sent.
     const oidB = ownerDigest(b.events.owner);
-    await b.put(`dlv:${oidB}:${subA.id}:${fromA.eventId}`, { state: "pending", owner: b.events.owner, subscriptionId: subA.id,
+    const epochA = (await a.get(subscriptionKey(subA.id))).epoch;
+    const planted = `dlv:${oidB}:${subA.id}:${String(epochA).padStart(10, "0")}:${fromA.eventId}`;
+    await b.put(planted, { state: "pending", owner: b.events.owner, subscriptionId: subA.id, epoch: epochA,
       eventId: fromA.eventId, seq: 1, attempts: 0, nextAt: clock.now, createdAt: clock.now });
     await b.worker().runOnce();
     assert.equal(posts(b.transport).length, 1);
-    assert.equal((await b.get(`dlv:${oidB}:${subA.id}:${fromA.eventId}`)).lastReason, "owner_mismatch");
+    assert.equal((await b.get(planted)).lastReason, "owner_mismatch");
     // B's secret box cannot open A's sealed secret.
     const recordA = await a.get(subscriptionKey(subA.id));
     assert.throws(() => b.secretBox.open(recordA.secrets[0].sealed, subA.id));
+  }],
+
+  ["a change during the DNS lookup stops the send", async ({ backend }) => {
+    const mutations = {
+      unsubscribe: h => h.unsubscribe(),
+      resubscribe: async h => { await h.unsubscribe(); await h.subscribe(); },
+      revoke: (h, flags) => { flags.active = false; },
+      kill: h => h.setKill(true),
+      expiry: h => { h.time.now += 3600000; },
+      suspend: async (h, _f, id) => h.put(subscriptionKey(id), { ...(await h.get(subscriptionKey(id))), state: "suspended" }),
+    };
+    const expected = { unsubscribe: "unsubscribed", resubscribe: "stale_epoch", revoke: "revoked", kill: "off", expiry: "expired", suspend: "suspended" };
+    for (const [name, mutate] of Object.entries(mutations)) {
+      const flags = { active: true };
+      let hold = null;
+      const h = harness(backend(), { tenant: name === "kill" ? TENANT_B : TENANT_A, authorityActive: () => flags.active,
+        resolveHook: () => hold?.wait() });
+      // A shared PostgreSQL keeps records between iterations: start each one empty.
+      await backend().transaction(async tx => {
+        for (const prefix of ["sub:", "own:", "vfy:", "gen:", "seq:", "evt:", "eix:", "src:", "dlv:"]) {
+          for (const { key } of await tx.list(prefix, 1000)) await tx.delete(key);
+        }
+      });
+      const sub = (await h.subscribe()).result;
+      await h.commit("task-d1", "evt-office-" + name);
+      hold = gate();
+      const run = h.worker().runOnce();
+      await hold.arrived;
+      const armed = hold;
+      hold = null; // Only the worker's lookup waits; a resubscribe's verification goes through.
+      await mutate(h, flags, sub.id);
+      armed.open();
+      await run;
+      assert.equal(posts(h.transport).length, 0, name + ": nothing is sent");
+      const delivery = (await h.deliveries()).find(d => d.seq === 1);
+      if (name === "kill") {
+        assert.equal(delivery.state, "pending", "kill: the attempt is given back");
+        assert.equal(delivery.attempts, 0);
+      } else {
+        assert.equal(delivery.state, "dropped", name);
+        assert.equal(delivery.lastReason, expected[name], name);
+      }
+    }
+  }],
+  ["a rotation during the DNS lookup signs with the secret that is current at the send", async ({ backend }) => {
+    let hold = null;
+    const h = harness(backend(), { resolveHook: () => hold?.wait() });
+    await h.subscribe();
+    const { eventId } = await h.commit("task-rot2", "evt-office-1");
+    hold = gate();
+    const run = h.worker().runOnce();
+    await hold.arrived;
+    const armed = hold;
+    hold = null;
+    const next = newSecret(48);
+    await h.subscribe({ secret: next });
+    armed.open();
+    await run;
+    const [sent] = posts(h.transport);
+    assert.ok(signatureValid(sent.headers["webhook-signature"], next, eventId, sent.headers["webhook-timestamp"], sent.body), "signed with the new key");
+    assert.equal(sent.headers["webhook-signature"].split(" ").length, 2, "and with the old key during the rotation window");
+  }],
+  ["a delayed authority answer is followed by a fresh read of the subscription", async ({ backend }) => {
+    const slow = gate();
+    const h = harness(backend(), { authorityActive: n => (n === 2 ? slow.wait().then(() => true) : true) });
+    await h.subscribe();
+    await h.commit("task-a1", "evt-office-1");
+    const run = h.worker().runOnce();
+    await slow.arrived;
+    await h.unsubscribe();
+    slow.open();
+    await run;
+    assert.equal(posts(h.transport).length, 0);
+    assert.equal((await h.deliveries())[0].lastReason, "unsubscribed");
+  }],
+  ["after the pre-send check the request is in flight: one POST, and it never touches a newer generation", async ({ backend }) => {
+    let release;
+    const flags = { active: true };
+    const h = harness(backend(), { authorityActive: () => flags.active });
+    const sub = (await h.subscribe()).result;
+    await h.commit("task-f1", "evt-office-1");
+    h.transport.script.push(() => new Promise(resolve => { release = resolve; }));
+    const run = h.worker().runOnce();
+    while (!release) await new Promise(resolve => setImmediate(resolve));
+    flags.active = false; // Revoked while the request is already out.
+    const generationBefore = (await h.get(subscriptionKey(sub.id))).generation;
+    flags.active = true;
+    await h.subscribe(); // A refresh: same epoch, newer generation.
+    flags.active = false;
+    release({ status: 410, body: Buffer.from("{}") });
+    await run;
+    assert.equal(posts(h.transport).length, 1, "exactly one request was in flight");
+    const record = await h.get(subscriptionKey(sub.id));
+    assert.equal(record.generation, generationBefore + 1);
+    assert.equal(record.state, "active", "a stale 410 never suspends the refreshed generation");
+    assert.equal((await h.deliveries())[0].state, "gone");
+    await h.commit("task-f1", "evt-office-2");
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 1, "nothing new after the revocation");
+    assert.equal((await h.deliveries()).find(d => d.seq === 2).lastReason, "revoked");
+  }],
+  ["a delivery queued before a resubscribe is never sent after it", async ({ backend }) => {
+    const h = harness(backend());
+    const first = (await h.subscribe()).result;
+    await h.commit("task-e1", "evt-office-1");
+    await h.unsubscribe();
+    const second = (await h.subscribe()).result;
+    assert.equal(second.id, first.id);
+    assert.notEqual(decodeCursor(second.cursor).epoch, decodeCursor(first.cursor).epoch);
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 0);
+    assert.equal((await h.deliveries())[0].lastReason, "stale_epoch");
+    const stale = (await h.subscribe({ cursor: first.cursor })).result;
+    assert.equal(stale.truncated, true);
+    assert.equal((await h.deliveries()).length, 1, "an old cursor queues nothing");
+    await h.commit("task-e1", "evt-office-2");
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 1, "the new epoch gets new events");
+  }],
+  ["receiver guards: signature, timestamp, replay, subscription and tenant crossover", async ({ backend }) => {
+    const shared = backend();
+    const clock = { now: START };
+    const a = harness(shared, { clock });
+    const b = harness(shared, { tenant: TENANT_B, clock });
+    const subA = (await a.subscribe()).result;
+    const subB = (await b.subscribe()).result;
+    const { eventId } = await a.commit("task-g1", "evt-office-1");
+    a.transport.script.push(503);
+    await a.worker().runOnce();
+    clock.now += 61000;
+    await a.worker().runOnce();
+    const [first, retried] = posts(a.transport);
+    const seen = new Set();
+    const at = entry => Number(entry.headers["webhook-timestamp"]);
+    assert.equal(at(first), Math.floor(START / 1000));
+    assert.equal(at(retried), Math.floor((START + 61000) / 1000), "each attempt carries its own send time");
+    const options = { secret: a.secret, nowSec: at(retried), seen, subscriptionId: subA.id };
+    assert.equal(receive(retried, options), "accepted_receipt");
+    assert.equal(receive(first, { ...options, nowSec: at(first) }), "duplicate", "a replay of the same event is dropped by webhook-id");
+    assert.equal(receive(retried, { ...options, seen: new Set(), nowSec: at(retried) + 301 }), "stale_timestamp");
+    const tampered = { headers: retried.headers, body: Buffer.from(retried.body.toString().replace("task-g1", "task-g2")) };
+    assert.equal(receive(tampered, { ...options, seen: new Set() }), "bad_signature");
+    const moved = { headers: { ...retried.headers, "webhook-timestamp": String(at(retried) + 1) }, body: retried.body };
+    assert.equal(receive(moved, { ...options, seen: new Set() }), "bad_signature");
+    const renamed = { headers: { ...retried.headers, "webhook-id": "evt_other" }, body: retried.body };
+    assert.equal(receive(renamed, { ...options, seen: new Set() }), "bad_signature");
+    // Tenant crossover: A's request is not valid for B's receiver, with B's secret or B's subscription.
+    assert.equal(receive(retried, { secret: b.secret, nowSec: at(retried), seen: new Set(), subscriptionId: subB.id }), "bad_signature");
+    assert.equal(receive(retried, { ...options, seen: new Set(), subscriptionId: subB.id }), "wrong_subscription");
+    assert.equal(posts(b.transport).length, 0);
+    assert.equal(JSON.parse(retried.body).eventId, eventId);
+  }],
+  ["non-matching events send nothing, and nothing here starts a Dot run", async ({ backend }) => {
+    const h = harness(backend());
+    await h.subscribe({ arguments: { taskId: "task-mine" } });
+    assert.equal((await h.commit("task-other", "evt-office-1")).matched, 0);
+    assert.equal((await h.emitter.emit({ taskId: "task-mine", officeEventId: "evt-office-uncommitted" })).reason, "not_committed");
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 0);
+    await h.commit("task-mine", "evt-office-2");
+    await h.worker().runOnce();
+    assert.equal(posts(h.transport).length, 1);
+    // Every record is an events record: no inbox receipt, acceptance, task start or Dot run is written anywhere.
+    const prefixes = new Set();
+    for (const prefix of ["sub:", "own:", "vfy:", "gen:", "seq:", "evt:", "eix:", "src:", "dlv:"]) {
+      for (const row of await h.list(prefix)) prefixes.add(prefix);
+    }
+    const all = await Promise.all(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u",
+      "v", "w", "x", "y", "z"].map(letter => h.list(letter)));
+    const keys = all.flat().map(row => row.key);
+    assert.ok(keys.every(key => /^(sub|own|vfy|gen|seq|evt|eix|src|dlv):/.test(key)), keys.find(key => !/^(sub|own|vfy|gen|seq|evt|eix|src|dlv):/.test(key)));
+    const deliveries = await h.deliveries();
+    assert.ok(deliveries.every(d => ["acknowledged"].includes(d.state) && !("started" in d) && !("accepted" in d) && !("woken" in d)));
+    assert.equal(prefixes.size, 9);
+  }],
+  ["a worker whose lease ran out during the DNS lookup sends nothing", async ({ backend }) => {
+    let hold = null;
+    const h = harness(backend(), { resolveHook: () => hold?.wait() });
+    await h.subscribe();
+    await h.commit("task-lease", "evt-office-1");
+    hold = gate();
+    const slow = h.worker().runOnce();
+    await hold.arrived;
+    const armed = hold;
+    hold = null;
+    h.time.now += DELIVERY_LIMITS.leaseMs;
+    assert.deepEqual(await h.worker().runOnce(), { claimed: 1, written: 1 });
+    armed.open();
+    assert.deepEqual(await slow, { claimed: 1, written: 0 });
+    assert.equal(posts(h.transport).length, 1, "only the worker holding the lease sends");
+    assert.equal((await h.deliveries())[0].state, "acknowledged");
   }],
 ];
