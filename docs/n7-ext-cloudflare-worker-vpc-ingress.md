@@ -1,4 +1,4 @@
-# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only, v2 corrected)
+# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only, v4: aligned with the C2.1 source)
 
 Status: proposed, design only. v1 on `e790a36`; v2 (this text) on `abf39a1` corrects the provider facts from official
 documentation Leo pointed to, drops the containment claim until negative tests exist, adds Grok Bot's webhook routine as
@@ -77,30 +77,59 @@ whether a VPC Service can be restricted from targets other than its configured o
   | `/authorize` | GET (query allowed), POST | `application/x-www-form-urlencoded` (POST) |
   | `/token` | POST | `application/x-www-form-urlencoded` |
 
-  Anything else: 404 (unknown path) or 405 (known path, other method) from the Worker itself, without a subrequest.
-  A query string is refused except on `GET /authorize`, as the edge does. GET `/mcp` answers 405 at the Worker (the
-  gateway refuses SSE GET today: `sse_unresolved`).
+  Anything else: 404 (unknown path) or 405 (known path, other method, with `Allow`) from the Worker itself, without a
+  subrequest. A query string (even a bare `?`) is refused except on `GET /authorize`, as the edge does. GET `/mcp`
+  answers 405 at the Worker (the gateway refuses SSE GET today: `sse_unresolved`). The OAuth paths exist only with
+  `INGRESS_OAUTH="true"`.
+- **Path normalization (limit of what the Worker can see):** WHATWG URL parsing, which builds `request.url`, removes dot
+  segments and turns backslashes into slashes before Worker code runs (in Node; assumed for Workers, not confirmed). The
+  Worker refuses a raw path that differs from the parsed one or has empty segments, dot segments, percent-encoding,
+  other characters or a fragment, but only where the runtime leaves the raw path visible; it cannot prove exact raw
+  rejection. How Cloudflare normalizes before the Worker must be confirmed in the feasibility step. The edge checks the
+  exact path again behind the tunnel.
+- **URL and query bounds:** the whole URL at most 4,096 characters (400), the `GET /authorize` query at most 2,048
+  characters (414); both refused before any subrequest.
 - **Headers in:** forward only the headers session A's relay forwards (`content-type`, `content-length`, `accept`,
   `authorization`, `mcp-session-id`, `mcp-protocol-version`; Host is set by the Worker's fixed URL), a subset of the
-  gateway's `ALLOWED_HEADERS`. Refuse `transfer-encoding` and a comma-joined (duplicated) `authorization`, `content-length`,
-  `mcp-session-id` or `mcp-protocol-version`. Drop every other header, including `cookie`, all `x-forwarded-*`, `forwarded`, `via`,
+  gateway's `ALLOWED_HEADERS`; each value at most 4,096 characters. Refuse (400) a comma-joined, so duplicated,
+  `authorization`, `content-length`, `content-type`, `mcp-session-id`, `mcp-protocol-version` or `host`; any hop-by-hop or
+  proxy header (`transfer-encoding`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`,
+  `proxy-authorization`); and any `connection` value other than `keep-alive`/`close`, so no header (Authorization
+  included) can be nominated as hop-by-hop. Drop every other header, including `cookie`, all `x-forwarded-*`, `forwarded`, `via`,
   `x-real-ip`, `true-client-ip` and every `cf-*` header the client sent. The Worker adds none of the forwarded headers:
   the adapter sets `x-forwarded-proto` itself after its own TLS (section 4), so no value from the internet can become it.
 - **Body:** `content-length` required on POST and at most 16,384 bytes (the edge listener's own limit, as A's relay
   uses; v1 said 64 KiB, the gateway's inner limit, which the edge would refuse first); the Worker reads the body itself
-  and refuses a body longer or shorter than declared. No body on GET/DELETE. Deadline 15 s per request.
+  and refuses a body longer (413) or shorter than declared (400); a missing or malformed length is 411. No body on GET
+  or DELETE, with or without a `content-length` other than `0` (400).
+- **One deadline for the whole request:** 15 s covering reading the request, the binding call and reading the answer.
+  It holds even when the binding or a stream ignores `AbortSignal`: at the deadline the Worker aborts the binding call,
+  cancels open readers without waiting for the cancel to settle, and answers at once (see the status table).
 - **Response:** buffered and bounded at 262,144 bytes (as A's relay). The gateway answers JSON and refuses `GET /mcp`
-  streams today, so nothing is streamed through; an over-long answer is never cut and forwarded (section 3.1 errors).
+  streams today, so nothing is streamed through; an over-long answer is never cut and forwarded (status table).
 - **Headers out:** pass the edge's status and body unchanged; pass only the relay's list (`content-type`,
   `cache-control`, `pragma`, `mcp-session-id`, `www-authenticate`, `allow`, `location`, `content-security-policy`,
-  `x-content-type-options`, `x-frame-options`, `referrer-policy`), `location` only on `/authorize`; add
-  `cache-control: no-store` if missing. No `server`, no timing detail.
-  Never rewrite `location` or the authorize page: the edge already fixes redirects to the registered callback.
+  `x-content-type-options`, `x-frame-options`, `referrer-policy`), `location` only on the one allowed redirect; always
+  `cache-control: no-store`, and `x-content-type-options: nosniff` if missing. No `server`, no timing detail. Never
+  rewrite `location` or the authorize page.
 - **Kill switch:** unless `INGRESS_ENABLED` is exactly `"true"`, every request gets 503 with no subrequest.
-- **Errors:** if `EDGE.fetch` throws, times out, answers a redirect other than the authorize one or an over-long body,
-  the answer is 502 with a fixed body. For a request that may change state (POST or DELETE `/mcp`, POST `/token`,
-  POST `/authorize`) the body says the outcome is unknown (ADR invariant), never "failed"; the Worker never retries and
-  never follows a redirect (`redirect: "manual"`).
+- **Statuses the Worker itself gives** (all with a fixed JSON body `{"error": "<code>"}`, no detail, `no-store`):
+
+  | Status | When | Reached the edge? |
+  |---|---|---|
+  | 503 `unavailable` | off or settings not exactly right | no |
+  | 400 / 404 / 405 / 411 / 413 / 414 / 421 | refused while admitting the request (above) | no |
+  | 408 `request_timeout` | deadline reached before anything was sent (for example a stalled request body) | no |
+  | 502 `outcome_unknown` | after sending, for a request that may have changed state: every method on `/mcp` and `/token`, and every `/authorize` request (GET stores a pending pairing challenge, POST spends it): the binding threw, the deadline passed, the answer was over 256 KiB, a stream failed, a 1xx status, or a redirect other than the allowed one | maybe |
+  | 502 `upstream_unavailable` | the same cases for the two metadata routes | maybe, changes nothing |
+
+  Never "failed" for a request that may have been delivered (ADR invariant); never a retry; never a followed redirect
+  (`redirect: "manual"`).
+- **Statuses passed from the edge:** 200-299 and 400-599 as they are. 204, 205 and 304 pass without a body and without
+  an exception. 1xx is refused (502 above). The only 3xx passed is the edge's OAuth 302 from `POST /authorize` to a
+  registered callback (`https://claude.ai/api/mcp/auth_callback`, or an https host on or under `chatgpt.com` or
+  `openai.com`, no user info, port or fragment) whose query carries exactly one `iss` equal to `https://<public host>`.
+  Any other redirect, including a 302 from `GET /authorize`, 303 or 307, becomes a 502.
 - **Rate shield (optional):** key = route + first 16 hex of SHA-256(Authorization) for `/mcp`, route alone for OAuth
   paths; coarse, per location. The hash input is never logged or stored; the edge's per-seat limits remain the real ones.
 - **Logging:** Workers observability off or limited to route, method, status, duration bucket and a random request ID.
@@ -264,11 +293,17 @@ automatic retries. What this design relies on, from N8:
 - Worker module written as a plain ES module with a `fetch(request, env)` handler and no Cloudflare packages, so it runs
   under `node --test` with Node 22's `Request`/`Response` and a fake `env.EDGE.fetch`. No wrangler install needed for
   these tests.
-- Route-table parity with the edge (`EDGE_PATHS`) and gateway methods; 404/405 without a subrequest; query refused
+- Done in `ops/connector-ingress-worker/worker.test.mjs` (18 tests, C2 + C2.1); the list below is what they cover.
+- Route-table and redirect-target parity with the edge (`EDGE_PATHS`, `CLAUDE_HOSTED_REDIRECT_URI`,
+  `OPENAI_REDIRECT_DOMAINS`); 404/405 without a subrequest; query refused
   except `GET /authorize`; header allowlist (every dropped header, including spoofed `x-forwarded-proto` and `cf-*`);
   body cap by streaming count with a lying `content-length`; `INGRESS_ENABLED` absent/other values give 503 and no
-  subrequest; thrown `EDGE.fetch` gives 502 with "outcome unknown" on POST `/mcp` and `/token`, no retry; response header
-  allowlist and `no-store`; `location` and CSP passed unchanged; no `console` output containing request data.
+  subrequest; thrown `EDGE.fetch` gives 502 with "outcome unknown" on `/mcp`, `/token` and `/authorize`, no retry;
+  response header allowlist and `no-store`; CSP passed unchanged; no `console` output; duplicated single headers,
+  hop-by-hop headers and Connection nominations; raw paths where visible; bodies on GET/DELETE; URL and query bounds;
+  204/205/304 bodyless and 1xx refused; 12 refused redirect shapes; the deadline against five stalls (inbound body
+  stall, inbound overflow whose cancel never settles, a binding ignoring `AbortSignal`, a stalled response body,
+  response overflow whose cancel never settles) with a 10 ms deadline racing 60 ms.
 - End-to-end offline: the fake `EDGE` forwards into the real connector edge over a temp Unix socket through a test copy
   of session A's adapter contract (once it exists), so OAuth discovery, authorize, token and an MCP `initialize` and
   `tools/list` pass through unchanged, with fictional clients and pairing.
@@ -300,19 +335,17 @@ Each step stops traffic by itself; do them in order and confirm after each:
 
 ## 11. Minimal next step
 
-**Done in C-ext2 (source only):** `ops/connector-ingress-worker/worker.mjs` with `worker.test.mjs` implements section 3.1
+**Done in C-ext2 and C2.1 (source only):** `ops/connector-ingress-worker/worker.mjs` with `worker.test.mjs` implements section 3.1
 (without the optional rate shield and source-range checks, which stay out until a live need is shown), default off,
 no imports, no deployment file; offline tests include the real edge and gateway behind a fake VPC binding. What follows
-is what remains.
-
-Source only, no account: write the Worker module and its offline tests (section 9, first block) against the edge's
-route table and a fake VPC binding, default off, in its own folder, with no Cloudflare dependency and no deployment
-config containing real IDs. In parallel, session A's adapter contract (section 4) gets the Host choice settled.
+is what remains. These tests prove the Worker's own logic under Node only, not behavior on Cloudflare and not any
+release or production readiness.
 
 The first live action, when Leo wants it, is the read-only feasibility check: confirm in Leo's Cloudflare account that
-Workers VPC (beta) is available, that a VPC Service forwards path, headers and streamed bodies unchanged, the plan's
-real limits and costs, the hostname to use, and, with each provider's own setup screen, the callback and client
-registration each one needs (above all whether Claude accepts a pre-registered client without DCR).
+Workers VPC (beta) is available, that a VPC Service forwards path, headers and bodies unchanged, how Cloudflare
+normalizes request paths before the Worker, that the Workers runtime keeps the statuses and header joining the Worker
+relies on, the plan's real limits and costs, the hostname to use, and, with each provider's own setup screen, the
+callback and client registration each one needs (whether Claude Duet offers the pre-registered client dialog).
 
 ## 12. Authorization gates anticipated
 
