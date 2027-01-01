@@ -255,7 +255,8 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     for (const [name, value] of Object.entries(headers)) {
       if (name !== name.toLowerCase() || typeof value !== "string" || value.length > 4096) refuse(400, "headers");
     }
-    if (headers.origin !== undefined) refuse(403, "origin");
+    // Sec-Fetch-Site is browser-site evidence; server-side Node fetch may still send Sec-Fetch-Mode.
+    if (headers.origin !== undefined || headers["sec-fetch-site"] !== undefined) refuse(403, "origin");
     if (Object.keys(headers).some(name => !permitted(name))) refuse(400, "header_not_allowed");
     if (headers.host !== allowedHost) refuse(421, "host");
     const match = /^Bearer ([^\s]+)$/.exec(headers.authorization ?? "");
@@ -498,7 +499,7 @@ export function createGatewayNodeListener(gateway, { maxBodyBytes, bodyTimeoutMs
     throw new TypeError("A gateway and explicit body, time and header limits are required");
   }
   const single = new Set(["host", "authorization", "content-type", "content-length", "mcp-session-id",
-    "mcp-protocol-version", "origin", "transfer-encoding", "cookie"]);
+    "mcp-protocol-version", "origin", "sec-fetch-site", "transfer-encoding", "cookie"]);
   const send = (res, { status, headers, body }) => {
     res.writeHead(status, headers);
     res.end(body);

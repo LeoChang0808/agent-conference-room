@@ -513,8 +513,8 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
 
   async function token(request, at) {
     const error = (status, code) => reply(status, { error: code }, { pragma: "no-cache" });
-    // The token endpoint is called server to server; a browser origin is not expected.
-    if (request.headers.origin !== undefined) return ["origin", error(400, "invalid_request")];
+    // Server-to-server only. Origin or browser site metadata is not expected.
+    if (request.headers.origin !== undefined || request.headers["sec-fetch-site"] !== undefined) return ["origin", error(400, "invalid_request")];
     if (request.headers.authorization !== undefined) return ["client_auth", error(401, "invalid_client")];
     const form = formOf(request);
     if (!form) return ["form", error(400, "invalid_request")];

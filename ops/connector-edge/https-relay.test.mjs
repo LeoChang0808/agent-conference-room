@@ -580,7 +580,7 @@ test("A2.2: replacing the edge socket or its directory after start, even as the 
   }
 });
 
-test("actual Worker -> mTLS relay -> real OAuth edge: only genuine same-origin consent, token and MCP browser Origin still denied", async()=>{
+test("actual Worker -> mTLS relay -> real OAuth edge: only genuine same-origin consent, token and MCP browser site evidence denied", async()=>{
  const w=await world({oauth:true,real:true});const origin="https://"+HOST;
  const bindingCalls=[];
  try{
@@ -614,11 +614,40 @@ test("actual Worker -> mTLS relay -> real OAuth edge: only genuine same-origin c
   const grant={grant_type:"authorization_code",client_id:w.edge.clientId,redirect_uri:CLAUDE_HOSTED_REDIRECT_URI,code,code_verifier:verifier};
   assert.equal((await post("/token",grant,{origin})).status,400);
   assert.equal(bindingCalls.at(-1).origin,origin);
-  const token=await post("/token",grant);assert.equal(token.status,200);assert.equal((await token.json()).access_token,BEARER);
+  for(const site of ["cross-site","same-site","same-origin","none","unknown",""]){
+   assert.equal((await post("/token",grant,{"sec-fetch-site":site})).status,400);
+   assert.equal(bindingCalls.at(-1)["sec-fetch-site"],site);
+  }
+  // Actual Node Fetch generates Sec-Fetch-Mode: cors, not Sec-Fetch-Site.
+  // Loopback bridge only translates the fictional public Host to this Worker fixture.
+  const fromNode=async(path,body,headers)=>{
+   const server=createServer(async(req,res)=>{
+    try{
+     assert.equal(req.headers["sec-fetch-mode"],"cors");
+     assert.equal(req.headers["sec-fetch-site"],undefined);
+     assert.equal(req.headers.origin,undefined);
+     const chunks=[];for await(const chunk of req)chunks.push(chunk);
+     const forwarded=new Headers(req.headers);forwarded.delete("host");
+     const result=await handleIngress(new Request(origin+req.url,{method:req.method,headers:forwarded,body:Buffer.concat(chunks)}),env);
+     res.writeHead(result.status,Object.fromEntries(result.headers));res.end(Buffer.from(await result.arrayBuffer()));
+    }catch{res.writeHead(500);res.end("fixture refused");}
+   });
+   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+   try{
+    const result=await fetch("http://127.0.0.1:"+server.address().port+path,{method:"POST",headers,body,redirect:"manual"});
+    return {status:result.status,body:await result.text()};
+   }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+  };
+  const token=await fromNode("/token",new URLSearchParams(grant).toString(),{"content-type":"application/x-www-form-urlencoded"});
+  assert.equal(token.status,200);assert.equal(JSON.parse(token.body).access_token,BEARER);
   const initialize=JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:GATEWAY_PROTOCOL_VERSIONS.at(-1),capabilities:{},clientInfo:{name:"fixture",version:"1"}}});
   const auth={authorization:"Bearer "+BEARER,accept:"application/json, text/event-stream"};
   assert.equal((await post("/mcp",initialize,{...auth,origin})).status,403);
-  assert.equal((await post("/mcp",initialize,auth)).status,200);
+  for(const site of ["cross-site","same-site","same-origin","none","unknown",""]){
+   assert.equal((await post("/mcp",initialize,{...auth,"sec-fetch-site":site})).status,403);
+   assert.equal(bindingCalls.at(-1)["sec-fetch-site"],site);
+  }
+  assert.equal((await fromNode("/mcp",initialize,{...auth,"content-type":"application/json"})).status,200);
  }finally{await w.close();}
 });
 
@@ -630,7 +659,7 @@ test("relay rejects raw and comma-joined duplicate security headers, route-speci
    assert.equal((await w.send({path:"/authorize",headers:{[header]:"same-origin, same-origin"},body:"{}"})).status,400);
   }
   assert.equal(w.edge.seen.length,0);
-  for(const [path,site] of [["/authorize","same-origin"],["/token",undefined],["/mcp",undefined]]){
+  for(const [path,site] of [["/authorize","same-origin"],["/token","same-origin"],["/mcp","same-origin"]]){
    assert.equal((await w.send({path,headers:{origin:"https://"+HOST,"sec-fetch-site":"same-origin",referer:"https://"+HOST+"/private"},body:"{}"})).status,200);
    const forwarded=w.edge.seen.at(-1).headers;assert.equal(forwarded.origin,"https://"+HOST);assert.equal(forwarded["sec-fetch-site"],site);assert.equal(forwarded.referer,undefined);
   }

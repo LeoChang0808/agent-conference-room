@@ -271,7 +271,7 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     if (!Buffer.isBuffer(body) || body.length !== Number(seen.get("content-length") ?? 0)) return ["length", fixed(400)];
     const headers = { "x-forwarded-proto": "https" };
     const securityHeaders = bare === EDGE_PATHS.authorize && method === "POST" ? ["origin", "sec-fetch-site"]
-      : bare === EDGE_PATHS.token || bare === EDGE_PATHS.mcp ? ["origin"] : [];
+      : bare === EDGE_PATHS.token || bare === EDGE_PATHS.mcp ? ["origin", "sec-fetch-site"] : [];
     for (const name of [...FORWARD, ...securityHeaders]) if (seen.has(name)) headers[name] = seen.get(name);
     // GET /authorize creates a pending pairing challenge at the edge, so it counts as a change too.
     const mutating = MUTATING.includes(method) || bare === EDGE_PATHS.authorize;

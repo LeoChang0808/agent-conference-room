@@ -186,9 +186,9 @@ async function admit(request, settings, state) {
   if (rawQuery && url.search.length - 1 > INGRESS_LIMITS.maxQueryLength) return [fixed(414, "uri_too_long")];
   const headers = new Headers();
   // Preserve browser security evidence only where the existing edge consumes it.
-  // /token and /mcp must see an Origin when supplied so they can reject browser calls.
+  // Server-only token/MCP routes must see both browser evidence headers if supplied.
   const securityHeaders = path === INGRESS_PATHS.authorize && method === "POST" ? ["origin", "sec-fetch-site"]
-    : path === INGRESS_PATHS.token || path === INGRESS_PATHS.mcp ? ["origin"] : [];
+    : path === INGRESS_PATHS.token || path === INGRESS_PATHS.mcp ? ["origin", "sec-fetch-site"] : [];
   for (const name of [...FORWARD, ...securityHeaders]) {
     const value = request.headers.get(name);
     if (value === null) continue;

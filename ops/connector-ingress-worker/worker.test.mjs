@@ -481,7 +481,7 @@ test("redirect trust boundary: the Worker checks shape only; the exact registere
 
 test("route-specific CSRF evidence survives as sent; joined duplicates fail before VPC", async () => {
   const edge = fakeEdge();
-  for(const [path,expected] of [["/authorize",{"origin":ORIGIN,"sec-fetch-site":"same-origin"}],["/token",{"origin":ORIGIN}],["/mcp",{"origin":ORIGIN}]]){
+  for(const [path,expected] of [["/authorize",{"origin":ORIGIN,"sec-fetch-site":"same-origin"}],["/token",{"origin":ORIGIN,"sec-fetch-site":"same-origin"}],["/mcp",{"origin":ORIGIN,"sec-fetch-site":"same-origin"}]]){
     const headers={origin:ORIGIN,"sec-fetch-site":"same-origin",referer:ORIGIN+"/secret-query"};
     assert.equal((await handleIngress(post(path,"{}",headers),env(edge))).status,200);
     const sent=edge.calls.at(-1).headers;
