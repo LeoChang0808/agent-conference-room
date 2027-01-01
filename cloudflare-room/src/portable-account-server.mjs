@@ -15,6 +15,7 @@ import { CALLBACK_PATH } from "./office-account-oidc.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
 import { TASK_REQUEST_LIMITS, taskRequestInput } from "./office-account-task-request.mjs";
+import { checkOwnerMeetingStatus } from "./office-meeting-status.mjs";
 
 const COOKIE = "__Host-office-account-test";
 const CSRF_COOKIE = "__Host-office-csrf-test";
@@ -189,7 +190,7 @@ function sameOriginNavigation(headers) {
 export function createPortableAccountServer({ enabled = false, scope, reader, refresher, logouter,
   uiPreview = false, officeShell = false, sceneSvg, requestTimeoutMs = 4000, maxActive = 16, maxConnections = 64,
   googleLogin, syntheticProvider, loginOrigin, emailLogin, syntheticMailbox, ownerSnapshot, listenPort = 0, dotPng,
-  testSeatBoard, ownerClaim, taskRequests, taskRequestDecisions } = {}) {
+  testSeatBoard, ownerClaim, taskRequests, taskRequestDecisions, meetingStatus } = {}) {
   // Still only 127.0.0.1. A fixed port lets a container publish the same number
   // on the host's loopback, so the browser's Host is exactly this server's.
   if (listenPort !== 0 && !(Number.isSafeInteger(listenPort) && listenPort >= 1024 && listenPort <= 65535)) {
@@ -252,6 +253,14 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   if (taskRequestDecisions !== undefined && (!taskRequestsOn || typeof taskRequestDecisions?.read !== "function" ||
       ["environment", "accountOfficeId", "officeId", "roomId"].some(key => taskRequestDecisions.scope?.[key] !== taskRequests.scope[key]))) {
     throw new TypeError("Task-request decisions need the task-request routes and a reader for the same scope");
+  }
+  // N7 (B2), default off: each listed request's meeting status, read-only, beside Dot's decisions, for the same scope.
+  // The source is asked only about the requests this owner's own list just returned; what it returns is shown, never
+  // used to decide anything here (authorityStatus is a label, not a permission).
+  const meetingStatusOn = decisionsOn && meetingStatus !== undefined;
+  if (meetingStatus !== undefined && (!decisionsOn || typeof meetingStatus?.read !== "function" ||
+      ["environment", "accountOfficeId", "officeId", "roomId"].some(key => meetingStatus.scope?.[key] !== taskRequests.scope[key]))) {
+    throw new TypeError("Meeting status needs the task-request decisions and a reader for the same scope");
   }
   // The Office page reads the board instead of the synthetic snapshot only in this mode.
   const testSeatPage = officeOn && testSeatOn;
@@ -696,6 +705,17 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
               return { ...request, status: decision ? decision.status : request.status,
                 decision: decision ? { decidedAt: decision.decidedAt, taskIds: [...decision.taskIds] } : null };
             });
+            if (meetingStatusOn) {
+              const requestIds = done.requests.map(request => request.requestId);
+              const found = await meetingStatus.read({ requestIds: [...requestIds] });
+              // Only statuses of the requests asked about, each in the exact owner shape; anything else reads as unknown.
+              if (found?.available !== true || !(found.meetings instanceof Map) ||
+                  [...found.meetings].some(([id, status]) => !requestIds.includes(id) || checkOwnerMeetingStatus(status)?.requestId !== id)) {
+                return signal.aborted ? null : { available: false };
+              }
+              done.requests = done.requests.map(request => ({ ...request,
+                meeting: found.meetings.has(request.requestId) ? structuredClone(found.meetings.get(request.requestId)) : null }));
+            }
           }
           return signal.aborted ? null : done;
         } finally { active--; }
