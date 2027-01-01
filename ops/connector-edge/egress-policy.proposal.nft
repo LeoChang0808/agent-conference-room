@@ -1,0 +1,54 @@
+# SOURCE-ONLY DESIGN. Not applied, not syntax/kernel certified.
+# One dedicated ingress namespace only. No flush commands; no external endpoints supplied.
+# Review and explicitly approve a new policy with exact endpoints before any apply.
+table inet ai_office_ingress {
+    set forbidden4 {
+        type ipv4_addr
+        flags interval
+        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }
+    }
+    # Future approved exact host/gateway/interface/LAN addresses and routes, even if globally routable.
+    # Empty here: other two sets are also empty, so no external egress is possible in this proposal.
+    set local_deny4 {
+        type ipv4_addr
+        flags interval
+    }
+    # Future approved tunnel edge CIDRs only, after a separate verified feasibility decision.
+    set tunnel4 {
+        type ipv4_addr
+        flags interval
+    }
+    # Future single approved resolver IPv4 /32, with its DNS policy reviewed independently.
+    set resolver4 {
+        type ipv4_addr
+    }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        meta nfproto ipv6 drop
+        ct state invalid drop
+        iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport 8443 accept
+        iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 8443 ct state established accept
+        ip saddr @forbidden4 drop
+        ip saddr @local_deny4 drop
+        ip saddr @tunnel4 tcp sport 7844 ct state established accept
+        ip saddr @tunnel4 udp sport 7844 ct state established accept
+        ip saddr @resolver4 tcp sport 53 ct state established accept
+        ip saddr @resolver4 udp sport 53 ct state established accept
+    }
+    chain output {
+        type filter hook output priority filter; policy drop;
+        meta nfproto ipv6 drop
+        ct state invalid drop
+        oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport 8443 accept
+        oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 8443 ct state established accept
+        ip daddr @forbidden4 drop
+        ip daddr @local_deny4 drop
+        ip daddr @tunnel4 tcp dport 7844 accept
+        ip daddr @tunnel4 udp dport 7844 accept
+        ip daddr @resolver4 tcp dport 53 accept
+        ip daddr @resolver4 udp dport 53 accept
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+}

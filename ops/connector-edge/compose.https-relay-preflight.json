@@ -1,0 +1,42 @@
+{
+  "name": "ai-office-ingress-preflight-source-only",
+  "services": {
+    "egress-guard": {
+      "image": "node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298",
+      "platform": "linux/arm64",
+      "pull_policy": "never",
+      "profiles": ["ingress-preflight-disabled"],
+      "user": "65532:65532",
+      "network_mode": "none",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "read_only": true,
+      "restart": "no",
+      "command": ["node", "-e", "process.stderr.write('egress policy not installed; source-only preflight refuses startup\\n'); process.exit(78)"],
+      "healthcheck": {
+        "test": ["CMD", "node", "-e", "process.exit(1)"],
+        "interval": "5s",
+        "timeout": "1s",
+        "retries": 1
+      }
+    },
+    "connector-relay": {
+      "image": "ai-office/https-relay:face3ae-source-candidate",
+      "platform": "linux/arm64",
+      "pull_policy": "never",
+      "profiles": ["ingress-preflight-disabled"],
+      "user": "65532:65532",
+      "network_mode": "service:egress-guard",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "read_only": true,
+      "restart": "no",
+      "depends_on": {
+        "egress-guard": { "condition": "service_healthy" }
+      },
+      "environment": {
+        "CONNECTOR_RELAY_ENABLED": "false"
+      }
+    }
+  }
+}
