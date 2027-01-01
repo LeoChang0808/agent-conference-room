@@ -31,7 +31,7 @@ fixture.
 | Standard Webhooks: `webhook-id` = `eventId`, `webhook-timestamp`, `v1,` HMAC-SHA256 over `id.timestamp.body`, exact bytes, both keys during rotation | Yes, checked against the Standard Webhooks test vector; rotation keeps the old key for `rotationMs` | Meets it. The receiver's timestamp tolerance isn't specified (receiver side) |
 | Payload `eventId`, `name`, `timestamp`, `data`, `cursor`; one event per request; at most 262144 bytes | Yes; `data` is only `taskId` and `officeEventId`; oversized is refused locally | Meets it |
 | 2xx is receipt; bounded exponential retries; same `eventId`, new timestamp and signature; no retry on 410 or 413; duplicates and reordering possible | Yes; 410 also suspends the subscription until refresh; 413 is final; durable leases; duplicates only on lease expiry | Meets it. `Retry-After` is ignored (gap, minor) |
-| Refresh before `refreshBefore` with the last cursor; `ttlMs` rules; `ttlMs: null` only when granting no expiry; stop at expiry; replay with cursor or `truncated: true`; recheck access for the lifetime | `null` isn't granted (non-null `refreshBefore` returned, which the page allows); per-delivery authority recheck; epoch and generation fence. **Baseline `abf39a1` did not meet the cursor rule:** each envelope carried its own event's seq, so while an earlier event waited for a retry, a later accepted one told ChatGPT to resume past it | Met only with the fix: `8ecfcda` signs each envelope with the committed frontier (tests: out-of-order retry, concurrent in-flight send, refresh, restart, bounded scan) |
+| Refresh before `refreshBefore` with the last cursor; `ttlMs` rules; `ttlMs: null` only when granting no expiry; stop at expiry; replay with cursor or `truncated: true`; recheck access for the lifetime | `null` isn't granted (non-null `refreshBefore` returned, which the page allows); per-delivery authority recheck; epoch and generation fence. **Baseline `abf39a1` did not meet the cursor rule:** each envelope carried its own event's seq, so while an earlier event waited for a retry, a later accepted one told ChatGPT to resume past it | Met only with the fix: `c5bfe35` signs each envelope with the committed frontier (tests: out-of-order retry, concurrent in-flight send, refresh, restart, bounded scan) |
 | Unsubscribe by `name`, `arguments`, `url`; idempotent; authorized | Yes, with the exact-credential recheck inside the owner transaction | Meets it |
 | Subscriptions owned by the authenticated principal; user-authored text is data; no model instructions in payloads | Owner key includes tenant, room and Dot seat; payload carries IDs only | Meets it |
 
@@ -39,12 +39,12 @@ fixture.
 
 The table above describes `abf39a1` plus these commits, not `abf39a1` alone. Each was reviewed and tested separately; none
 is live.
-- `8ecfcda`: envelope cursor is the committed ack frontier (the baseline violated the cursor rule, see the table).
-- `ec95617`: the exact committed attempt is bound into the report check and the source identity, so a rework attempt that
+- `c5bfe35`: envelope cursor is the committed ack frontier (the baseline violated the cursor rule, see the table).
+- `53166c1`: the exact committed attempt is bound into the report check and the source identity, so a rework attempt that
   reuses an event id is notified.
-- `a7688fc`, `b2ce6f3`, `a9daba3`: a damaged, rewired or falsy source pointer, or a damaged lower-attempt record, is refused
+- `0156b1a`, `596a1be`, `59b8af6`: a damaged, rewired or falsy source pointer, or a damaged lower-attempt record, is refused
   as `source_damaged` instead of read as a duplicate or absence.
-- `60c2f17`, `1397f15`: the default-off sealed callback URL mode (blocker 3 below, once enabled) and the checks before any
+- `b53d7c5`, `5239a76`: the default-off sealed callback URL mode (blocker 3 below, once enabled) and the checks before any
   verification traffic: exact credential and kill switch before the challenge and after its DNS pin, and an existing
   record that doesn't open in the current mode is refused before any lookup or challenge.
 
@@ -69,7 +69,7 @@ items. Each fix is small, needs its own review, and none widens scope or adds a 
    workspace controls, Work Cloud on desktop), and ChatGPT must accept one of the gateway's protocol versions over
    `initialize`. Only an approved real verification can settle both.
 3. **Callback URL at rest:** in the default test-only mode the URL (its path and query may carry ChatGPT's own routing token,
-   unverified) is stored in plain text in `sub:` records; it's never logged or returned. The sealed mode (`60c2f17`) stores
+   unverified) is stored in plain text in `sub:` records; it's never logged or returned. The sealed mode (`b53d7c5`) stores
    it only encrypted. Remaining step: a real callback must run with `callbackUrlMode: "sealed"`, which needs its own approval.
 
 **Optional (not blockers):**
@@ -159,3 +159,8 @@ automation is a different product and isn't a Duet wake route; don't describe it
 | Dot (ChatGPT) | MCP Events webhook, ChatGPT subscribes to Office | Code complete offline and in the synthetic Docker fixture; real eligibility, transport, egress and wake unverified |
 | Grok Bot | Native routine webhook, Office POSTs an opaque hint with a bearer key | Design only (canonical: `n8-grok-bot-routine-wake-proposal.md`) |
 | Claude (Duet) | Scheduled pull of its own inbox | No push route in Duet's official help |
+
+
+## Independent offline acceptance (final source series)
+
+On 2027-01-01, the final seven source commits above were independently reconstructed. The exact source-only event fixture passed Node 131 tests (one archive-history gate, zero failures), and the complete PostgreSQL 17 fixture passed 191 tests on each of two drivers (one archive-history gate each, zero failures). Independent negatives covered pending cursor/frontier, repeated event IDs across attempts, damaged source references, falsy pointers, malformed lower attempts, and the sealed-mode legacy refresh with no DNS, challenge or cache write. The full combined product harness passed 10/10 per PostgreSQL driver with fictional seats and signed synthetic callbacks. The combined full Node and operations suites recorded 766 and 155 passes respectively, one gated check each, zero failures. No actual provider callback, grant, public ingress, credential migration, live service, or Production activation is asserted.
