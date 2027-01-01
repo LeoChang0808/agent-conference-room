@@ -141,7 +141,7 @@ test("current, stale and unbound read as the core judged them, and stale or unbo
 test("the decision is Dot's as chair, and v1 and v2 workstreams both show their owner, verifier and Dot's role", async () => {
   const { decided } = await run(room().strict, REQUEST);
   const v1 = ownerMeetingStatus(decided);
-  const en = presentMeeting(v1, { locale: "en" });
+  const en = presentMeeting(v1, { locale: "en", board: { tasks: [], events: [] } });
   assert.equal(en.phase.text, "Dot decided as chair");
   assert.equal(en.decision.heading, "Dot's decision (the chair's decision, not a claim that all three seats agree)");
   assert.deepEqual(en.decision.evidence, ["Dot · Independent proposal", "Claude Duet · Revised positions", "Grok Bot · Peer review"]);
@@ -169,32 +169,61 @@ test("the decision is Dot's as chair, and v1 and v2 workstreams both show their 
   }
 });
 
-test("a linked task shows its own state, and only the named verifier's check counts as the verifier's", async () => {
+test("v2 task records link themselves to workstreams; only the designated verifier's check of the current report counts", async () => {
   const { decided } = await run(room().strict, REQUEST);
   const status = ownerMeetingStatus(decided);
-  const executions = [{ workstreamId: "ws-1", taskId: "task-a" }, { workstreamId: "ws-2", taskId: "task-b" }];
-  const task = (taskId, state, attempt = 1) => ({ taskId, title: "Fictional task " + taskId, assignee: "claude", attempt, state, lastEventAt: "2027-01-01T01:00:00.000Z" });
-  const check = (taskId, seat, attempt = 1, at = "2027-01-01T02:00:00.000Z") => ({ taskId, type: "task.verified", attempt, committedAt: at,
-    actor: seat === null ? { kind: "operator", seat: null } : { kind: "agent", seat } });
-  const lines = (board, links = executions) => presentMeeting(status, { locale: "en", executions: links, board }).decision.workstreams.map(w => w.execution);
-  assert.deepEqual(lines({ tasks: [task("task-a", "verified")], events: [check("task-a", "grok")] })[0].slice(1),
-    ["Task state: Verified", "Last event: Check passed · 01/01/2027, 02:00:00 UTC", "Verifier's check: passed by Grok Bot · 01/01/2027, 02:00:00 UTC"]);
-  assert.match(lines({ tasks: [task("task-a", "verified")], events: [check("task-a", "claude")] })[0][3], /^Check: by the owner Claude Duet on their own work/);
-  assert.match(lines({ tasks: [task("task-a", "verified")], events: [check("task-a", "dot")] })[0][3], /^Check: passed by Dot, who is not the named verifier Grok Bot/);
-  assert.match(lines({ tasks: [task("task-a", "verified")], events: [check("task-a", null)] })[0][3], /^Check: recorded by the operator/);
-  assert.equal(lines({ tasks: [task("task-a", "closed", 2)], events: [check("task-a", "grok", 1)] })[0][3], "Verifier's check: not yet",
-    "a closed task is not a passed check, and an earlier attempt's check doesn't count");
-  assert.deepEqual(lines({ tasks: [], events: [] }), [["Task task-a: not in the current task board, state unknown"],
-    ["Task task-b: not in the current task board, state unknown"]]);
-  assert.deepEqual(lines(null)[0], ["Task task-a: the task board couldn't be read, state unknown"]);
-  assert.deepEqual(lines({ tasks: [], events: [] }, [])[0], ["Task: no task linked to this workstream in this view"]);
-  const unknown = "This discussion's state can't be confirmed; that doesn't mean there is none.";
-  for (const links of [[{ workstreamId: "ws-9", taskId: "t" }], [executions[0], { workstreamId: "ws-1", taskId: "task-c" }],
-    [executions[0], { workstreamId: "ws-2", taskId: "task-a" }], [{ ...executions[0], note: "x" }], "task-a"]) {
-    assert.deepEqual(presentMeeting(status, { locale: "en", executions: links, board: null }).lines, [unknown], JSON.stringify(links));
+  const W = status.decision.workstreams;
+  // A task record as the owner's board would project a v2 meeting task (Dot's N7-WORK interface), all fictional.
+  const task = (ordinal, state = "in_progress", extra = {}) => {
+    const item = W[ordinal - 1];
+    return { taskId: `tr-${REQUEST}-${ordinal}`, title: "Fictional task " + ordinal, assignee: item.owner, attempt: 1, state,
+      lastEventAt: "2027-01-01T01:00:00.000Z", verificationEventId: null,
+      meeting: { requestId: REQUEST, workstreamId: item.id, ordinal, decisionVersion: status.version, verifier: item.verifier,
+        ...(item.delegate ? { delegate: item.delegate } : {}) }, ...extra };
+  };
+  const event = (ordinal, type, seat, eventId, at = "2027-01-01T02:00:00.000Z") => ({ taskId: `tr-${REQUEST}-${ordinal}`, eventId, type, attempt: 1,
+    committedAt: at, actor: seat === null ? { kind: "operator", seat: null } : { kind: "agent", seat } });
+  const v1 = { taskId: `tr-${REQUEST}-1`, title: "Older N3 task", assignee: "claude", attempt: 1, state: "verified", lastEventAt: "2027-01-01T01:00:00.000Z" };
+  const lines = board => presentMeeting(status, { locale: "en", board }).decision.workstreams.map(w => w.execution);
+  const unknown = ["This discussion's state can't be confirmed; that doesn't mean there is none."];
+
+  const checked = lines({ tasks: [task(1, "verified", { verificationEventId: "ev-9" }), task(2, "reported")],
+    events: [event(1, "task.verified", "grok", "ev-9"), event(2, "task.reported", "dot", "ev-8", "2027-01-01T01:30:00.000Z")] });
+  assert.deepEqual(checked[0].slice(1), ["Task state: Verified", "Last event: Check passed · 01/01/2027, 02:00:00 UTC",
+    "Verifier's check: Grok Bot passed the current report · 01/01/2027, 02:00:00 UTC"]);
+  assert.deepEqual(checked[1].slice(1), ["Task state: Reported, awaiting check", "Last event: Task event · 01/01/2027, 01:30:00 UTC", "Verifier's check: not yet"],
+    "Dot's own report is not a check");
+  assert.equal(lines({ tasks: [task(1, "closed")], events: [event(1, "task.verified", "grok", "ev-1")] })[0][3], "Verifier's check: not yet",
+    "a closed task, or a check cleared by rework, is not a passed check");
+  assert.equal(lines({ tasks: [task(1, "verified", { verificationEventId: "ev-old" })], events: [] })[0][3],
+    "Verifier's check: Grok Bot passed the current report (that event is outside the current view)");
+  assert.deepEqual(lines({ tasks: [v1], events: [] }), [["Task: no task linked to this workstream in the current task board"],
+    ["Task: no task linked to this workstream in the current task board"]], "v1 tasks carry no link and are left alone");
+  assert.equal(presentMeeting(status, { locale: "en", board: { tasks: [v1], events: [] } }).decision.notStarted, "None of these workstreams is linked to a task yet.");
+  assert.deepEqual(lines(null), [["Task: the task board couldn't be read, so whether a task is linked is unknown"],
+    ["Task: the task board couldn't be read, so whether a task is linked is unknown"]]);
+  assert.equal(presentMeeting(status, { locale: "en", board: null }).decision.notStarted, undefined, "an unread board never says no task");
+  // A linked task that disagrees with the decision, or a check by anyone but the designated verifier: nothing is believed.
+  for (const board of [
+    { tasks: [task(1, "in_progress", { assignee: "grok" })], events: [] },
+    { tasks: [{ ...task(1), meeting: { ...task(1).meeting, verifier: "dot" } }], events: [] },
+    { tasks: [{ ...task(1), meeting: { ...task(1).meeting, decisionVersion: status.version - 1 } }], events: [] },
+    { tasks: [{ ...task(1), meeting: { ...task(1).meeting, workstreamId: "ws-2" } }], events: [] },
+    { tasks: [{ ...task(2), meeting: { ...task(2).meeting, delegate: undefined } }], events: [] },
+    { tasks: [{ ...task(1), meeting: { ...task(1).meeting, grantRef: "grant-seat-x" } }], events: [] },
+    { tasks: [{ ...task(1), taskId: "tr-other-1" }], events: [] },
+    { tasks: [task(1), task(1)], events: [] },
+    { tasks: [task(1, "in_progress", { verificationEventId: 7 })], events: [] },
+    { tasks: [task(1, "verified", { verificationEventId: "ev-2" })], events: [event(1, "task.verified", "claude", "ev-2")] },
+    { tasks: [task(1, "verified", { verificationEventId: "ev-2" })], events: [event(1, "task.verified", null, "ev-2")] },
+    { tasks: [task(1, "verified", { verificationEventId: "ev-2" })], events: [event(1, "task.reported", "grok", "ev-2")] },
+    { tasks: [task(1)] }]) {
+    assert.deepEqual(presentMeeting(status, { locale: "en", board }).lines, unknown, JSON.stringify(board).slice(0, 120));
   }
-  assert.deepEqual(presentMeeting(ownerMeetingStatus((await run(room().strict, REQUEST, "oneProposal")).oneProposal),
-    { locale: "en", executions }).lines, [unknown], "no links before a decision");
+  // No task before a decision: a task naming an undecided meeting is not believed.
+  const open = ownerMeetingStatus((await run(room().strict, REQUEST, "oneProposal")).oneProposal);
+  assert.deepEqual(presentMeeting(open, { locale: "en", board: { tasks: [task(1)], events: [] } }).lines, unknown);
+  assert.ok(presentMeeting(open, { locale: "en", board: { tasks: [v1], events: [] } }).phase, "other tasks don't matter");
 });
 
 test("anything outside the owner status shape shows as unknown, never guessed", async () => {
@@ -230,11 +259,11 @@ test("rendering sets text only and shows every part", async () => {
   const texts = n => [n.textContent, ...n.children.flatMap(texts)].filter(Boolean);
   const container = node("section");
   renderMeeting(document, container, presentMeeting({ ...ownerMeetingStatus(decided), agenda: "<img src=x onerror=alert(1)>" },
-    { locale: "en", executions: [{ workstreamId: "ws-1", taskId: "task-a" }], board: { tasks: [], events: [] } }));
+    { locale: "en", board: { tasks: [], events: [] } }));
   const all = texts(container);
   assert.ok(all.includes("Agenda (from Dot): <img src=x onerror=alert(1)>"), "shown as text, never parsed");
   for (const part of ["Evidence cited", "Disagreements still open", "Workstreams", "Fictional ws-2", "Seat authority: All three seats' authority was valid when this was read (shown only; it permits nothing)",
-    "Task task-a: not in the current task board, state unknown", "Task: no task linked to this workstream in this view"]) assert.ok(all.includes(part), part);
+    "Task: no task linked to this workstream in the current task board", "None of these workstreams is linked to a task yet."]) assert.ok(all.includes(part), part);
   renderMeeting(document, container, presentMeeting({}, { locale: "en" }));
   assert.deepEqual(texts(container), ["Request discussion", "This discussion's state can't be confirmed; that doesn't mean there is none."]);
   for (const file of ["office-meeting-view.mjs", "office-meeting-status.mjs"]) {

@@ -7,8 +7,9 @@
 //     disagreements;
 //   - each workstream with owner, independent verifier, and for Dot either Codex delegation or Dot's own work/coordination
 //     (docs/n7-dot-workstreams.md);
-//   - for a workstream linked to a task, that task's own state and last event from the board, and the verifier's check
-//     kept apart from the task's state (a closed task is not a passed check, and a check by anyone else is named so).
+//   - for a workstream linked to a task (a v2 task record's meeting block, read from the owner's board), that task's own
+//     state and last event, and the designated verifier's check of the current report kept apart from the task's state
+//     (a closed task is not a passed check). A linked task that disagrees with the decision makes the whole view unknown.
 // The discussion's text is never shown (design open question 5). Anything outside the exact shape shows as unknown.
 // Text is set with textContent only.
 //
@@ -45,15 +46,12 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.acceptance": "驗收項目 {count} 項",
     "meeting.noTasks": "目前看到的分工都還沒有連到任務。",
     "meeting.unknown": "無法確認這個討論的狀態，不代表沒有討論。",
-    "exec.none": "任務：這裡看不到連到這項分工的任務",
-    "exec.missing": "任務 {task}：不在目前的任務板裡，狀態未知",
-    "exec.boardUnknown": "任務 {task}：讀不到任務板，狀態未知",
+    "exec.none": "任務：目前的任務板裡沒有連到這項分工的任務",
+    "exec.boardUnknown": "任務：讀不到任務板，是否有連到的任務未知",
     "exec.state": "任務狀態：{state}", "exec.last": "最近事件：{event}・{at}", "exec.noEvent": "最近事件：沒有",
     "exec.checkNone": "驗收者核對：還沒有",
-    "exec.checkVerifier": "驗收者核對：{seat} 已核對通過・{at}",
-    "exec.checkOther": "核對：由 {seat} 核對通過，但不是指定的驗收者 {verifier}・{at}",
-    "exec.checkSelf": "核對：由負責的 {seat} 自己核對，不算獨立驗收・{at}",
-    "exec.checkOperator": "核對：由 operator 記錄，不是指定的驗收者 {verifier}・{at}",
+    "exec.checkVerifier": "驗收者核對：{seat} 已核對目前的回報・{at}",
+    "exec.checkOutside": "驗收者核對：{seat} 已核對目前的回報（那筆事件不在目前看到的範圍）",
     "state.assigned": "已指派", "state.acknowledged": "已確認", "state.in_progress": "進行中", "state.blocked": "受阻",
     "state.reported": "已回報，待核對", "state.verified": "已驗收", "state.needs_work": "需修正", "state.closed": "已結案", "state.cancelled": "已取消",
     "event.task.verified": "核對通過", "event.other": "任務事件",
@@ -82,15 +80,12 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.acceptance": "{count} acceptance criteria",
     "meeting.noTasks": "None of these workstreams is linked to a task yet.",
     "meeting.unknown": "This discussion's state can't be confirmed; that doesn't mean there is none.",
-    "exec.none": "Task: no task linked to this workstream in this view",
-    "exec.missing": "Task {task}: not in the current task board, state unknown",
-    "exec.boardUnknown": "Task {task}: the task board couldn't be read, state unknown",
+    "exec.none": "Task: no task linked to this workstream in the current task board",
+    "exec.boardUnknown": "Task: the task board couldn't be read, so whether a task is linked is unknown",
     "exec.state": "Task state: {state}", "exec.last": "Last event: {event} · {at}", "exec.noEvent": "Last event: none",
     "exec.checkNone": "Verifier's check: not yet",
-    "exec.checkVerifier": "Verifier's check: passed by {seat} · {at}",
-    "exec.checkOther": "Check: passed by {seat}, who is not the named verifier {verifier} · {at}",
-    "exec.checkSelf": "Check: by the owner {seat} on their own work, not an independent check · {at}",
-    "exec.checkOperator": "Check: recorded by the operator, not the named verifier {verifier} · {at}",
+    "exec.checkVerifier": "Verifier's check: {seat} passed the current report · {at}",
+    "exec.checkOutside": "Verifier's check: {seat} passed the current report (that event is outside the current view)",
     "state.assigned": "Assigned", "state.acknowledged": "Acknowledged", "state.in_progress": "In progress", "state.blocked": "Blocked",
     "state.reported": "Reported, awaiting check", "state.verified": "Verified", "state.needs_work": "Needs work", "state.closed": "Closed",
     "state.cancelled": "Cancelled",
@@ -100,7 +95,6 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
 
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function translator(locale) {
   const table = MEETING_VIEW_CATALOG[MEETING_VIEW_LOCALES.includes(locale) ? locale : "zh-TW"];
@@ -114,57 +108,66 @@ const clock = (value, locale) => {
 };
 
 /**
- * Which task each workstream is linked to: [{ workstreamId, taskId }], at most one task per workstream. This is an
- * input shape only; the link itself comes from the dispatch that creates the tasks (task C2), not from this view.
- * Returns a Map, or null when the shape is wrong or names a workstream the decision does not have.
+ * The tasks on the owner's board that carry this meeting's link (task records ai-office.task.v2, per Dot's N7-WORK
+ * interface): meeting { requestId, workstreamId, ordinal, decisionVersion, verifier, delegate? } and verificationEventId.
+ * The link is read from the task records themselves; this view keeps no list of its own. Older tasks (v1, including
+ * N3's tr-<requestId>-<n> tasks) have no meeting block and are not linked to any workstream here.
+ * Returns a Map workstreamId -> task, or null when a linked task disagrees with the decision (then nothing is believed).
  */
-function linksOf(executions, workstreams) {
-  if (executions === undefined) return new Map();
-  if (!Array.isArray(executions) || executions.length > workstreams.length) return null;
-  const ids = new Set(workstreams.map(w => w.id)), map = new Map();
-  for (const link of executions) {
-    if (!exact(link, ["workstreamId", "taskId"]) || !ids.has(link.workstreamId) || map.has(link.workstreamId) ||
-      typeof link.taskId !== "string" || !ID.test(link.taskId)) return null;
-    map.set(link.workstreamId, link.taskId);
+function linksOf(board, status) {
+  const links = new Map();
+  for (const task of board.tasks) {
+    if (!object(task) || !Object.hasOwn(task, "meeting")) continue;
+    const m = task.meeting;
+    if (!object(m) || m.requestId !== status.requestId) continue;
+    const d = status.decision;
+    const keys = Object.hasOwn(m, "delegate") ? ["requestId", "workstreamId", "ordinal", "decisionVersion", "verifier", "delegate"]
+      : ["requestId", "workstreamId", "ordinal", "decisionVersion", "verifier"];
+    const item = d?.workstreams[m.ordinal - 1];
+    if (d === null || !exact(m, keys) || !Number.isSafeInteger(m.ordinal) || m.ordinal < 1 || !item || item.id !== m.workstreamId ||
+      m.decisionVersion !== status.version || m.verifier !== item.verifier || m.delegate !== item.delegate ||
+      task.assignee !== item.owner || task.taskId !== `tr-${status.requestId}-${m.ordinal}` || links.has(item.id) ||
+      !TASK_STATES.includes(task.state) || !(task.verificationEventId === null || typeof task.verificationEventId === "string")) return null;
+    links.set(item.id, task);
   }
-  return new Set(map.values()).size === map.size ? map : null;
+  return links;
 }
 
-function execution(tr, locale, item, taskId, board) {
-  if (taskId === undefined) return [tr("exec.none")];
-  if (board === null) return [tr("exec.boardUnknown", { task: taskId })];
-  const task = board.tasks.find(entry => entry?.taskId === taskId);
-  if (!task || !TASK_STATES.includes(task.state) || !Number.isSafeInteger(task.attempt)) return [tr("exec.missing", { task: taskId })];
-  const own = board.events.filter(event => event?.taskId === taskId).sort((a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt));
+function execution(tr, locale, item, task, board) {
+  if (board === null) return [tr("exec.boardUnknown")];
+  if (task === undefined) return [tr("exec.none")];
+  const own = board.events.filter(event => event?.taskId === task.taskId).sort((a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt));
   const last = own[0];
-  const check = own.find(event => event.type === "task.verified" && event.attempt === task.attempt);
   const lines = [task.title, tr("exec.state", { state: tr("state." + task.state) }),
     last ? tr("exec.last", { event: tr(last.type === "task.verified" ? "event.task.verified" : "event.other"), at: clock(last.committedAt, locale) })
       : tr("exec.noEvent")];
-  if (!check) lines.push(tr("exec.checkNone"));
-  else {
-    const at = clock(check.committedAt, locale), seat = check.actor?.kind === "agent" ? check.actor.seat : null;
-    lines.push(seat === null ? tr("exec.checkOperator", { verifier: SEAT_NAMES[item.verifier], at })
-      : seat === item.verifier ? tr("exec.checkVerifier", { seat: SEAT_NAMES[seat], at })
-        : seat === item.owner ? tr("exec.checkSelf", { seat: SEAT_NAMES[seat], at })
-          : tr("exec.checkOther", { seat: SEAT_NAMES[seat] ?? tr("unknown"), verifier: SEAT_NAMES[item.verifier], at }));
-  }
-  return lines;
+  // The task's state and the designated verifier's check are separate facts: a closed task is not a passed check.
+  if (task.verificationEventId === null) return [...lines, tr("exec.checkNone")];
+  const check = board.events.find(event => event?.eventId === task.verificationEventId && event.taskId === task.taskId);
+  if (!check) return [...lines, tr("exec.checkOutside", { seat: SEAT_NAMES[item.verifier] })];
+  return [...lines, tr("exec.checkVerifier", { seat: SEAT_NAMES[item.verifier], at: clock(check.committedAt, locale) })];
 }
+
+/** A check event the task names must be the designated verifier's own task.verified event. */
+const checksHold = (links, board) => [...links.values()].every(task => {
+  const check = task.verificationEventId === null ? undefined
+    : board.events.find(event => event?.eventId === task.verificationEventId && event.taskId === task.taskId);
+  return check === undefined || check.type === "task.verified" && check.actor?.kind === "agent" && check.actor.seat === task.meeting.verifier;
+});
 
 /**
  * A plain, language-resolved presentation: { state: "unknown", heading, lines } or
  * { state, heading, agenda, phase, authority, rounds, pending, decision }. Pure; nothing is fetched.
- * `executions` is the optional [{ workstreamId, taskId }] list and `board` the owner's task board projection
- * ({ tasks, events }) or null when it couldn't be read.
+ * `board` is the owner's task board projection ({ tasks, events }), or null when it couldn't be read.
  */
-export function presentMeeting(status, { locale = "zh-TW", executions, board = null } = {}) {
+export function presentMeeting(status, { locale = "zh-TW", board = null } = {}) {
   const tr = translator(locale);
   const checked = checkOwnerMeetingStatus(status);
   const unknown = Object.freeze({ state: "unknown", heading: tr("meeting.heading"), lines: [tr("meeting.unknown")] });
   if (!checked) return unknown;
-  const links = checked.decision === null ? (executions === undefined ? new Map() : null) : linksOf(executions, checked.decision.workstreams);
-  if (links === null || (board !== null && !(exact(board, ["tasks", "events"]) && Array.isArray(board.tasks) && Array.isArray(board.events)))) return unknown;
+  if (board !== null && !(exact(board, ["tasks", "events"]) && Array.isArray(board.tasks) && Array.isArray(board.events))) return unknown;
+  const links = board === null ? new Map() : linksOf(board, checked);
+  if (links === null || (board !== null && !checksHold(links, board))) return unknown;
   const names = seats => seats.length ? seats.map(seat => SEAT_NAMES[seat]).join(locale === "en" ? ", " : "、") : tr("meeting.none");
   const live = checked.authorityStatus === "current";
   const current = MEETING_ROUNDS.indexOf(checked.phase);
@@ -195,7 +198,7 @@ export function presentMeeting(status, { locale = "zh-TW", executions, board = n
       acceptance: tr("meeting.acceptance", { count: item.acceptance.length }),
       execution: execution(tr, locale, item, links.get(item.id), board),
     })),
-    ...(links.size === 0 ? { notStarted: tr("meeting.noTasks") } : {}),
+    ...(board !== null && links.size === 0 ? { notStarted: tr("meeting.noTasks") } : {}),
   };
   return Object.freeze({ state: checked.phase, heading: tr("meeting.heading"), agenda: { label: tr("meeting.agenda"), text: checked.agenda },
     phase: { label: tr("meeting.phase"), text: phaseLabel },
