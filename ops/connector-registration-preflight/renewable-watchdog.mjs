@@ -52,14 +52,14 @@ export function validateRenewableWatchdogPlan(p){
  return Object.freeze(structuredClone(p));
 }
 const mountSpec=m=>({type:m.Type,source:m.Type==='volume'?m.Name:m.Source,destination:m.Destination});
-function verifyScope(p,d,{started=false,allowStarting=false,mark=()=>{}}={}){
+function verifyScope(p,d,{started=false,allowStarting=false,mark=()=>{},record=()=>{}}={}){
  mark('network');const n=d.inspect('network',p.networkId);assert.equal(n.Id,p.networkId);labels('network',n,p.label);
  assert.equal(n.Driver,'bridge');assert.equal(n.Internal,p.mode==='synthetic');assert.equal(n.EnableIPv6,false);
  assert.equal(n.IPAM.Config.length,1);assert.equal(n.IPAM.Config[0].Subnet,p.inventory.subnet);assert.equal(n.IPAM.Config[0].Gateway,p.inventory.gateway);
  assert.deepEqual(Object.keys(n.Containers??{}),[p.holderId]);
  mark('component_inspect');const [h,c,r]=[p.holderId,p.connectorId,p.relayId].map(id=>{const x=d.inspect('container',id);assert.equal(x.Id,id);return x;});
  for(const [x,key] of [[h,'holder'],[c,'connector'],[r,'relay']]){
-  mark(key+'_identity_config');labels('container',x,p.label);assert.equal(x.Image,p.images[key]);assert.equal(x.Config.User,p.user);
+  mark(key+'_identity_config');labels('container',x,p.label);record(key,safeState(x));assert.equal(x.Image,p.images[key]);assert.equal(x.Config.User,p.user);
   assert.equal(x.HostConfig.RestartPolicy.Name,'no');assert.deepEqual(x.HostConfig.PortBindings??{},{});
   assert.equal(x.HostConfig.Privileged,false);assert.deepEqual(x.HostConfig.CapAdd??[],[]);
   assert.ok(x.HostConfig.CapDrop.includes('ALL'));assert.ok(x.HostConfig.SecurityOpt.some(v=>v==='no-new-privileges'||v==='no-new-privileges:true'));
@@ -123,18 +123,13 @@ function startRequested(p){
   }finally{closeSync(fd);}
  }catch(e){if(e.code==='ENOENT')return false;throw e;}
 }
-// Capture only bounded exit-state metadata from independently owned exact IDs
-// before deletion. Never log Docker error text, env, args, mounts, child logs,
-// token values or raw assertion data. Failure to inspect is explicit.
-function captureOwnedStates(p,d){
- return Object.fromEntries([['connector',p.connectorId],['relay',p.relayId],['holder',p.holderId]].map(([key,id])=>{
-  try{
-   const info=d.inspect('container',id);assert.equal(info.Id,id);labels('container',info,p.label);
-   const st=info.State;assert.ok(typeof st.Running==='boolean');
-   return [key,{running:st.Running,exitCode:Number.isSafeInteger(st.ExitCode)?st.ExitCode:null,
-    oomKilled:st.OOMKilled===true,dead:st.Dead===true,restarting:st.Restarting===true,hasError:typeof st.Error==='string'&&st.Error.length>0}];
-  }catch{return [key,{unverified:true}];}
- }));
+// Only bounded state from an already required, independently owned inspection.
+// Never issue extra Docker queries before cleanup; never log raw error text,
+// env, args, mounts, child logs, tokens or assertion payloads.
+function safeState(info){
+ const st=info.State;assert.ok(typeof st.Running==='boolean');
+ return {running:st.Running,exitCode:Number.isSafeInteger(st.ExitCode)?st.ExitCode:null,
+    oomKilled:st.OOMKilled===true,dead:st.Dead===true,restarting:st.Restarting===true,hasError:typeof st.Error==='string'&&st.Error.length>0};
 }
 export async function superviseRenewable(plan,{adapter=docker,alive=processAlive,sleep=ms=>new Promise(r=>setTimeout(r,ms)),
   readLease,readSession,clock}={}){
@@ -142,11 +137,13 @@ export async function superviseRenewable(plan,{adapter=docker,alive=processAlive
   getSession=readSession??(()=>readTrustedLease(p.leaseDir,uid,'session.json'));
  let lease;const started=performance.now(),armedPath=join(dirname(p.readyPath),'armed');let reason='lease_or_deadline',ready=false,seenRunning=false,startMarkerAt=null,failureStage='initial_lease';
  const mark=stage=>{failureStage=stage;};
+ let componentStates={connector:{unverified:true},relay:{unverified:true},holder:{unverified:true}};
+ const verifyLatest=(options={})=>{componentStates={connector:{unverified:true},relay:{unverified:true},holder:{unverified:true}};return verifyScope(p,adapter,{...options,mark,record:(k,v)=>{componentStates[k]=v;}});};
  try{
   const sessionRaw=getSession();assert.equal(sha(sessionRaw),p.sessionSha);
   lease=createRenewableLease(JSON.parse(sessionRaw),getLease(),clock);
   assert.ok(!existsSync(p.startedPath)&&!existsSync(armedPath));
-  verifyScope(p,adapter,{mark});mark('process_liveness');assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
+  verifyLatest();mark('process_liveness');assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
   writeFileSync(p.readyPath,'renewable-watchdog-ready\n',{mode:0o600,flag:'wx'});ready=true;
   for(;;){
    mark('process_liveness');if(!alive(p.producerPid,p.producerStart)){reason='producer_death';break;}
@@ -156,11 +153,11 @@ export async function superviseRenewable(plan,{adapter=docker,alive=processAlive
    if(!marker&&startMarkerAt!==null)throw Error('start marker removed');
    if(marker&&startMarkerAt===null){
     // Still stopped at the time of authorization, not just a stale pre-marker read.
-    verifyScope(p,adapter,{mark});mark('arming_lease');lease.status(5000);
+    verifyLatest();mark('arming_lease');lease.status(5000);
     startMarkerAt=performance.now();
     writeFileSync(armedPath,'renewable-watchdog-armed\n',{mode:0o600,flag:'wx'});
    }else{
-    const running=verifyScope(p,adapter,{started:seenRunning,allowStarting:startMarkerAt!==null&&!seenRunning,mark});
+    const running=verifyLatest({started:seenRunning,allowStarting:startMarkerAt!==null&&!seenRunning});
     if(running)seenRunning=true;
     else if(startMarkerAt!==null&&!seenRunning&&performance.now()-startMarkerAt>=3000){mark('start_deadline');throw Error('start deadline');}
    }
@@ -169,9 +166,8 @@ export async function superviseRenewable(plan,{adapter=docker,alive=processAlive
  }catch{reason=ready?'scope_or_lease_refused':'initial_scope_refused';}
  finally{
   lease?.stop();
-  const componentStates=captureOwnedStates(p,adapter);
-  try{cleanup(p,adapter);writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,cleaned:true,elapsedMs:Math.round(performance.now()-started)})+'\n',{mode:0o600,flag:'wx'});}
-  catch{writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,cleaned:false})+'\n',{mode:0o600,flag:'wx'});throw Error('renewable cleanup not verified');}
+  try{cleanup(p,adapter);writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,componentStatesFromLastScopeCheck:true,cleaned:true,elapsedMs:Math.round(performance.now()-started)})+'\n',{mode:0o600,flag:'wx'});}
+  catch{writeFileSync(p.resultPath,JSON.stringify({reason,failureStage,componentStates,componentStatesFromLastScopeCheck:true,cleaned:false})+'\n',{mode:0o600,flag:'wx'});throw Error('renewable cleanup not verified');}
  }
 }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===resolve(process.argv[1]);
