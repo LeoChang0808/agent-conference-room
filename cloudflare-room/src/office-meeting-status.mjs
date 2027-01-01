@@ -4,7 +4,8 @@
 //   { requestId, agenda, phase, version, submitted, authorityStatus, decision }
 //   - submitted: the seats that have a stored contribution in the current round (empty after the rounds); no content;
 //   - authorityStatus: "current" | "stale" | "unbound", exactly as the core judged it for this read
-//     (docs/n7-meeting-authority.md). It is a label, never a permission: nothing may act on it;
+//     (docs/n7-meeting-authority.md), or "unconfirmed" when the reader could not ask the core's live authority. It is
+//     a label, never a permission: nothing may act on it;
 //   - decision: null, or Dot's stored decision (summary, evidence, workstreams, unresolved, decidedBy, decidedAt).
 // It never holds a contribution's text (the discussion), the log, the authority pin (generation, epochs), a bearer,
 // a digest, a grant or any seat credential detail.
@@ -18,6 +19,8 @@ export const MEETING_SEATS = Object.freeze(["dot", "claude", "grok"]);
 export const MEETING_ROUNDS = Object.freeze(["proposal", "review", "revision"]);
 export const MEETING_STATES = Object.freeze([...MEETING_ROUNDS, "awaiting_decision", "decided"]);
 export const AUTHORITY_STATUSES = Object.freeze(["current", "stale", "unbound"]);
+// What the owner may be shown: the core's three, plus "unconfirmed" when the reader could not ask the core (B3).
+export const OWNER_AUTHORITY_STATUSES = Object.freeze([...AUTHORITY_STATUSES, "unconfirmed"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const LIMITS = Object.freeze({ agenda: 2000, summary: 4000, title: 200, text: 400, items: 8, unresolved: 500, workstreams: 6, evidence: 9 });
@@ -59,7 +62,7 @@ export function checkOwnerMeetingStatus(value) {
   if (!exact(value, ["requestId", "agenda", "phase", "version", "submitted", "authorityStatus", "decision"]) ||
     typeof value.requestId !== "string" || !UUID.test(value.requestId) || !text(value.agenda, LIMITS.agenda) ||
     !MEETING_STATES.includes(value.phase) || !Number.isSafeInteger(value.version) || value.version < 1 ||
-    !AUTHORITY_STATUSES.includes(value.authorityStatus) || !Array.isArray(value.submitted)) return null;
+    !OWNER_AUTHORITY_STATUSES.includes(value.authorityStatus) || !Array.isArray(value.submitted)) return null;
   const round = MEETING_ROUNDS.includes(value.phase);
   if (!value.submitted.every(seat => MEETING_SEATS.includes(seat)) || new Set(value.submitted).size !== value.submitted.length ||
     (round ? value.submitted.length >= 3 : value.submitted.length !== 0)) return null;
@@ -76,12 +79,29 @@ export function checkOwnerMeetingStatus(value) {
  */
 export function ownerMeetingStatus(view) {
   if (!exact(view, ["requestId", "agenda", "chair", "phase", "version", "contributions", "submitted", "decision", "authorityStatus"]) ||
-    view.chair !== "dot" || !object(view.contributions)) return null;
+    view.chair !== "dot" || !object(view.contributions) || !AUTHORITY_STATUSES.includes(view.authorityStatus)) return null;
   const status = {
     requestId: view.requestId, agenda: view.agenda, phase: view.phase, version: view.version,
     submitted: Array.isArray(view.submitted) ? MEETING_SEATS.filter(seat => view.submitted.includes(seat)) : null,
     authorityStatus: view.authorityStatus, decision: view.decision === null ? null : structuredClone(view.decision),
   };
   if (Array.isArray(view.submitted) && status.submitted.length !== view.submitted.length) return null;
+  return checkOwnerMeetingStatus(status) === null ? null : Object.freeze(status);
+}
+
+/**
+ * B3, for a reader that cannot ask the core's live authority (the reviewed plan in docs/n7-owner-meeting-status-source.md):
+ * the owner status from an allowlisted projection of the stored thread,
+ *   { schema: "ai-office.meeting-thread.v1" | "ai-office.meeting-thread.v2", agenda, phase, version, submitted, decision }.
+ * A v1 thread has no authority pin, so it is "unbound" whatever the seats' state (the core reads it the same way);
+ * a v2 thread's freshness needs the core's live all-seat check, so here it is only "unconfirmed", never current or
+ * stale. Returns the status, or null for anything else.
+ */
+export function ownerStatusFromStoredProjection(row, requestId) {
+  if (!exact(row, ["schema", "agenda", "phase", "version", "submitted", "decision"]) ||
+    !["ai-office.meeting-thread.v1", "ai-office.meeting-thread.v2"].includes(row.schema)) return null;
+  const status = { requestId, agenda: row.agenda, phase: row.phase, version: row.version, submitted: row.submitted,
+    authorityStatus: row.schema === "ai-office.meeting-thread.v1" ? "unbound" : "unconfirmed",
+    decision: row.decision === null ? null : structuredClone(row.decision) };
   return checkOwnerMeetingStatus(status) === null ? null : Object.freeze(status);
 }

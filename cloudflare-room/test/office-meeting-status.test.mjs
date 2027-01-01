@@ -1,8 +1,8 @@
 // Task B2 (N7): the owner's read-only meeting status (office-meeting-status.mjs), its presentation
-// (office-meeting-view.mjs) and the default-off merge into the owner's task-request list (portable-account-server.mjs).
+// (office-meeting-view.mjs). The Account page and its server route are tested in office-meeting-status-owner-page.test.mjs.
 // Thread views come from the N7 core itself (office-room-meeting-thread.mjs as of 85afe38), driven through its real
-// rules and authority pin with an in-memory transactional store and a fictional seat table. The server runs on
-// loopback with in-memory Account services and fake readers. No storage, migration, runtime, network or real data.
+// rules and authority pin with an in-memory transactional store and a fictional seat table. No storage, migration,
+// runtime, network or real data.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -10,14 +10,6 @@ import { runInNewContext } from "node:vm";
 import { checkOwnerMeetingStatus, ownerMeetingStatus } from "../src/office-meeting-status.mjs";
 import { MEETING_VIEW_CATALOG, presentMeeting, renderMeeting } from "../src/office-meeting-view.mjs";
 import { createRoomMeetingThreads } from "../src/office-room-meeting-thread.mjs";
-import { createAccountLogout } from "../src/office-account-logout.mjs";
-import { createAccountReadRepository } from "../src/office-account-read.mjs";
-import { createAccountSessionRefresh } from "../src/office-account-refresh.mjs";
-import { createPortableAccountServer } from "../src/portable-account-server.mjs";
-import { NOW } from "./contracts/account-read-cases.mjs";
-import { FETCH, SCOPE, call, seedHttp, tokenHash } from "./support/account-http.mjs";
-import { memoryLogoutDriver } from "./support/account-logout-memory.mjs";
-import { memoryRefreshDriver } from "./support/account-refresh-memory.mjs";
 
 const ROOM = { environment: "test", officeId: "office-test-view", roomId: "room-test-view" };
 const REQUEST = "77777777-7777-4777-8777-777777777777", OLD = "66666666-6666-4666-8666-666666666666";
@@ -269,79 +261,4 @@ test("rendering sets text only and shows every part", async () => {
   for (const file of ["office-meeting-view.mjs", "office-meeting-status.mjs"]) {
     assert.equal(readFileSync(new URL("../src/" + file, import.meta.url), "utf8").includes("innerHTML"), false, file);
   }
-});
-
-// ---- The owner's task-request list on the Account server (default off) --------------------------------------------
-
-const TR_SCOPE = { environment: "test", accountOfficeId: SCOPE.officeId, officeId: "office-test-a", roomId: "room-test-a" };
-const R1 = "11111111-1111-4111-8111-111111111111", R2 = "22222222-2222-4222-8222-222222222222";
-async function server(options = {}) {
-  const base = memoryRefreshDriver();
-  const refreshStore = base.store();
-  const driver = memoryLogoutDriver(base);
-  await seedHttp(driver);
-  const common = { environment: "test", now: () => NOW, enabled: true };
-  const listed = [];
-  const requests = [R1, R2].map((requestId, i) => ({ requestId, requestKey: "k".repeat(16) + i, title: "Fictional " + i, description: "",
-    status: "pending", createdAt: "2027-01-01T00:00:0" + i + ".000Z" }));
-  const s = createPortableAccountServer({ enabled: true, scope: SCOPE,
-    reader: createAccountReadRepository({ source: driver.source(), ...common }),
-    refresher: createAccountSessionRefresh({ store: refreshStore, ...common }),
-    logouter: createAccountLogout({ store: driver.store(), ...common }),
-    testSeatBoard: { scope: TR_SCOPE, read: async () => ({ available: false }) },
-    taskRequests: { scope: TR_SCOPE, submit: async () => ({ status: "invalid" }),
-      list: async ({ tokenHash: hash }) => { listed.push(hash); return hash === tokenHash("one") ? { available: true, requests, truncated: false } : { available: false }; } },
-    taskRequestDecisions: { scope: TR_SCOPE, read: async () => ({ available: true, decisions: new Map() }) },
-    ...options });
-  return { s, origin: await s.start(), listed };
-}
-const list = (origin, as = "one") => call(origin, "/api/task-requests", { as, headers: FETCH });
-
-test("the owner's list carries each request's meeting status only with the reader, asked only about the owner's own requests", async () => {
-  const { decided } = await run(room().strict, REQUEST);
-  const status = id => ({ ...ownerMeetingStatus(decided), requestId: id });
-  const asked = [];
-  const reader = read => ({ scope: TR_SCOPE, read: async input => { asked.push(input); return read(input); } });
-  const plain = await server();
-  try {
-    const answer = await list(plain.origin);
-    assert.equal(answer.status, 200);
-    assert.ok(answer.body.requests.every(request => !("meeting" in request)), "without the reader nothing changes");
-  } finally { await plain.s.close(); }
-  const on = await server({ meetingStatus: reader(async () => ({ available: true, meetings: new Map([[R1, status(R1)]]) })) });
-  try {
-    const answer = await list(on.origin);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(answer.body.requests.map(request => request.meeting), [status(R1), null]);
-    assert.deepEqual(asked, [{ requestIds: [R1, R2] }], "only the listed requests, and no session digest, cookie or scope");
-    assert.doesNotMatch(answer.text, /generation|epochs|fictional proposal|Fictional revision text/);
-    assert.deepEqual([(await list(on.origin, "two")).status, asked.length], [401, 1], "no list, no meeting read");
-  } finally { await on.s.close(); }
-  for (const answer of [{ available: false }, { available: true, meetings: [[R1, status(R1)]] },
-    { available: true, meetings: new Map([["33333333-3333-4333-8333-333333333333", status("33333333-3333-4333-8333-333333333333")]]) },
-    { available: true, meetings: new Map([[R1, status(R2)]]) }, { available: true, meetings: new Map([[R1, { ...status(R1), authority: {} }]]) },
-    { available: true, meetings: new Map([[R1, { ...status(R1), authorityStatus: "valid" }]]) }]) {
-    const w = await server({ meetingStatus: reader(async () => answer) });
-    try {
-      const shown = await list(w.origin);
-      assert.deepEqual([shown.status, shown.body], [401, { available: false }], JSON.stringify(answer).slice(0, 80));
-    } finally { await w.s.close(); }
-  }
-  const failing = await server({ meetingStatus: reader(async () => { throw new Error("core down"); }) });
-  try {
-    assert.deepEqual([(await list(failing.origin)).status, (await list(failing.origin)).body], [503, { available: false }]);
-  } finally { await failing.s.close(); }
-});
-
-test("the meeting reader is refused for another scope or without Dot's decisions", () => {
-  const services = { enabled: true, scope: SCOPE, reader: { readSession() {} }, refresher: { readWorkspaceAndRefresh() {} }, logouter: { logout() {} },
-    testSeatBoard: { scope: TR_SCOPE, read: async () => ({}) }, taskRequests: { scope: TR_SCOPE, submit() {}, list() {} } };
-  const decisions = { scope: TR_SCOPE, read: async () => ({}) };
-  assert.throws(() => createPortableAccountServer({ ...services, meetingStatus: { scope: TR_SCOPE, read: async () => ({}) } }), TypeError);
-  for (const key of ["environment", "accountOfficeId", "officeId", "roomId"]) {
-    assert.throws(() => createPortableAccountServer({ ...services, taskRequestDecisions: decisions,
-      meetingStatus: { scope: { ...TR_SCOPE, [key]: "other" }, read: async () => ({}) } }), TypeError, key);
-  }
-  assert.throws(() => createPortableAccountServer({ ...services, taskRequestDecisions: decisions, meetingStatus: { scope: TR_SCOPE } }), TypeError);
-  assert.ok(createPortableAccountServer({ ...services, taskRequestDecisions: decisions, meetingStatus: { scope: TR_SCOPE, read: async () => ({}) } }));
 });

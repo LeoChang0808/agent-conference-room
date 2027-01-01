@@ -16,6 +16,7 @@ import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
 import { TASK_REQUEST_LIMITS, taskRequestInput } from "./office-account-task-request.mjs";
 import { checkOwnerMeetingStatus } from "./office-meeting-status.mjs";
+import { readFileSync } from "node:fs";
 
 const COOKIE = "__Host-office-account-test";
 const CSRF_COOKIE = "__Host-office-csrf-test";
@@ -26,6 +27,16 @@ const LOCAL_CLAIM = "/auth/local-claim";
 const LOGOUT = "/auth/logout";
 // The owner's task-request intake (office-account-task-request.mjs), only with its service.
 const TASK_REQUESTS = "/api/task-requests";
+// N7 (B3): one request's meeting status, and the page's three meeting scripts, only with the meeting reader.
+const MEETING_STATUS = /^\/api\/task-requests\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/meeting$/;
+const MEETING_ASSETS = new Map([
+  ["/account/meeting-status.js", () => readFileSync(new URL("./office-meeting-status.mjs", import.meta.url), "utf8")],
+  ["/account/meeting-view.js", () => readFileSync(new URL("./office-meeting-view.mjs", import.meta.url), "utf8")
+    .replace(`from "${"./office-meeting-status.mjs"}";`, `from "${"./meeting-status.js"}";`)],
+  // Built as text: these are the browser's import paths, not this module's dependencies.
+  ["/account/meeting-panel.js", () => `import { presentMeeting, renderMeeting } from "${"./meeting-view.js"}";\n` +
+    "globalThis.officeMeetingView = Object.freeze({ presentMeeting, renderMeeting });\n"],
+]);
 const ASSETS = new Map([["/account", "document"], ["/account/style.css", "style"], ["/account/app.js", "script"]]);
 const DOT_PNG = "/avatars/dot.png";
 const OFFICE_ASSETS = new Map([["/", "document"], ["/preview.js", "script"],
@@ -254,9 +265,11 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       ["environment", "accountOfficeId", "officeId", "roomId"].some(key => taskRequestDecisions.scope?.[key] !== taskRequests.scope[key]))) {
     throw new TypeError("Task-request decisions need the task-request routes and a reader for the same scope");
   }
-  // N7 (B2), default off: each listed request's meeting status, read-only, beside Dot's decisions, for the same scope.
-  // The source is asked only about the requests this owner's own list just returned; what it returns is shown, never
-  // used to decide anything here (authorityStatus is a label, not a permission).
+  // N7 (B2, B3), default off: one request's meeting status, read-only, beside Dot's decisions, for the same scope.
+  // The reader is asked about one request only after this owner's own list (N1's reviewed function, with its session,
+  // owner, office and room checks) has shown that request; it gets the request ID and nothing else, never a cookie,
+  // session digest or bearer. What it returns is shown, never used to decide anything here (authorityStatus is a
+  // label, not a permission).
   const meetingStatusOn = decisionsOn && meetingStatus !== undefined;
   if (meetingStatus !== undefined && (!decisionsOn || typeof meetingStatus?.read !== "function" ||
       ["environment", "accountOfficeId", "officeId", "roomId"].some(key => meetingStatus.scope?.[key] !== taskRequests.scope[key]))) {
@@ -323,6 +336,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         setCookie(CSRF_COOKIE, result.csrf, result.maxAgeSeconds, false)] });
     }
     if (taskRequestsOn && req.url === TASK_REQUESTS) return handleTaskRequests(req, res, headers);
+    if (meetingStatusOn && MEETING_STATUS.test(req.url)) return handleMeetingStatus(req, res, headers, MEETING_STATUS.exec(req.url)[1]);
     if (testSeatOn && req.url === TEST_SEAT_BOARD) {
       if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
       if (!intended(headers)) return refuse(res, 403, "forbidden");
@@ -429,6 +443,17 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       return handleLogin(req, res, headers);
     }
     if (emailOn && EMAIL_ROUTES.has(req.url)) return handleEmail(req, res, headers);
+    const meetingAsset = on && uiPreview === true && meetingStatusOn && MEETING_ASSETS.get(req.url);
+    if (meetingAsset) {
+      if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+      if (!intendedAsset(headers, "script")) return refuse(res, 403, "forbidden");
+      if (!noBody(req)) return refuse(res, 400, "invalid_request");
+      const body = meetingAsset();
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'", Connection: "close" });
+      return res.end(body);
+    }
     const asset = on && uiPreview === true && ASSETS.get(req.url);
     if (asset) {
       if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
@@ -438,7 +463,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       }
       const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn,
         officeLink: snapshotOn || testSeatPage, testSeat: testSeatOn, localClaim: claimOn,
-        ...(taskRequestsOn ? { taskRequests: true } : {}) });
+        ...(taskRequestsOn ? { taskRequests: true } : {}), ...(meetingStatusOn ? { meetingStatus: true } : {}) });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);
@@ -705,17 +730,6 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
               return { ...request, status: decision ? decision.status : request.status,
                 decision: decision ? { decidedAt: decision.decidedAt, taskIds: [...decision.taskIds] } : null };
             });
-            if (meetingStatusOn) {
-              const requestIds = done.requests.map(request => request.requestId);
-              const found = await meetingStatus.read({ requestIds: [...requestIds] });
-              // Only statuses of the requests asked about, each in the exact owner shape; anything else reads as unknown.
-              if (found?.available !== true || !(found.meetings instanceof Map) ||
-                  [...found.meetings].some(([id, status]) => !requestIds.includes(id) || checkOwnerMeetingStatus(status)?.requestId !== id)) {
-                return signal.aborted ? null : { available: false };
-              }
-              done.requests = done.requests.map(request => ({ ...request,
-                meeting: found.meetings.has(request.requestId) ? structuredClone(found.meetings.get(request.requestId)) : null }));
-            }
           }
           return signal.aborted ? null : done;
         } finally { active--; }
@@ -739,6 +753,42 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
     if (result.status === "invalid") return refuse(res, 400, "invalid_request");
     if (result.status === "unauthenticated") return refuse(res, 401, "unauthenticated");
     return refuse(res, 503, "unavailable");
+  }
+
+  /**
+   * GET one request's meeting status for the signed-in owner: { available: true, meeting: status | null, checkedAt }.
+   * The owner's own list decides first whether the request is theirs (a request another owner made, one outside the
+   * list's newest 20, a missing or ended session: all the same opaque answer); then the reader gets that request ID only.
+   */
+  async function handleMeetingStatus(req, res, headers, requestId) {
+    if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
+    if (!intended(headers)) return refuse(res, 403, "forbidden");
+    if (!noBody(req)) return refuse(res, 400, "invalid_request");
+    const token = sessionToken(headers.cookie);
+    if (!token) return reply(res, 401, { available: false });
+    if (active >= maxActive) return reply(res, 503, { available: false });
+    let result;
+    try {
+      result = await withinDeadline(requestTimeoutMs, async signal => {
+        active++;
+        try {
+          const mine = await taskRequests.list({ tokenHash: digest(token) });
+          if (mine?.available !== true || !Array.isArray(mine.requests)) return { status: 401 };
+          if (!mine.requests.some(request => request?.requestId === requestId)) return { status: 404 };
+          const found = await meetingStatus.read({ requestId });
+          if (signal.aborted) return null;
+          // Exactly this request's status in the owner shape, or null for no thread; anything else reads as unknown.
+          if (found?.available !== true || !Object.hasOwn(found, "meeting") ||
+              (found.meeting !== null && checkOwnerMeetingStatus(found.meeting)?.requestId !== requestId)) return null;
+          return { status: 200, meeting: found.meeting === null ? null : structuredClone(found.meeting) };
+        } finally { active--; }
+      });
+    } catch {
+      return reply(res, 503, { available: false });
+    }
+    if (result === null || result === undefined) return reply(res, 503, { available: false });
+    if (result.status !== 200) return reply(res, result.status, { available: false });
+    return reply(res, 200, { available: true, meeting: result.meeting, checkedAt: new Date().toISOString() });
   }
 
   async function handleEmail(req, res, headers) {

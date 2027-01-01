@@ -57,17 +57,19 @@ const number = value => value === null ? null : Number(value);
 const fixed = (value, pattern) => typeof value === "string" && pattern.test(value);
 
 /** The owner projection: the allowlisted board, labelled as the real-seat Test namespace. */
-export function projectTestSeatBoard({ taskRows, eventRows, scope }) {
-  const { tasks, events, truncated } = projectTaskBoard({ taskRows, eventRows, scope });
+export function projectTestSeatBoard({ taskRows, eventRows, scope, meetingTasks = false }) {
+  const { tasks, events, truncated } = projectTaskBoard({ taskRows, eventRows, scope, meetingTasks });
   return { environment: "test", namespace: "test-seat", tasks, events, truncated };
 }
 
+// `meetingTasks` (N7-WORK, default false) lets the projection open meeting-linked v2 task records through the room codec's
+// explicit opt-in and show their link; the statement, the owner checks and the records it may select are unchanged.
 export function createPgTestSeatBoardReader({ pool, environment, accountOfficeId, officeId, roomId, now, timeoutMs = 3000,
-  enabled = false } = {}) {
+  enabled = false, meetingTasks = false } = {}) {
   if (typeof pool?.connect !== "function" || environment !== "test" || typeof accountOfficeId !== "string" ||
     accountOfficeId.length < 1 || accountOfficeId.length > 200 || !accountOfficeId.isWellFormed() || accountOfficeId.includes("\0") ||
     !fixed(officeId, OFFICE) || !fixed(roomId, ROOM) || typeof now !== "function" ||
-    !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) {
+    !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000 || typeof meetingTasks !== "boolean") {
     throw new TypeError("A pool, the server's Account office, a real-seat Test room and a clock are required");
   }
   const clock = monotonicClock(now);
@@ -112,7 +114,7 @@ export function createPgTestSeatBoardReader({ pool, environment, accountOfficeId
           if (signal.aborted || row.bound_room_id !== roomId || !liveSession(snapshot, checkedAt) ||
             typeof row.task_records !== "string" || typeof row.event_records !== "string") return UNKNOWN;
           return { available: true, board: projectTestSeatBoard({ taskRows: row.task_records, eventRows: row.event_records,
-            scope: roomScope }) };
+            scope: roomScope, meetingTasks }) };
         });
       } catch {
         return UNKNOWN;

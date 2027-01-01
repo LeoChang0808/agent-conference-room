@@ -160,6 +160,7 @@ const copy = {
     linkMissing:"不在目前讀取的任務區內，狀態未知（不代表已完成）", linkBoardUnknown:"任務區無法讀取，狀態未知",
     acceptPassed:"已通過 Dot 核對", acceptOutside:"狀態為已核對，但核對事件不在目前讀取的事件內", acceptNot:"尚未通過驗收",
     noLastEvent:"不在目前讀取的事件內",
+    meetingShow:"顯示討論狀態", meetingNone:"這個需求沒有已記錄的討論。", meetingUnknown:"目前無法讀取這個需求的討論狀態，不代表沒有討論。",
     "summary.closed":"整體：所有任務已結案", "summary.checked":"整體：所有任務已核對", "summary.waiting":"整體：有任務等待 Dot 核對",
     "summary.cancelled":"整體：有任務已取消，請看各任務", "summary.progress":"整體：進行中", "summary.unknown":"整體：部分任務狀態未知",
     "state.assigned":"已指派", "state.acknowledged":"已確認", "state.in_progress":"進行中", "state.blocked":"受阻", "state.reported":"已回報，待核對",
@@ -207,6 +208,8 @@ const copy = {
     linkMissing:"Not in the current board view; state unknown (not done)", linkBoardUnknown:"The task board can't be read; state unknown",
     acceptPassed:"Passed Dot's check", acceptOutside:"State says checked, but the check event isn't among the events read", acceptNot:"Not accepted yet",
     noLastEvent:"Not among the events read",
+    meetingShow:"Show discussion status", meetingNone:"No discussion is recorded for this request.",
+    meetingUnknown:"This request's discussion status can't be read right now; that doesn't mean there is none.",
     "summary.closed":"Overall: every task is closed", "summary.checked":"Overall: every task has been checked", "summary.waiting":"Overall: a task is waiting for Dot's check",
     "summary.cancelled":"Overall: a task was cancelled; see each task", "summary.progress":"Overall: in progress", "summary.unknown":"Overall: some task states are unknown",
     "state.assigned":"Assigned", "state.acknowledged":"Acknowledged", "state.in_progress":"In progress", "state.blocked":"Blocked", "state.reported":"Reported, awaiting check",
@@ -497,6 +500,45 @@ const taskPanel = $("task-requests");
 const SEATS = { dot:"Dot", claude:"Claude Duet", grok:"Grok Bot" };
 const REQUEST_STATUSES = ["pending","accepted","declined"];
 let taskIntent, taskNotice = "", taskBusy = false, taskRequests, taskBoard;
+// N7 (B3): one request's meeting status, fetched only when the owner asks for it, and only when the server mounted the
+// reader (#meeting-status-on exists). It is drawn by the Office meeting view the page loads beside this script; what
+// it shows is only what the server returned, and nothing here acts on it.
+const meetingPanel = Boolean($("meeting-status-on"));
+const MEETING_REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const meetings = new Map();
+function meetingBlock(requestId) {
+  const box = node("div", undefined, "task-meeting");
+  const entry = meetings.get(requestId);
+  const view = globalThis.officeMeetingView;
+  if (!entry) {
+    const button = node("button", label("meetingShow"), "secondary");
+    button.type = "button";
+    button.addEventListener("click", () => loadMeeting(requestId));
+    box.append(button);
+  } else if (entry.state === "loading") box.append(node("small", label("working")));
+  else if (entry.state === "none") box.append(node("small", label("meetingNone")));
+  else if (entry.state === "shown" && view) {
+    const cut = taskBoard?.board.truncated;
+    const board = taskBoard ? { tasks: taskBoard.board.tasks, events: taskBoard.board.events,
+      ...(cut && typeof cut === "object" ? { truncated: { tasks: cut.tasks === true, events: cut.events === true } } : {}) } : null;
+    view.renderMeeting(document, box, view.presentMeeting(entry.meeting, { locale: language === "en" ? "en" : "zh-TW", board }));
+  } else box.append(node("small", label("meetingUnknown")));
+  return box;
+}
+async function loadMeeting(requestId) {
+  if (!MEETING_REQUEST.test(requestId)) return;
+  meetings.set(requestId, { state: "loading" });
+  render();
+  let next = { state: "unknown" };
+  try {
+    const response = await fetch("/api/task-requests/" + requestId + "/meeting", { credentials:"same-origin", headers:{ "Accept":"application/json" } });
+    const body = response.status === 200 ? await response.json() : null;
+    if (body?.available === true && body.meeting === null) next = { state: "none" };
+    else if (body?.available === true && body.meeting !== null && typeof body.meeting === "object") next = { state: "shown", meeting: body.meeting };
+  } catch { next = { state: "unknown" }; }
+  if (state === "workspace") meetings.set(requestId, next);
+  render();
+}
 const label = key => copy[language][key] ?? "";
 const at = value => {
   const date = new Date(value);
@@ -562,7 +604,7 @@ function summary(states) {
 
 async function loadTasks() {
   if (!taskPanel) return;
-  if (state !== "workspace") { taskRequests = undefined; taskBoard = undefined; return; }
+  if (state !== "workspace") { taskRequests = undefined; taskBoard = undefined; meetings.clear(); return; }
   const read = async (path, check) => {
     try {
       const response = await fetch(path, { credentials:"same-origin", headers:{ "Accept":"application/json" } });
@@ -602,6 +644,7 @@ function renderTasks() {
         list.append(...links.map(link => link.item));
         item.append(node("small", label(summary(links.map(link => link.state)))), node("small", label("linkedTasks")), list);
       }
+      if (meetingPanel && MEETING_REQUEST.test(request.requestId)) item.append(meetingBlock(request.requestId));
       return item;
     }));
   }
@@ -702,7 +745,7 @@ const TASK_PANEL = '<section id="task-requests" class="panel settings" aria-labe
   '<div class="actions"><button id="task-reload" type="button" class="secondary" data-copy="taskReload">重新讀取</button></div></section>';
 
 export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false,
-  testSeat = false, localClaim = false, taskRequests = false } = {}) {
+  testSeat = false, localClaim = false, taskRequests = false, meetingStatus = false } = {}) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
@@ -746,6 +789,12 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
   if (path === "/account" && localPreview === true && testSeat === true && taskRequests === true &&
       syntheticLogin !== true && syntheticEmailLogin !== true) {
     body = body.replace("</main>", TASK_PANEL + "</main>");
+    // N7 (B3): the meeting status reader, only beside the task requests; the view scripts load beside app.js.
+    if (meetingStatus === true) {
+      body = body.replace('<section id="task-requests"', '<div id="meeting-status-on" hidden></div><section id="task-requests"')
+        .replace('<script type="module" src="/account/app.js"></script>',
+          '<script type="module" src="/account/app.js"></script>\n<script type="module" src="/account/meeting-panel.js"></script>');
+    }
   }
   if (path === "/account" && localPreview === true && officeLink === true) {
     body = body.replace('<div class="actions">', '<div class="actions"><a id="office-entry" href="/" data-copy="officeLink" hidden>前往辦公室</a>');

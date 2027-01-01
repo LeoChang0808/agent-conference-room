@@ -77,12 +77,27 @@ const PAYLOADS = {
     decision: oneOf("accepted", "rejected"), checks }, note),
 };
 const STATES = ["assigned", "acknowledged", "in_progress", "blocked", "reported", "verified", "needs_work", "closed", "cancelled"];
+// N7-WORK (docs/n7-meeting-work-execution.md), only when the caller opts in: a meeting-linked ai-office.task.v2 record and its
+// task.created payload carry the immutable meeting link; the task also names the designated verifier's check.
+const MEETING_REQUEST = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const meetingLink = shape({ requestId: value => { check(typeof value === "string" && MEETING_REQUEST.test(value)); return value; },
+  workstreamId: id, ordinal: value => { check(Number.isSafeInteger(value) && value >= 1 && value <= 3); return value; },
+  decisionVersion: positive, verifier: oneOf(...SEATS) }, { delegate: oneOf("codex") });
+const linkedCreated = shape({ title: text, assignee: oneOf(...SEATS), acceptance: list(shape({ id, check: text, evidence: text }), { min: 1 }),
+  dependsOn: list(() => fail(), { max: 0 }), meeting: meetingLink });
 const taskView = shape({
   schema: oneOf("ai-office.task.v1"), synthetic: oneOf(true), taskId: id, attempt: positive, title: text,
   assignee: oneOf(...LEADS), acceptance: list(shape({ id, check: text, evidence: text }), { min: 1 }),
   dependsOn: list(shape({ taskId: id, needs: text })), reportEventId: value => value === null ? null : id(value),
   version: positive, lastEventAt: time, state: oneOf(...STATES),
 }, { supersedes: id });
+const linkedTaskView = shape({
+  schema: oneOf("ai-office.task.v2"), synthetic: oneOf(true), taskId: id, attempt: positive, title: text,
+  assignee: oneOf(...SEATS), acceptance: list(shape({ id, check: text, evidence: text }), { min: 1 }),
+  dependsOn: list(() => fail(), { max: 0 }), reportEventId: value => value === null ? null : id(value),
+  version: positive, lastEventAt: time, state: oneOf(...STATES), meeting: meetingLink,
+  verificationEventId: value => value === null ? null : id(value),
+});
 // The actor's grant reference is read only to confirm the stored shape; it is dropped.
 const actorView = value => {
   check(isObject(value) && Object.keys(value).length === 3 && typeof value.grantRef === "string" &&
@@ -100,13 +115,16 @@ function rows(json, limit) {
  * `taskRows` and `eventRows` are the JSON text the owner snapshot statement
  * aggregated (up to limit + 1 rows each, so truncation is visible).
  */
-export function projectTaskBoard({ taskRows, eventRows, scope }) {
+export function projectTaskBoard({ taskRows, eventRows, scope, meetingTasks = false }) {
+  check(typeof meetingTasks === "boolean");
+  // Meeting-linked records open only for a real-seat Test room with the explicit opt-in; otherwise they fail closed.
+  const opened = meetingTasks ? { ...scope, meetingTaskRecords: true } : scope;
   const tasksIn = rows(taskRows, TASK_BOARD_LIMITS.tasks), eventsIn = rows(eventRows, TASK_BOARD_LIMITS.events);
   const tasks = tasksIn.slice(0, TASK_BOARD_LIMITS.tasks).map(row => {
     check(isObject(row) && typeof row.record === "string" && row.record.startsWith("task:"));
-    const value = openSyntheticTaskRecord(row.envelope, scope, row.record);
+    const value = openSyntheticTaskRecord(row.envelope, opened, row.record);
     check(value !== undefined);
-    const task = taskView(value);
+    const task = meetingTasks && value.schema === "ai-office.task.v2" ? linkedTaskView(value) : taskView(value);
     check("task:" + task.taskId === row.record);
     return task;
   });
@@ -117,7 +135,9 @@ export function projectTaskBoard({ taskRows, eventRows, scope }) {
     check(isObject(value) && Object.hasOwn(PAYLOADS, value.type));
     const event = shape({ schema: oneOf("ai-office.event.v1"), synthetic: oneOf(true), seq: positive, taskId: id,
       attempt: positive, eventId: id, version: positive, type: oneOf(...Object.keys(PAYLOADS)),
-      actor: actorView, committedAt: time, payload: PAYLOADS[value.type] })(value);
+      actor: actorView, committedAt: time,
+      payload: meetingTasks && value.type === "task.created" && isObject(value.payload) && Object.hasOwn(value.payload, "meeting")
+        ? linkedCreated : PAYLOADS[value.type] })(value);
     check("event:" + event.seq === row.record);
     if (OBSERVED.includes(event.type)) {
       const host = event.actor.kind === "operator" ? "operator" : event.actor.seat;

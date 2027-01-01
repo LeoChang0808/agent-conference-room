@@ -2,7 +2,8 @@
 // (office-meeting-status.mjs) and of the tasks linked to its workstreams. It shows only what is committed:
 //   - the phase, and in a round which seats have submitted and which have not (never "online", "typing" or presence);
 //   - the core's authority label for this read: current, stale or unbound. Stale and unbound threads are history only
-//     and can't lead to new work (docs/n7-meeting-authority.md); the label is shown, never acted on;
+//     and can't lead to new work (docs/n7-meeting-authority.md); "unconfirmed" when the reader could not ask the core,
+//     with the recorded phase and decision still shown. The label is shown, never acted on;
 //   - Dot's decision as the chair's decision, never as a consensus, with the cited evidence and every seat's open
 //     disagreements;
 //   - each workstream with owner, independent verifier, and for Dot either Codex delegation or Dot's own work/coordination
@@ -32,12 +33,14 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.awaitingDecision": "三席已完成三輪，等待 Dot（主持）決定", "meeting.decided": "Dot（主持）已決定",
     "meeting.rounds": "各輪提交", "meeting.roundDone": "{phase}：三席都已提交", "meeting.roundOpen": "{phase}：{count} / 3 席已提交",
     "meeting.roundLater": "{phase}：尚未開始", "meeting.roundStopped": "{phase}：{count} / 3 席已提交，不會再繼續",
+    "meeting.roundUnconfirmed": "{phase}：{count} / 3 席已提交，無法確認是否還能繼續",
     "meeting.submitted": "已提交：{seats}", "meeting.notSubmitted": "尚未提交：{seats}", "meeting.none": "無",
     "meeting.noPresence": "只顯示已寫入的提交，不代表任何席位是否在線。",
     "authority.label": "席位授權",
     "authority.current": "讀取時三席授權都有效（只是顯示，不代表可以據此動作）",
     "authority.stale": "討論開始後有席位的憑證變了；這個討論只留作紀錄，不能再產生新工作，需要重新提出需求",
     "authority.unbound": "這個討論在記錄席位授權之前開始；只留作紀錄，不能產生新工作",
+    "authority.unconfirmed": "這裡無法確認席位授權是否仍有效；下面是已記錄的階段和決定，只是顯示",
     "meeting.decision": "Dot 的決定（主持人決定，不代表三席一致同意）", "meeting.summary": "摘要", "meeting.decidedAt": "決定時間",
     "meeting.evidence": "引用的依據", "meeting.evidenceItem": "{seat}・{phase}",
     "meeting.unresolved": "仍有的分歧", "meeting.unresolvedNone": "{seat}：沒有列出分歧", "meeting.unresolvedItem": "{seat}：{text}",
@@ -47,6 +50,7 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.noTasks": "目前看到的分工都還沒有連到任務。",
     "meeting.unknown": "無法確認這個討論的狀態，不代表沒有討論。",
     "exec.none": "任務：目前的任務板裡沒有連到這項分工的任務",
+    "exec.cut": "任務：任務板只讀到一部分，是否有連到的任務未知",
     "exec.boardUnknown": "任務：讀不到任務板，是否有連到的任務未知",
     "exec.state": "任務狀態：{state}", "exec.last": "最近事件：{event}・{at}", "exec.noEvent": "最近事件：沒有",
     "exec.checkNone": "驗收者核對：還沒有",
@@ -65,12 +69,14 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.rounds": "Submissions by round", "meeting.roundDone": "{phase}: all three seats submitted",
     "meeting.roundOpen": "{phase}: {count} / 3 seats submitted", "meeting.roundLater": "{phase}: not started",
     "meeting.roundStopped": "{phase}: {count} / 3 seats submitted; it will not continue",
+    "meeting.roundUnconfirmed": "{phase}: {count} / 3 seats submitted; whether it can continue can't be confirmed",
     "meeting.submitted": "Submitted: {seats}", "meeting.notSubmitted": "Not yet submitted: {seats}", "meeting.none": "none",
     "meeting.noPresence": "Only stored submissions are shown; nothing here says whether a seat is online.",
     "authority.label": "Seat authority",
     "authority.current": "All three seats' authority was valid when this was read (shown only; it permits nothing)",
     "authority.stale": "A seat's credential changed after this discussion began; it is kept as history, can't lead to new work, and needs a fresh request",
     "authority.unbound": "This discussion began before seat authority was recorded; it is kept as history and can't lead to new work",
+    "authority.unconfirmed": "Whether the seats' authority is still valid can't be confirmed here; the recorded phase and decision below are shown only",
     "meeting.decision": "Dot's decision (the chair's decision, not a claim that all three seats agree)", "meeting.summary": "Summary",
     "meeting.decidedAt": "Decided at", "meeting.evidence": "Evidence cited", "meeting.evidenceItem": "{seat} · {phase}",
     "meeting.unresolved": "Disagreements still open", "meeting.unresolvedNone": "{seat}: none listed", "meeting.unresolvedItem": "{seat}: {text}",
@@ -81,6 +87,7 @@ export const MEETING_VIEW_CATALOG = Object.freeze({
     "meeting.noTasks": "None of these workstreams is linked to a task yet.",
     "meeting.unknown": "This discussion's state can't be confirmed; that doesn't mean there is none.",
     "exec.none": "Task: no task linked to this workstream in the current task board",
+    "exec.cut": "Task: the task board was read only in part, so whether a task is linked is unknown",
     "exec.boardUnknown": "Task: the task board couldn't be read, so whether a task is linked is unknown",
     "exec.state": "Task state: {state}", "exec.last": "Last event: {event} · {at}", "exec.noEvent": "Last event: none",
     "exec.checkNone": "Verifier's check: not yet",
@@ -133,9 +140,10 @@ function linksOf(board, status) {
   return links;
 }
 
-function execution(tr, locale, item, task, board) {
+function execution(tr, locale, item, task, board, cut) {
   if (board === null) return [tr("exec.boardUnknown")];
-  if (task === undefined) return [tr("exec.none")];
+  // A board read that was cut short can't show that no task exists.
+  if (task === undefined) return [tr(cut ? "exec.cut" : "exec.none")];
   const own = board.events.filter(event => event?.taskId === task.taskId).sort((a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt));
   const last = own[0];
   const lines = [task.title, tr("exec.state", { state: tr("state." + task.state) }),
@@ -158,14 +166,19 @@ const checksHold = (links, board) => [...links.values()].every(task => {
 /**
  * A plain, language-resolved presentation: { state: "unknown", heading, lines } or
  * { state, heading, agenda, phase, authority, rounds, pending, decision }. Pure; nothing is fetched.
- * `board` is the owner's task board projection ({ tasks, events }), or null when it couldn't be read.
+ * `board` is the owner's task board projection ({ tasks, events, truncated? }), or null when it couldn't be read; when its
+ * task list was cut short, a workstream with no visible task reads as unknown, never as having none.
  */
 export function presentMeeting(status, { locale = "zh-TW", board = null } = {}) {
   const tr = translator(locale);
   const checked = checkOwnerMeetingStatus(status);
   const unknown = Object.freeze({ state: "unknown", heading: tr("meeting.heading"), lines: [tr("meeting.unknown")] });
   if (!checked) return unknown;
-  if (board !== null && !(exact(board, ["tasks", "events"]) && Array.isArray(board.tasks) && Array.isArray(board.events))) return unknown;
+  // The board as the owner's board reader projects it: tasks, events and, optionally, whether each list was cut short.
+  if (board !== null && !((exact(board, ["tasks", "events"]) || exact(board, ["tasks", "events", "truncated"]) &&
+    exact(board.truncated, ["tasks", "events"]) && typeof board.truncated.tasks === "boolean" && typeof board.truncated.events === "boolean") &&
+    Array.isArray(board.tasks) && Array.isArray(board.events))) return unknown;
+  const cut = board?.truncated?.tasks === true;
   const links = board === null ? new Map() : linksOf(board, checked);
   if (links === null || (board !== null && !checksHold(links, board))) return unknown;
   const names = seats => seats.length ? seats.map(seat => SEAT_NAMES[seat]).join(locale === "en" ? ", " : "、") : tr("meeting.none");
@@ -173,7 +186,7 @@ export function presentMeeting(status, { locale = "zh-TW", board = null } = {}) 
   const current = MEETING_ROUNDS.indexOf(checked.phase);
   const phaseLabel = current !== -1 ? tr("phase." + checked.phase) : tr(checked.phase === "decided" ? "meeting.decided" : "meeting.awaitingDecision");
   const rounds = MEETING_ROUNDS.map((phase, index) => current === -1 || index < current ? tr("meeting.roundDone", { phase: tr("phase." + phase) })
-    : index === current ? tr(live ? "meeting.roundOpen" : "meeting.roundStopped", { phase: tr("phase." + phase), count: checked.submitted.length })
+    : index === current ? tr(live ? "meeting.roundOpen" : checked.authorityStatus === "unconfirmed" ? "meeting.roundUnconfirmed" : "meeting.roundStopped", { phase: tr("phase." + phase), count: checked.submitted.length })
       : tr("meeting.roundLater", { phase: tr("phase." + phase) }));
   const pending = current === -1 ? null : {
     submitted: tr("meeting.submitted", { seats: names(checked.submitted) }),
@@ -196,9 +209,9 @@ export function presentMeeting(status, { locale = "zh-TW", board = null } = {}) 
       verifier: tr("meeting.verifier") + ": " + SEAT_NAMES[item.verifier],
       ...(item.owner === "dot" ? { delegate: tr(item.delegate === "codex" ? "meeting.codex" : "meeting.coordination") } : {}),
       acceptance: tr("meeting.acceptance", { count: item.acceptance.length }),
-      execution: execution(tr, locale, item, links.get(item.id), board),
+      execution: execution(tr, locale, item, links.get(item.id), board, cut),
     })),
-    ...(board !== null && links.size === 0 ? { notStarted: tr("meeting.noTasks") } : {}),
+    ...(board !== null && !cut && links.size === 0 ? { notStarted: tr("meeting.noTasks") } : {}),
   };
   return Object.freeze({ state: checked.phase, heading: tr("meeting.heading"), agenda: { label: tr("meeting.agenda"), text: checked.agenda },
     phase: { label: tr("meeting.phase"), text: phaseLabel },
