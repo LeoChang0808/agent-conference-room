@@ -69,12 +69,18 @@ const LOCK_ONLY = ["accounts", "account_memberships", "account_workspace_mapping
   .map(name => "account_synthetic." + name);
 const ACCOUNT_READS = ["accounts", "account_memberships", "account_offices", "account_sessions", "account_workspace_mappings",
   "account_room_projections", "account_test_seat_rooms"].map(name => "account_synthetic." + name);
-/** Exact table privileges per role, and column privileges where the table privilege is not granted. */
-export function expectedPrivileges() {
+// The optional MCP Events records (events.mjs): core's only, and only once `events enable` made the schema.
+export const EVENTS_TABLE = "office_mcp_events.records";
+/**
+ * Exact table privileges per role, and column privileges where the table privilege is not granted.
+ * `events` adds the events table for the core role; the account role never gets it.
+ */
+export function expectedPrivileges({ events = false } = {}) {
   return {
     [CORE_ROLE]: {
       tables: { "office_synthetic.room_anchors": ["DELETE", "INSERT", "SELECT", "UPDATE"],
-        "office_synthetic.room_records": ["DELETE", "INSERT", "SELECT", "UPDATE"] },
+        "office_synthetic.room_records": ["DELETE", "INSERT", "SELECT", "UPDATE"],
+        ...(events === true ? { [EVENTS_TABLE]: ["DELETE", "INSERT", "SELECT", "UPDATE"] } : {}) },
       columns: {},
     },
     [ACCOUNT_ROLE]: {
@@ -85,6 +91,7 @@ export function expectedPrivileges() {
   };
 }
 const USAGE = { [CORE_ROLE]: ["office_synthetic"], [ACCOUNT_ROLE]: ["account_synthetic", "office_synthetic"] };
+const usageOf = (role, events) => role === CORE_ROLE && events ? [...USAGE[role], "office_mcp_events"] : USAGE[role];
 
 /** A SCRAM-SHA-256 verifier (RFC 7677, PostgreSQL's stored form); the password itself is never sent. */
 export function scramVerifier(password, { salt = randomBytes(16), iterations = 4096 } = {}) {
@@ -314,9 +321,11 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
       const { rows: [who] } = await client.query(`SELECT current_database() AS db,
           (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)::text AS super,
           (pg_catalog.to_regclass('office_synthetic.room_records') IS NOT NULL)::text AS rooms,
-          (pg_catalog.to_regclass('account_synthetic.account_test_seat_rooms') IS NOT NULL)::text AS board`);
+          (pg_catalog.to_regclass('account_synthetic.account_test_seat_rooms') IS NOT NULL)::text AS board,
+          (pg_catalog.to_regclass('${EVENTS_TABLE}') IS NOT NULL)::text AS events`);
       if (who.db !== database || who.super !== "true") throw coded("E_NOT_OPERATOR");
       if (who.rooms !== "true" || (role === ACCOUNT_ROLE && who.board !== "true")) throw coded("E_PREREQUISITE");
+      const events = role === CORE_ROLE && who.events === "true";
       const before = await roleState(client, role);
       if (before && !safeRole(before, role)) throw coded("E_ROLE_UNSAFE");
       const attributes = `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT ${LIMITS[role]}`;
@@ -326,8 +335,8 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
       await client.query("REVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC");
       await client.query("REVOKE ALL ON SCHEMA public FROM PUBLIC");
       await client.query(`GRANT CONNECT ON DATABASE ${database} TO ${role}`);
-      await client.query(`GRANT USAGE ON SCHEMA ${USAGE[role].join(", ")} TO ${role}`);
-      const expected = expectedPrivileges()[role];
+      await client.query(`GRANT USAGE ON SCHEMA ${usageOf(role, events).join(", ")} TO ${role}`);
+      const expected = expectedPrivileges({ events })[role];
       for (const [table, privileges] of Object.entries(expected.tables)) await client.query(`GRANT ${privileges.join(", ")} ON ${table} TO ${role}`);
       for (const [table, kinds] of Object.entries(expected.columns)) {
         for (const [kind, cols] of Object.entries(kinds)) await client.query(`GRANT ${kind} (${cols.join(", ")}) ON ${table} TO ${role}`);
@@ -359,11 +368,12 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
       if (owned) throw coded("E_OWNERSHIP");
       if (options) throw coded("E_GRANT_OPTION");
       const actual = await effectivePrivileges(client, role);
-      const want = { tables: expected.tables, columns: expected.columns, sequences: [], schemas: USAGE[role], schemaCreate: [],
+      const want = { tables: expected.tables, columns: expected.columns, sequences: [], schemas: usageOf(role, events), schemaCreate: [],
         functions: hooks, connect: [database], databaseWrite: [] };
       if (!same(actual, want)) throw coded("E_EFFECTIVE_PRIVILEGE");
       await client.query("COMMIT");
-      return { role, status: before ? "present" : "created", ...(role === ACCOUNT_ROLE ? { functions: hooks.length ? hooks : "none" } : {}) };
+      return { role, status: before ? "present" : "created", ...(role === ACCOUNT_ROLE ? { functions: hooks.length ? hooks : "none" } : {}),
+        ...(events ? { events: "granted" } : {}) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;

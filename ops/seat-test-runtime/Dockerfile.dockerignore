@@ -5,6 +5,7 @@
 !cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 !cloudflare-room/schema/office-account-read-postgres.sql
 !cloudflare-room/schema/office-account-test-seat-board-postgres.sql
+!cloudflare-room/schema/office-mcp-events-postgres.sql
 !cloudflare-room/schema/office-room-storage-postgres.sql
 !cloudflare-room/src/account-login-admission.mjs
 !cloudflare-room/src/account-ui.mjs
@@ -27,6 +28,16 @@
 !cloudflare-room/src/office-core-seat-gate-client.mjs
 !cloudflare-room/src/office-core-seat-gate.mjs
 !cloudflare-room/src/office-core-service-identity.mjs
+!cloudflare-room/src/office-mcp-events-core-client.mjs
+!cloudflare-room/src/office-mcp-events-core.mjs
+!cloudflare-room/src/office-mcp-events-delivery.mjs
+!cloudflare-room/src/office-mcp-events-route.mjs
+!cloudflare-room/src/office-mcp-events-runtime.mjs
+!cloudflare-room/src/office-mcp-events-seat-authority.mjs
+!cloudflare-room/src/office-mcp-events-source.mjs
+!cloudflare-room/src/office-mcp-events-store-pg.mjs
+!cloudflare-room/src/office-mcp-events-synthetic-callback.mjs
+!cloudflare-room/src/office-mcp-events.mjs
 !cloudflare-room/src/office-mcp-gateway.mjs
 !cloudflare-room/src/office-quota-model.mjs
 !cloudflare-room/src/office-quota-pg.mjs
@@ -46,6 +57,7 @@
 !ops/seat-test-runtime/account.mjs
 !ops/seat-test-runtime/copy-data.mjs
 !ops/seat-test-runtime/db-roles.mjs
+!ops/seat-test-runtime/events.mjs
 !ops/seat-test-runtime/files.mjs
 !ops/seat-test-runtime/layout.mjs
 !ops/seat-test-runtime/link.mjs

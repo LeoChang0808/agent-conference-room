@@ -12,6 +12,7 @@ import { createServiceIdentity } from "../../cloudflare-room/src/office-core-ser
 import { createGatewayNodeListener, createOfficeMcpGateway } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 import { killSwitchAt, markReady, ownerDirectory, readConfig, readOwnerFile } from "./files.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
+import { buildEventsClient, eventsEnabled, startCoreEvents } from "./events.mjs";
 import { startCluster } from "./pg-cluster.mjs";
 import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_CORE_USER, DB_HOST, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
 
@@ -44,8 +45,11 @@ export async function runPostgres({ signal, say, paths, bin = "/usr/lib/postgres
   return server.stop();
 }
 
-/** Core: the real-seat Test gate of the configured room, served on the link socket only. */
-export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log = () => {} }) {
+/**
+ * Core: the real-seat Test gate of the configured room, served on the link socket only. With events
+ * enabled (events.mjs), the core events path shares that socket, the link key and the one checkpoint.
+ */
+export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log = () => {}, env = process.env }) {
   const room = await readConfig(paths.config);
   Pool ??= (await import("pg")).default.Pool;
   // Core logs in as seat_core, never the bootstrap superuser; without its password file it refuses.
@@ -58,13 +62,18 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
   const pool = new Pool({ ...db, user: DB_CORE_USER, password, database: DATABASE, max: 8 });
   pool.on?.("error", () => {});
   try {
-    const handler = createCoreSeatGateHandler({ enabled: true, killSwitch: killSwitchAt(paths.control),
-      openStore: scope => createPgRoomStoragePort({ pool, ...scope }), checkpoint: createSeatCheckpoint({ path: paths.checkpoint, ...room }),
-      now, sleep, ...room, gateLimits: GATE_LIMITS, identity: identityFrom(paths), allowedHost: LINK_HOST, limits: CORE_LIMITS, log });
+    const checkpoint = createSeatCheckpoint({ path: paths.checkpoint, ...room });
+    const identity = identityFrom(paths);
+    const seatGate = createCoreSeatGateHandler({ enabled: true, killSwitch: killSwitchAt(paths.control),
+      openStore: scope => createPgRoomStoragePort({ pool, ...scope }), checkpoint,
+      now, sleep, ...room, gateLimits: GATE_LIMITS, identity, allowedHost: LINK_HOST, limits: CORE_LIMITS, log });
+    const events = eventsEnabled(env) ? startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now, sleep, log }) : null;
+    const handler = events ? events.handler : seatGate;
     const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
       createCoreSeatGateNodeListener(handler, { maxBodyBytes: CORE_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000 }));
     await listenOnSocket(server, paths.socket);
-    return { room, close: async () => { await closeServer(server); await pool.end(); } };
+    events?.start();
+    return { room, events, close: async () => { await events?.stop(); await closeServer(server); await pool.end(); } };
   } catch (error) {
     await pool.end();
     throw error;
@@ -72,16 +81,19 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
 }
 
 /** Gateway: the MCP gateway, asking core over the link socket. Off unless enabled is exactly true. */
-export function buildGateway({ paths, enabled, now = Date.now, log = () => {} }) {
-  const gate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + LINK_HOST, identity: identityFrom(paths),
-    limits: CLIENT_LIMITS, now, random: size => randomBytes(size), transport: socketTransport(paths.socket) });
+export function buildGateway({ paths, enabled, events = false, now = Date.now, log = () => {} }) {
+  const identity = identityFrom(paths), transport = socketTransport(paths.socket);
+  const gate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + LINK_HOST, identity,
+    limits: CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
+  // Events: only the signed client for the core events path; no record, key or database on this side.
+  const extra = events === true ? { events: buildEventsClient({ identity, transport, now }) } : {};
   return createOfficeMcpGateway({ enabled, killSwitch: killSwitchAt(paths.control), gate,
     allowedHost: `${GATEWAY.alias}:${GATEWAY.port}`, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/, limits: GATEWAY_LIMITS, now,
-    sleep, log });
+    sleep, log, ...extra });
 }
 
-export async function runCore({ signal, say, paths }) {
-  const core = await startCore({ paths });
+export async function runCore({ signal, say, paths, env = process.env }) {
+  const core = await startCore({ paths, env });
   try {
     await markReady(paths.run, paths.ready("core"));
     say("seat_runtime_core_ready");
@@ -93,7 +105,7 @@ export async function runCore({ signal, say, paths }) {
 
 export async function runGateway({ signal, say, paths, env = process.env }) {
   const enabled = env.AI_OFFICE_GATEWAY_ENABLED === "true";
-  const gateway = buildGateway({ paths, enabled });
+  const gateway = buildGateway({ paths, enabled, events: eventsEnabled(env) });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createGatewayNodeListener(gateway, { maxBodyBytes: GATEWAY_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000, maxHeaderCount: 32 }));
   // The alias exists on the edge network only; the gateway listens nowhere else.

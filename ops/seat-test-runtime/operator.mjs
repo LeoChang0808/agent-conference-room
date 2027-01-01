@@ -25,6 +25,11 @@
 //   account migrate | account bind --account-office <id> --account-room <id>
 //       The opt-in Account service's explicit steps (account.mjs), with the
 //       running database. Neither creates an account, membership, session or grant.
+//   events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]
+//       Optional MCP Events (events.mjs), with the running database and the events-secret
+//       volume (compose.events-enabled.json): the events schema, the sealing key (written
+//       once, never shown), the events config, then seat_core's grant on the events table.
+//       Callback hosts are synthetic Test names that core answers itself; nothing is contacted.
 //
 // Output is one line per result; errors print their code only.
 import { lstat } from "node:fs/promises";
@@ -55,7 +60,7 @@ const USAGE = "usage: init --office office-test-<name> --room room-test-<name> |
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
   "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
   "owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
-  "owner session revoke";
+  "owner session revoke | events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
 
@@ -141,6 +146,27 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
           out(`account role ${account.status}; functions ${functions}; password file written once, not shown`);
         }
         return 0;
+      } finally {
+        await pool.end();
+      }
+    }
+    if (command === "events") {
+      const hosts = [];
+      for (let i = 3; i < rest.length; i += 2) if (rest[i] === "--callback-host" && i + 1 < rest.length) hosts.push(rest[i + 1]);
+      if (rest[0] !== "enable" || rest[1] !== "--tenant" || rest.length < 5 || rest.length % 2 !== 1 || hosts.length !== (rest.length - 3) / 2) {
+        return usage();
+      }
+      await readConfig(paths.config);
+      Pool ??= (await import("pg")).default.Pool;
+      const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
+      pool.on?.("error", () => {});
+      try {
+        const { enableEvents } = await import("./events.mjs");
+        const result = await enableEvents({ pool, paths, events: { tenant: rest[2], callbackHosts: hosts } });
+        const core = await migrateRole({ pool, role: CORE_ROLE, password: await rolePassword(paths.dbCoreSecret) });
+        out(`events ${result.status} for ${result.tenant}; ${result.hosts} synthetic callback host(s); sealing key written once, ` +
+          `not shown; core role ${core.status}, events table ${core.events === "granted" ? "granted" : "not granted"}`);
+        return core.events === "granted" ? 0 : 1;
       } finally {
         await pool.end();
       }

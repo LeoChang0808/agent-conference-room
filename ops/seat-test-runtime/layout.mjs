@@ -25,6 +25,8 @@ export function layout(root = "/") {
     scene: join(root, "run/ai-office-scene/scene.svg"), // optional read-only mount: the pre-rendered office scene
     claims: join(root, "claims"),                    // owner-claim service only: its own anonymous volume, removed with it
     claim: join(root, "claims/claim"),               // the one owner claim code file (owner claim issue), never printed
+    eventsConfig: join(root, "state/events.json"),   // optional MCP Events: tenant and synthetic callback hosts (events enable)
+    eventsKey: join(root, "secrets/events/key"),     // volume events-secret (compose.events-enabled.json): core and operator only
   });
 }
 

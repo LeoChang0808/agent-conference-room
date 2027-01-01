@@ -1,0 +1,25 @@
+{
+  "services": {
+    "core": {
+      "environment": {
+        "AI_OFFICE_EVENTS_ENABLED": "true"
+      },
+      "volumes": [
+        "events-secret:/secrets/events:ro"
+      ]
+    },
+    "mcp-gateway": {
+      "environment": {
+        "AI_OFFICE_EVENTS_ENABLED": "true"
+      }
+    },
+    "operator": {
+      "volumes": [
+        "events-secret:/secrets/events"
+      ]
+    }
+  },
+  "volumes": {
+    "events-secret": {}
+  }
+}

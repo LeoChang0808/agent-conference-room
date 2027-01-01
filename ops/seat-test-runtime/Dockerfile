@@ -10,15 +10,16 @@ COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
 FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS seat-test-runtime
-RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims \
- && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims \
- && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims
+RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims \
+ && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims \
+ && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
 COPY cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
 COPY cloudflare-room/schema/office-account-test-seat-board-postgres.sql cloudflare-room/schema/office-account-test-seat-board-postgres.sql
+COPY cloudflare-room/schema/office-mcp-events-postgres.sql cloudflare-room/schema/office-mcp-events-postgres.sql
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
 COPY cloudflare-room/src/account-login-admission.mjs cloudflare-room/src/account-login-admission.mjs
 COPY cloudflare-room/src/account-ui.mjs cloudflare-room/src/account-ui.mjs
@@ -41,6 +42,16 @@ COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth
 COPY cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-seat-gate-client.mjs
 COPY cloudflare-room/src/office-core-seat-gate.mjs cloudflare-room/src/office-core-seat-gate.mjs
 COPY cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/office-core-service-identity.mjs
+COPY cloudflare-room/src/office-mcp-events-core-client.mjs cloudflare-room/src/office-mcp-events-core-client.mjs
+COPY cloudflare-room/src/office-mcp-events-core.mjs cloudflare-room/src/office-mcp-events-core.mjs
+COPY cloudflare-room/src/office-mcp-events-delivery.mjs cloudflare-room/src/office-mcp-events-delivery.mjs
+COPY cloudflare-room/src/office-mcp-events-route.mjs cloudflare-room/src/office-mcp-events-route.mjs
+COPY cloudflare-room/src/office-mcp-events-runtime.mjs cloudflare-room/src/office-mcp-events-runtime.mjs
+COPY cloudflare-room/src/office-mcp-events-seat-authority.mjs cloudflare-room/src/office-mcp-events-seat-authority.mjs
+COPY cloudflare-room/src/office-mcp-events-source.mjs cloudflare-room/src/office-mcp-events-source.mjs
+COPY cloudflare-room/src/office-mcp-events-store-pg.mjs cloudflare-room/src/office-mcp-events-store-pg.mjs
+COPY cloudflare-room/src/office-mcp-events-synthetic-callback.mjs cloudflare-room/src/office-mcp-events-synthetic-callback.mjs
+COPY cloudflare-room/src/office-mcp-events.mjs cloudflare-room/src/office-mcp-events.mjs
 COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
 COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
 COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs
@@ -60,6 +71,7 @@ COPY office_motion.js office_motion.js
 COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
 COPY ops/seat-test-runtime/db-roles.mjs ops/seat-test-runtime/db-roles.mjs
+COPY ops/seat-test-runtime/events.mjs ops/seat-test-runtime/events.mjs
 COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
 COPY ops/seat-test-runtime/layout.mjs ops/seat-test-runtime/layout.mjs
 COPY ops/seat-test-runtime/link.mjs ops/seat-test-runtime/link.mjs

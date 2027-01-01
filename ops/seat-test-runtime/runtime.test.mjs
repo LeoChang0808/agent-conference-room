@@ -261,8 +261,8 @@ test("the Dockerfile copies and the dockerignore allows exactly the role import 
     "tests/portable-pg/package.json"].sort());
   const pinned = readFileSync(join(repo, "tests/portable-pg/Dockerfile"), "utf8");
   for (const image of dockerfile.match(/^FROM \S+/gm)) assert.ok(pinned.includes(image), image);
-  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \\\n/);
-  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims\n/);
+  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \\\n/);
+  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims\n/);
   assert.match(dockerfile, /^USER 999:999$/m);
 });
 
