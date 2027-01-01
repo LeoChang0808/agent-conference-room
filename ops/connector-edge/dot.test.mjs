@@ -2,6 +2,7 @@
 // ID, callback and tenant are made up for these tests; no client is registered and nothing is sent. The edge
 // listens on a Unix socket in a private temporary directory; the seat gate is an in-memory fake.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
@@ -9,9 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { openPairing } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { loadEdgeConfig, oauthSettings, startConnectorEdge } from "./edge.mjs";
 import { runEdgePairing } from "./pair.mjs";
+
+const run = promisify(execFile);
 
 const HOST = "office-test.example.invalid";
 const DOT_CLIENT = "aioffice-dot-fictional", CLAUDE_CLIENT = "aioffice-duet-test";
@@ -34,11 +38,12 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "ldotA1"));
   await chmod(root, 0o700);
   const dirs = {};
-  for (const name of ["s", "control", "key", "dotpair", "claudepair"]) { dirs[name] = join(root, name); await mkdir(dirs[name], { mode: 0o700 }); }
+  for (const name of ["s", "control", "key", "dotpair", "claudepair", "dotcode", "claudecode"]) { dirs[name] = join(root, name); await mkdir(dirs[name], { mode: 0o700 }); }
   const env = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: join(dirs.s, "edge.sock"),
     CONNECTOR_EDGE_CONTROL: dirs.control, CONNECTOR_EDGE_CORE_URL: "http://runtime:8788", CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "service.json"),
     CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: DOT_CLIENT, CONNECTOR_EDGE_DOT_REDIRECT_URI: DOT_REDIRECT,
-    CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"), CONNECTOR_EDGE_TENANT: "tenant-company-a",
+    CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"), CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.dotcode, "code.json"),
+    CONNECTOR_EDGE_TENANT: "tenant-company-a",
     CONNECTOR_EDGE_OFFICE_ID: "office-test-company-a", CONNECTOR_EDGE_ROOM_ID: "room-test-company-a" };
   const bearerFile = join(root, "bearer");
   await writeFile(bearerFile, BEARERS.dot + "\n", { mode: 0o600 });
@@ -63,7 +68,7 @@ test("Dot settings: off unless the flag is exactly true, every value exact, noth
   try {
     const config = loadEdgeConfig(env);
     assert.deepEqual(config.dot, { clientId: DOT_CLIENT, redirectUri: DOT_REDIRECT, pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING,
-      room: { tenant: "tenant-company-a", officeId: "office-test-company-a", roomId: "room-test-company-a" } });
+      codePath: env.CONNECTOR_EDGE_DOT_PAIRING_CODE, room: { tenant: "tenant-company-a", officeId: "office-test-company-a", roomId: "room-test-company-a" } });
     const { CONNECTOR_EDGE_DOT_OAUTH: _flag, ...withoutFlag } = env;
     assert.throws(() => loadEdgeConfig(withoutFlag), { reason: "dot_oauth" }, "Dot values without the flag are refused");
     const off = Object.fromEntries(Object.entries(withoutFlag).filter(([name]) => !/DOT_|TENANT|OFFICE_ID|ROOM_ID/.test(name)));
@@ -84,6 +89,16 @@ test("Dot settings: off unless the flag is exactly true, every value exact, noth
       [{ CONNECTOR_EDGE_DOT_PAIRING: join(dirs.key, "pairing.json") }, "pairing_dir_shared"],
       [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: DOT_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "p.json") }, "dot_client_shared"],
       [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.dotpair, "claude.json") }, "dot_pairing_shared"],
+      [{ CONNECTOR_EDGE_DOT_PAIRING_CODE: "code.json" }, "code_path"],
+      [{ CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.dotpair, "code.json") }, "code_path"],
+      [{ CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.s, "code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.key, "code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.control, "code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_DOT_PAIRING_CODE: join(dirs.claudepair, "code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_PAIRING_CODE: join(dirs.dotcode, "claude-code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_PAIRING_CODE: join(dirs.dotpair, "claude-code.json") }, "code_dir_shared"],
+      [{ CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT, CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_PAIRING_CODE: join(dirs.claudepair, "claude-code.json") }, "code_path"],
+      [{ CONNECTOR_EDGE_PAIRING_CODE: join(dirs.claudecode, "code.json") }, "duet_oauth"],
       [{ CONNECTOR_EDGE_DOT_SECRET: "x" }, "unknown:CONNECTOR_EDGE_DOT_SECRET"]]) {
       const changed = { ...env, ...change };
       for (const [name, value] of Object.entries(change)) if (value === undefined) delete changed[name];
@@ -116,6 +131,18 @@ test("start refuses a Dot pairing directory that is missing or shared with other
   }
 });
 
+test("start refuses when the edge itself can list a pairing code directory", async () => {
+  const { env, cleanup } = await fixture();
+  try {
+    const outcome = await startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate() })
+      .then(async running => { await running.close(); return "listened"; }, error => error.reason);
+    assert.equal(outcome, "code_dir_visible");
+    assert.equal(await stat(env.CONNECTOR_EDGE_SOCKET).catch(() => null), null, "nothing listened");
+  } finally {
+    await cleanup();
+  }
+});
+
 test("operator command writes the configured Dot pairing only, for the configured client", async () => {
   const { env, bearerFile, cleanup } = await fixture();
   try {
@@ -124,7 +151,10 @@ test("operator command writes the configured Dot pairing only, for the configure
     await runEdgePairing(args, { env, write: text => printed.push(text) });
     assert.equal(printed.length, 1);
     assert.match(printed[0], /Dot seat only/);
-    const code = /(aop_[A-Za-z0-9_-]{22})/.exec(printed[0])[1];
+    assert.ok(printed[0].includes(env.CONNECTOR_EDGE_DOT_PAIRING_CODE));
+    assert.doesNotMatch(printed[0], /aop_/, "the code is never printed");
+    assert.equal((await stat(env.CONNECTOR_EDGE_DOT_PAIRING_CODE)).mode & 0o777, 0o600);
+    const { code } = JSON.parse(await readFile(env.CONNECTOR_EDGE_DOT_PAIRING_CODE, "utf8"));
     const info = await stat(env.CONNECTOR_EDGE_DOT_PAIRING);
     assert.equal(info.mode & 0o777, 0o600);
     const record = JSON.parse(await readFile(env.CONNECTOR_EDGE_DOT_PAIRING, "utf8"));
@@ -132,14 +162,44 @@ test("operator command writes the configured Dot pairing only, for the configure
     assert.ok(!JSON.stringify(record).includes(BEARERS.dot));
     assert.equal(openPairing(record, code, { clientId: DOT_CLIENT, now: Date.now, seat: "dot" }).bearer, BEARERS.dot);
     await assert.rejects(runEdgePairing(args, { env, write: () => {} }), { code: "EEXIST" }, "never overwrites");
-    for (const extra of [["--client-id", "other-client-xx"], ["--out", "/tmp/elsewhere.json"]]) {
+    for (const extra of [["--client-id", "other-client-xx"], ["--out", "/tmp/elsewhere.json"], ["--code-out", "/tmp/elsewhere-code.json"]]) {
       await assert.rejects(runEdgePairing([...args, ...extra], { env, write: () => {} }), { reason: "fixed_by_settings" });
     }
     await assert.rejects(runEdgePairing(["claude", ...args.slice(1)], { env, write: () => {} }), { reason: "duet_oauth_off" });
     await assert.rejects(runEdgePairing(["grok", ...args.slice(1)], { env, write: () => {} }), { reason: "seat" });
     const { CONNECTOR_EDGE_DOT_OAUTH: _flag, CONNECTOR_EDGE_DOT_CLIENT_ID: _a, CONNECTOR_EDGE_DOT_REDIRECT_URI: _b, CONNECTOR_EDGE_DOT_PAIRING: _c,
-      CONNECTOR_EDGE_TENANT: _d, CONNECTOR_EDGE_OFFICE_ID: _e, CONNECTOR_EDGE_ROOM_ID: _f, ...off } = env;
+      CONNECTOR_EDGE_DOT_PAIRING_CODE: _h, CONNECTOR_EDGE_TENANT: _d, CONNECTOR_EDGE_OFFICE_ID: _e, CONNECTOR_EDGE_ROOM_ID: _f, ...off } = env;
     await assert.rejects(runEdgePairing(args, { env: off, write: () => {} }), { reason: "dot_oauth_off" });
+    const { CONNECTOR_EDGE_DOT_PAIRING_CODE: _g, ...noCode } = env;
+    await assert.rejects(runEdgePairing(args, { env: noCode, write: () => {} }), { reason: "code_path_missing" });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("pair.mjs as a separate process: the code goes only to the configured file, never to stdout or stderr", async () => {
+  const { env, dirs, bearerFile, cleanup } = await fixture();
+  try {
+    const claudeBearer = join(dirs.claudepair, "..", "claude-bearer");
+    await writeFile(claudeBearer, BEARERS.claude + "\n", { mode: 0o600 });
+    const full = { ...env, CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT,
+      CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_PAIRING_CODE: join(dirs.claudecode, "code.json") };
+    const script = fileURLToPath(new URL("./pair.mjs", import.meta.url));
+    for (const [seat, file, codePath] of [["dot", bearerFile, full.CONNECTOR_EDGE_DOT_PAIRING_CODE], ["claude", claudeBearer, full.CONNECTOR_EDGE_PAIRING_CODE]]) {
+      const { stdout, stderr } = await run(process.execPath, [script, seat, "--bearer-file", file, "--bearer-expires-at", "2031-01-01T00:00:00Z"],
+        { env: { PATH: process.env.PATH, ...full } });
+      const { code } = JSON.parse(await readFile(codePath, "utf8"));
+      assert.match(code, /^aop_[A-Za-z0-9_-]{22}$/);
+      assert.equal(stderr, "");
+      assert.ok(!stdout.includes(code) && !/aop_/.test(stdout), seat);
+      assert.ok(stdout.startsWith(`Pairing code written to ${codePath} (`) && /until \d{4}-\d{2}-\d{2}T/.test(stdout), stdout);
+      assert.equal((await stat(codePath)).mode & 0o777, 0o600);
+    }
+    const refused = await run(process.execPath, [script, "dot", "--bearer-file", bearerFile, "--bearer-expires-at", "2031-01-01T00:00:00Z"],
+      { env: { PATH: process.env.PATH, ...full } }).then(() => null, error => error);
+    assert.equal(refused.code, 1);
+    assert.equal(refused.stdout, "");
+    assert.equal(refused.stderr, "Refused: EEXIST\n");
   } finally {
     await cleanup();
   }
@@ -152,13 +212,17 @@ test("end to end over the socket: Dot consent and token with the configured clie
     const claudeBearer = join(dirs.claudepair, "..", "claude-bearer");
     await writeFile(claudeBearer, BEARERS.claude + "\n", { mode: 0o600 });
     const full = { ...env, CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: CLAUDE_CLIENT,
-      CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json") };
+      CONNECTOR_EDGE_PAIRING: join(dirs.claudepair, "pairing.json"), CONNECTOR_EDGE_PAIRING_CODE: join(dirs.claudecode, "code.json") };
     const codes = {};
     for (const [seat, file] of [["dot", bearerFile], ["claude", claudeBearer]]) {
       const printed = [];
       await runEdgePairing([seat, "--bearer-file", file, "--bearer-expires-at", "2031-01-01T00:00:00Z"], { env: full, write: t => printed.push(t) });
-      codes[seat] = /(aop_[A-Za-z0-9_-]{22})/.exec(printed[0])[1];
+      assert.doesNotMatch(printed[0], /aop_/);
+      codes[seat] = JSON.parse(await readFile(seat === "dot" ? full.CONNECTOR_EDGE_DOT_PAIRING_CODE : full.CONNECTOR_EDGE_PAIRING_CODE, "utf8")).code;
     }
+    // The operator keeps the code directories to themselves; the edge must not be able to list them.
+    await rm(dirs.dotcode, { recursive: true });
+    await rm(dirs.claudecode, { recursive: true });
     await writeFile(join(dirs.control, "run"), "");
     running = await startConnectorEdge(loadEdgeConfig(full), { gate: fakeGate() });
     const socket = env.CONNECTOR_EDGE_SOCKET;

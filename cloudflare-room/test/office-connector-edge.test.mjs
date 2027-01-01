@@ -609,26 +609,36 @@ test("the edge over a file store: one winner among concurrent consents", async (
   }
 });
 
-test("operator pairing command writes one private record into a private directory and shows the code once", async () => {
+test("operator pairing command writes one private record and the code only to a separate private code file", async () => {
   const root = await mkdtemp(join(tmpdir(), "edgecliB2"));
   try {
     await chmod(root, 0o700);
-    const bearerFile = join(root, "bearer"), out = join(root, "pairing.json");
+    const codes = join(root, "codes");
+    await mkdir(codes, { mode: 0o700 });
+    await chmod(codes, 0o700);
+    const bearerFile = join(root, "bearer"), out = join(root, "pairing.json"), codeOut = join(codes, "code.json");
     await writeFile(bearerFile, BEARERS.claude + "\n", { mode: 0o600 });
     const printed = [];
     const args = ["seal", "--client-id", CLIENT, "--bearer-file", bearerFile, "--bearer-expires-at", "2030-01-01T02:00:00Z",
-      "--out", out, "--ttl-minutes", "10"];
+      "--out", out, "--code-out", codeOut, "--ttl-minutes", "10"];
     const result = await runPairingCli(args, { now: () => NOW, write: text => printed.push(text) });
     assert.equal(printed.length, 1);
-    const code = /(aop_[A-Za-z0-9_-]{22})/.exec(printed[0])[1];
+    assert.doesNotMatch(printed[0], /aop_/, "the code is never printed");
+    assert.ok(printed[0].includes(codeOut) && printed[0].includes("Claude seat only"));
+    assert.equal(result.codePath, codeOut);
+    assert.equal((await stat(codeOut)).mode & 0o777, 0o600);
+    const { code, seat } = JSON.parse(await readFile(codeOut, "utf8"));
+    assert.equal(seat, "claude");
+    assert.match(code, /^aop_[A-Za-z0-9_-]{22}$/);
     assert.equal((await stat(out)).mode & 0o777, 0o600);
     const record = JSON.parse(await readFile(out, "utf8"));
     assert.equal(record.id, result.id);
     assert.ok(!JSON.stringify(record).includes(BEARERS.claude));
+    assert.ok(!JSON.stringify(record).includes(code), "the record never holds the code");
     assert.equal(openPairing(record, code, { clientId: CLIENT, now: () => NOW }).bearer, BEARERS.claude);
     const quiet = { now: () => NOW, write: () => {} };
-    await assert.rejects(runPairingCli(args, quiet), { code: "EEXIST" });
-    const second = args.map(a => a === out ? join(root, "second.json") : a);
+    await assert.rejects(runPairingCli(args.map(a => a === codeOut ? join(codes, "other.json") : a), quiet), { code: "EEXIST" });
+    const second = args.map(a => a === out ? join(root, "second.json") : a === codeOut ? join(codes, "second.json") : a);
     for (const mode of [0o640, 0o400, 0o700]) {
       await chmod(bearerFile, mode);
       await assert.rejects(runPairingCli(second, quiet), /E_BEARER_FILE/, mode.toString(8));
@@ -641,9 +651,13 @@ test("operator pairing command writes one private record into a private director
     const open = join(root, "open");
     await mkdir(open, { mode: 0o755 });
     await chmod(open, 0o755);
-    await assert.rejects(runPairingCli(args.map(a => a === out ? join(open, "p.json") : a), quiet), /E_OUT_DIR/);
-    for (const bad of [["seal"], [...args, "--extra", "1"], ["issue", ...args.slice(1)], [...args, "--seat", "claude"],
-      args.map(a => a === "10" ? "16" : a), args.map(a => a === bearerFile ? "bearer" : a)]) {
+    await assert.rejects(runPairingCli(second.map(a => a === join(root, "second.json") ? join(open, "p.json") : a), quiet), /E_OUT_DIR/);
+    await assert.rejects(runPairingCli(second.map(a => a === join(codes, "second.json") ? join(open, "c.json") : a), quiet), /E_CODE_DIR/);
+    for (const bad of [["seal"], [...second, "--extra", "1"], ["issue", ...second.slice(1)], [...second, "--seat", "claude"],
+      second.map(a => a === "10" ? "16" : a), second.map(a => a === bearerFile ? "bearer" : a),
+      second.filter((a, i) => a !== "--code-out" && second[i - 1] !== "--code-out"),
+      second.map(a => a === join(codes, "second.json") ? "code.json" : a),
+      second.map(a => a === join(codes, "second.json") ? join(root, "code.json") : a)]) {
       await assert.rejects(runPairingCli(bad, quiet), /E_USAGE/, JSON.stringify(bad));
     }
   } finally {

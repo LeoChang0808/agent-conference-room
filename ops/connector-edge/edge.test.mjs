@@ -79,7 +79,7 @@ test("configuration: off unless exactly true, no TCP option, every path absolute
     }
     const oauth = loadEdgeConfig({ ...env, CONNECTOR_EDGE_DUET_OAUTH: "true", CONNECTOR_EDGE_CLIENT_ID: "aioffice-duet-test",
       CONNECTOR_EDGE_PAIRING: "/run/connector-edge-pairing/pairing.json" });
-    assert.deepEqual(oauth.oauth, { clientId: "aioffice-duet-test", pairingPath: "/run/connector-edge-pairing/pairing.json" });
+    assert.deepEqual(oauth.oauth, { clientId: "aioffice-duet-test", pairingPath: "/run/connector-edge-pairing/pairing.json", codePath: null });
     const printed = [];
     assert.equal(await main({}, { out: text => printed.push(text) }), null);
     assert.deepEqual(printed, ["connector_edge_disabled\n"], "disabled means no listener at all");

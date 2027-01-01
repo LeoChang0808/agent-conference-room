@@ -22,6 +22,9 @@
 //   CONNECTOR_EDGE_DOT_CLIENT_ID     its pre-registered client ID (not the Claude one)
 //   CONNECTOR_EDGE_DOT_REDIRECT_URI  the exact callback from that client's registration (https, on chatgpt.com or openai.com)
 //   CONNECTOR_EDGE_DOT_PAIRING       absolute pairing file path in a directory of its own (not Claude's, not any other edge directory)
+//   CONNECTOR_EDGE_PAIRING_CODE, CONNECTOR_EDGE_DOT_PAIRING_CODE
+//                              operator-only: where pair.mjs writes each pairing code (a directory of its own, never the
+//                              pairing, socket, control or key directory); the edge itself never reads them
 //   CONNECTOR_EDGE_TENANT, CONNECTOR_EDGE_OFFICE_ID, CONNECTOR_EDGE_ROOM_ID
 //                              the Test room this edge's gateway serves (server-selected); the Dot client is bound to it
 import { randomBytes } from "node:crypto";
@@ -50,9 +53,10 @@ const CLIENT_ID = /^[A-Za-z0-9._-]{8,64}$/;
 const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTOR_EDGE_SOCKET", "CONNECTOR_EDGE_CONTROL",
   "CONNECTOR_EDGE_CORE_URL", "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
-  "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID"];
+  "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
+  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
 const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
-  "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID"];
+  "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
 const absolute = value => typeof value === "string" && isAbsolute(value) && resolve(value) === value && !value.includes("\0");
 const usage = reason => Object.assign(new TypeError("E_EDGE_CONFIG"), { code: "E_EDGE_CONFIG", reason });
@@ -78,12 +82,11 @@ export function loadEdgeConfig(env) {
   if (core.protocol !== "http:" || core.pathname !== "/" || core.search || core.hash || core.username ||
     env.CONNECTOR_EDGE_CORE_URL.endsWith("/")) throw usage("core_url");
   const { oauth, dot } = oauthSettings(env);
-  // Each pairing store is dedicated: not in the socket, control or key directory.
+  // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
+  const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
   for (const settings of [oauth, dot].filter(Boolean)) {
-    const dir = dirname(settings.pairingPath);
-    if ([dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)].includes(dir)) {
-      throw usage("pairing_dir_shared");
-    }
+    if (edgeDirs.includes(dirname(settings.pairingPath))) throw usage("pairing_dir_shared");
+    if (settings.codePath && edgeDirs.includes(dirname(settings.codePath))) throw usage("code_dir_shared");
   }
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreUrl: env.CONNECTOR_EDGE_CORE_URL, serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
@@ -101,8 +104,10 @@ export function oauthSettings(env) {
   if (env.CONNECTOR_EDGE_DUET_OAUTH !== undefined) {
     if (env.CONNECTOR_EDGE_DUET_OAUTH !== "true") throw usage("duet_oauth");
     if (!CLIENT_ID.test(env.CONNECTOR_EDGE_CLIENT_ID ?? "") || !absolute(env.CONNECTOR_EDGE_PAIRING)) throw usage("duet_oauth");
-    oauth = Object.freeze({ clientId: env.CONNECTOR_EDGE_CLIENT_ID, pairingPath: env.CONNECTOR_EDGE_PAIRING });
-  } else if (env.CONNECTOR_EDGE_CLIENT_ID !== undefined || env.CONNECTOR_EDGE_PAIRING !== undefined) {
+    oauth = Object.freeze({ clientId: env.CONNECTOR_EDGE_CLIENT_ID, pairingPath: env.CONNECTOR_EDGE_PAIRING,
+      codePath: codePathOf(env.CONNECTOR_EDGE_PAIRING_CODE, env.CONNECTOR_EDGE_PAIRING) });
+  } else if (env.CONNECTOR_EDGE_CLIENT_ID !== undefined || env.CONNECTOR_EDGE_PAIRING !== undefined ||
+    env.CONNECTOR_EDGE_PAIRING_CODE !== undefined) {
     throw usage("duet_oauth");
   }
   if (env.CONNECTOR_EDGE_DOT_OAUTH !== undefined) {
@@ -116,12 +121,24 @@ export function oauthSettings(env) {
       if (oauth.clientId === env.CONNECTOR_EDGE_DOT_CLIENT_ID) throw usage("dot_client_shared");
       if (dirname(oauth.pairingPath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_pairing_shared");
     }
+    const codePath = codePathOf(env.CONNECTOR_EDGE_DOT_PAIRING_CODE, env.CONNECTOR_EDGE_DOT_PAIRING);
+    if (oauth && codePath && [oauth.pairingPath, oauth.codePath].filter(Boolean).some(path => dirname(path) === dirname(codePath))) {
+      throw usage("code_dir_shared");
+    }
+    if (oauth?.codePath && dirname(oauth.codePath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("code_dir_shared");
     dot = Object.freeze({ clientId: env.CONNECTOR_EDGE_DOT_CLIENT_ID, redirectUri: env.CONNECTOR_EDGE_DOT_REDIRECT_URI,
-      pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING, room: Object.freeze(room) });
+      pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING, codePath, room: Object.freeze(room) });
   } else if (DOT_NAMES.some(name => env[name] !== undefined)) {
     throw usage("dot_oauth");
   }
   return { oauth, dot };
+}
+
+/** The operator-only code file path: absolute, in a directory other than the pairing file's; absent is allowed here. */
+function codePathOf(value, pairingPath) {
+  if (value === undefined) return null;
+  if (!absolute(value) || dirname(value) === dirname(pairingPath)) throw usage("code_path");
+  return value;
 }
 
 function openAiCallback(value) {
@@ -205,6 +222,11 @@ export async function startConnectorEdge(config, { gate, now = Date.now, log = (
   }
   // Each pairing directory must exist, be ours and be owner-only before anything listens.
   for (const settings of [config.oauth, config.dot].filter(Boolean)) await ownerOnlyDirectory(dirname(settings.pairingPath), "pairing_dir");
+  // A pairing code directory is the operator's: if the edge itself can list it, the edge could read a code beside the
+  // record it opens, so nothing listens. (Do not mount it into the edge; run the edge as another user.)
+  for (const settings of [config.oauth, config.dot].filter(Boolean)) {
+    if (settings.codePath && await fs.readdir(dirname(settings.codePath)).then(() => true, () => false)) throw usage("code_dir_visible");
+  }
   const killSwitch = controlKillSwitch(config.controlDir);
   const seatGate = gate ?? createCoreSeatGateClient({ enabled: true, baseUrl: config.coreUrl,
     identity: await readServiceIdentity(config.serviceKeyPath), limits: EDGE_CLIENT_LIMITS, now, random: size => randomBytes(size) });

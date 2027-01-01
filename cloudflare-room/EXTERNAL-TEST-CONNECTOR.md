@@ -91,8 +91,8 @@ consent 頁：CSP `default-src 'none'; form-action 'self' https://claude.ai; fra
 階段 2，Claude Duet：
 1. 選一個 client ID（例如 `aioffice-duet-test`），在 edge 設定 `oauth: { enabled: true, clientId, pairings: createFilePairingStore("<path>"), inspect: coreGateClient.inspect, limits }` 並給 `sleep`；tunnel 換成階段 2 規則和 WAF 規則。**前提：seat gate 的 inspect 要回 `expiresAt`（見第 8 節），否則 edge 一律拒絕、不發 token。**
 2. operator `issue` Claude 席位，把 bearer 寫進 0600 檔，然後：
-   `node src/office-connector-pairing-cli.mjs seal --seat claude --client-id <ID> --bearer-file <bearer 檔> --bearer-expires-at <issue 回傳的到期時間 ISO> --out <pairing 檔> --ttl-minutes 10`
-   bearer 檔必須是 operator 自己擁有、恰好 0600、只有一個 link、不是符號連結的一般檔；`--out` 所在目錄必須是 operator 擁有且只有 owner 能進（沒有 group/other 權限）。指令絕不覆寫，終端機印一次配對碼。pairing 檔與目錄也必須由 edge 行程的使用者擁有（同樣的 0600／owner-only 規則），edge 用過就移除它。bearer 檔由 operator 自己刪。指令本身無法判斷 bearer 屬於哪個席位，由 edge 問 gate。
+   `node src/office-connector-pairing-cli.mjs seal --client-id <ID> --bearer-file <bearer 檔> --bearer-expires-at <issue 回傳的到期時間 ISO> --out <pairing 檔> --code-out <配對碼檔> --ttl-minutes 10`
+   bearer 檔必須是 operator 自己擁有、恰好 0600、只有一個 link、不是符號連結的一般檔；`--out` 所在目錄必須是 operator 擁有且只有 owner 能進（沒有 group/other 權限）。指令絕不覆寫。配對碼只寫進 `--code-out`：一個新建的 0600 檔（O_EXCL、不跟隨符號連結、寫完 fsync 檔案與目錄），所在目錄必須與 `--out` 的目錄不同，同樣是 operator 擁有且只有 owner 能進；已存在的檔或不安全的目錄一律拒絕。配對碼絕不出現在 stdout、stderr 或 log，終端機只顯示配對碼檔的路徑與到期時間。若 pairing 檔寫入失敗，配對碼檔會被刪掉。配對碼檔不可掛進 edge（edge 若能列出該目錄就拒絕啟動），用完由 operator 自己刪。pairing 檔與目錄也必須由 edge 行程的使用者擁有（同樣的 0600／owner-only 規則），edge 用過就移除它。bearer 檔由 operator 自己刪。指令本身無法判斷 bearer 屬於哪個席位，由 edge 問 gate。
 3. Leo 在 Claude 的 Customize > Connectors > Add custom connector：URL `https://<HOST>/mcp`、Sign in now、Use your own OAuth client、輸入 client ID、secret 留空。按 Connect，在 consent 頁輸入配對碼。
 4. 由 Dot 建一個 Test 任務指派給 Claude，從 Duet 叫它處理。
 
@@ -167,7 +167,7 @@ createConnectorEdge({ ..., room: { tenant, officeId, roomId },             // �
 - **席位、租戶、房間固定在 server 設定。** `dotOauth.room` 必須等於 edge 的 `room`，否則建構失敗。請求裡帶的 `seat`、`tenant`、`room` 參數一律忽略；client ID 決定一切，別的租戶的 client ID 就是未知的 client（400，不轉址）。
 - **不共用 Claude 的任何東西。** client ID、pairing store（同一個物件或同一個檔案路徑都拒絕）、封裝記錄（AAD 綁 seat：Claude 的記錄打不開 Dot 的，反之亦然）、authorization code（code 綁定發出它的 client，用另一個 client 的 ID 換就 `invalid_grant`，而且在問 gate 之前就拒絕）。兩個 client 同時設定時 limits 必須相同。
 - **可信的 seat 檢查：** 發 code 前與換 token 時，core gate 的 `inspect` 必須回 `seat === "dot"`、恰好四個 scope、`expiresAt` 至少 60 秒後（P1 b70b790 的欄位）。Claude、Grok、operator 的 bearer、撤銷、快到期都拒絕，配對照樣作廢。
-- **操作：** `node src/office-dot-pairing-cli.mjs seal --client-id <ID> --bearer-file <Dot bearer 檔> --bearer-expires-at <ISO> --out <私有目錄>/dot-pairing.json`，規則與 Claude 的指令相同，只是記錄封給 seat dot。
+- **操作：** `node src/office-dot-pairing-cli.mjs seal --client-id <ID> --bearer-file <Dot bearer 檔> --bearer-expires-at <ISO> --out <私有目錄>/dot-pairing.json --code-out <另一個私有目錄>/dot-code.json`，規則與 Claude 的指令相同（配對碼只寫進檔案），只是記錄封給 seat dot。
 - **Claude 行為不變：** `test/office-connector-edge-claude-golden.test.mjs` 用固定的 Claude-only 腳本，比對所有回應與日誌的 SHA-256，數值是在 5c2578e（改動之前）錄下的；原有 24 個 Claude 測試一字未改照樣通過。
 
 未做：`ops/connector-edge/edge.mjs` 的 Dot 環境變數接線；ChatGPT 端是否用 public client（`token_endpoint_auth_methods_supported: ["none"]`）或一定要 client secret、是否送 `resource`、scope 格式，都未驗證；Secure MCP Tunnel 下瀏覽器授權頁怎麼走（設計文件的選項 A）也未定。
