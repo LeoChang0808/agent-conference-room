@@ -18,8 +18,8 @@ import { openSyntheticTaskRecord } from "../src/office-room-storage-port.mjs";
 import { createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
 import { createPgTaskRequestDecisionReader, createTaskRequestTriage, migrateTaskRequestTriage } from "../src/office-room-task-request-triage.mjs";
 import { createPgRoomMeetingThreads, migrateMeetingRequests } from "../src/office-room-meeting-thread-pg.mjs";
-import { dispatchPlanFor, dispatchTasksOf } from "../src/office-room-meeting-dispatch.mjs";
-import { createPgMeetingDispatch } from "../src/office-room-meeting-dispatch-pg.mjs";
+import { createMeetingDispatch, dispatchPlanFor, dispatchTasksOf } from "../src/office-room-meeting-dispatch.mjs";
+import { createPgMeetingDispatch, pgMeetingDispatchRoom } from "../src/office-room-meeting-dispatch-pg.mjs";
 
 const hash = data => createHash("sha256").update(data).digest("hex");
 const code = promise => promise.then(() => "ok", error => error.code);
@@ -71,6 +71,13 @@ test("N7-C4 meeting dispatch on the real gate, proof and N3 function in one Post
   const dispatcher = createPgMeetingDispatch({ pool, ...ROOM, now, gate, enabled: true, faults: { afterTask: ordinal => fault?.(ordinal) } });
   const lifecycle = createSeatCredentialTaskGate({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...ROOM, now, ...gate,
     enabled: true, profile: "test-seat", meetingTasks: true });
+  // The strict lifecycle gate (C5): meetingOnlyCreation, as the meeting-mode runtime would run it.
+  const strict = createSeatCredentialTaskGate({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...ROOM, now, ...gate,
+    enabled: true, profile: "test-seat", meetingTasks: true, meetingOnlyCreation: true });
+  const legacy = createSeatCredentialTaskGate({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...ROOM, now, ...gate,
+    enabled: true, profile: "test-seat" });
+  const ordinary = (taskId, title = "Ordinary") => ({ schema: "ai-office.write.v1", synthetic: true, taskId, attempt: 1, eventId: "create",
+    expectedVersion: 0, type: "task.created", payload: { title, assignee: "claude", acceptance, dependsOn: [] } });
   let n = 0;
   const ask = async () => {
     const made = await owner.submit({ tokenHash: hashOf("owner-c4"), csrfHash: hash("csrf-owner-c4"),
@@ -201,5 +208,60 @@ test("N7-C4 meeting dispatch on the real gate, proof and N3 function in one Post
     const again = await dispatcher.dispatch(bearer.dot, { requestId: main.id, tasks: planned(main.id) });
     assert.deepEqual([again.replayed, again.tasks], [true, main.result.tasks], "history answers; nothing new is written");
     assert.deepEqual(await snapshot(), before);
+  });
+
+  // C5: the strict gate (meetingOnlyCreation) and the original live room transaction handle.
+  await t.test("C5 strict: no fresh ordinary task.created with any ID; a historical ordinary creation still replays exactly", async () => {
+    const historical = ordinary("c5-historical", "Made before meeting mode");
+    const made = await legacy.write(bearer.dot, historical);
+    const before = await snapshot();
+    for (const id of ["c5-any-id", "anything-else.1", taskIdOf(main.id, 9), "tr-not-a-request"]) {
+      assert.equal(await code(strict.write(bearer.dot, ordinary(id))), "E_MEETING_ONLY_CREATION", id);
+    }
+    assert.equal(await code(strict.write(bearer.claude, ordinary("c5-by-claude"))), "E_FORBIDDEN", "a lead never creates");
+    const replay = await strict.write(bearer.dot, historical);
+    assert.deepEqual([replay.task.taskId, replay.event.seq], [made.task.taskId, made.event.seq], "exact replay unchanged");
+    assert.equal(await code(strict.write(bearer.dot, ordinary("c5-historical", "Changed"))), "E_IDEMPOTENCY_MISMATCH");
+    const after = await snapshot();
+    assert.deepEqual([after[0], after[1], after[4]], [before[0], before[1], before[4]], "no task, event or decision added");
+    assert.equal(await rawTask("c5-any-id"), undefined);
+  });
+
+  await t.test("C5 strict: the meeting dispatch creates through the gate with the strict flag on", async () => {
+    const id = await decided();
+    const result = await dispatcher.dispatch(bearer.dot, { requestId: id, tasks: planned(id) });
+    assert.equal(result.tasks.length, 3);
+    assert.equal((await strict.readTask(bearer.dot, { taskId: taskIdOf(id, 3) })).meeting.delegate, "codex");
+  });
+
+  await t.test("C5 handle: a copied or wrapped room transaction is refused, and the whole dispatch rolls back", async () => {
+    const base = pgMeetingDispatchRoom({ pool, ...ROOM, now, gate });
+    const withHandle = handleFor => createMeetingDispatch({ ...ROOM, enabled: true,
+      runInRoom: work => base(tx => work({ ...tx, createMeetingTask: (b, input, handle) => tx.createMeetingTask(b, input, handleFor(handle, input.ordinal)) })) });
+    const copies = [["spread copy", handle => ({ ...handle })], ["wrapper", handle => ({ get: handle.get, put: handle.put })],
+      ["proxy", handle => new Proxy(handle, {})], ["frozen copy", handle => Object.freeze({ ...handle })]];
+    for (const [name, copy] of copies) {
+      const id = await decided();
+      const before = await snapshot();
+      assert.equal(await code(withHandle(copy).dispatch(bearer.dot, { requestId: id, tasks: planned(id) })), "E_FORBIDDEN", name);
+      assert.deepEqual(await snapshot(), before, name);
+      assert.equal(await pending(id), "pending", name);
+    }
+    // The original handle for task 1, a copy for task 2: task 1's write is rolled back with the decision row.
+    const id = await decided();
+    const before = await snapshot();
+    assert.equal(await code(withHandle((handle, ordinal) => ordinal === 1 ? handle : { ...handle })
+      .dispatch(bearer.dot, { requestId: id, tasks: planned(id) })), "E_FORBIDDEN");
+    assert.deepEqual(await snapshot(), before, "nothing of task 1 survives");
+    assert.equal(await rawTask(taskIdOf(id, 1)), undefined);
+    // A handle kept after its transaction ended is no longer live.
+    let escaped;
+    await base(async tx => { escaped = tx.roomTx; return null; }).catch(() => {});
+    const late = createMeetingDispatch({ ...ROOM, enabled: true,
+      runInRoom: work => base(tx => work({ ...tx, createMeetingTask: (b, input) => tx.createMeetingTask(b, input, escaped) })) });
+    assert.equal(await code(late.dispatch(bearer.dot, { requestId: id, tasks: planned(id) })), "E_FORBIDDEN", "an ended handle");
+    assert.deepEqual(await snapshot(), before);
+    // The untouched adapter still dispatches the same request exactly once.
+    assert.equal((await dispatcher.dispatch(bearer.dot, { requestId: id, tasks: planned(id) })).replayed, false);
   });
 });

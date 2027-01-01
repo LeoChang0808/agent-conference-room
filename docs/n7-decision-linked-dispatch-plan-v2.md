@@ -145,3 +145,12 @@ reviewed decide function on the same connection. The original port transaction h
 `createMeetingTask` unchanged (no copy or wrapper), so the gate's planned `meetingOnlyCreation` handle check can apply.
 The dispatcher now takes `createMeetingTask` from the transaction (the gate is built per transaction), not from its
 constructor. No new grant: core needs only its existing EXECUTE on N3's decide function.
+
+## C5: strict gate (current)
+
+On `80035a1` the dispatch gate also sets `meetingOnlyCreation: true`, so nothing in its transaction can take an
+ordinary `task.created`; only the internal meeting creation passes. The joined room builder is exported as
+`pgMeetingDispatchRoom` for the adapter and its tests only. Tests on the same real PostgreSQL fixture show: the strict
+lifecycle gate refuses every fresh ordinary creation, whatever the ID; a historical ordinary creation still replays
+exactly; a copied, wrapped, proxied or ended room transaction handle is refused by the gate, and the whole dispatch
+(decision row and any earlier task) rolls back.
