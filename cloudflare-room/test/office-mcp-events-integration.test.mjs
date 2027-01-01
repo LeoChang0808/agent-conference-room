@@ -16,7 +16,7 @@ import { mockTransport, signatureValid } from "./contracts/mcp-events-delivery-c
 import { ROOM, setup } from "./contracts/room-seat-authority-cases.mjs";
 import {
   BASE, DAY, GATEWAY_LIMITS, HOST, LATEST, TENANT, claudeReports, deliveriesOf, driver, eventPosts, mcpRequest, rpc, seats, secret, session,
-  sleep, subscribeParams, world,
+  sleep, subscribeParams, world, write,
 } from "./contracts/mcp-events-integration-world.mjs";
 
 test("a committed report reaches Dot's callback signed, once, and Dot still pulls it itself", async () => {
@@ -236,6 +236,63 @@ test("only committed reports emit, and a cursor that no longer matches the inbox
     await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" });
     assert.equal((await w.eventsBackend.transaction(tx => tx.list("evt:", 10))).length, 1, "nothing was emitted from the replaced item");
   } finally { await w.room.cleanup(); }
+});
+
+test("a rework attempt that reuses its event id is its own completion, once each; earlier identities stay", async () => {
+  const w = await world();
+  try {
+    const bearer = await seats(w.room);
+    await claudeReports(w.room, bearer, "t1");
+    // An event emitted the old way (no attempt) keeps its identity: the attempt-1 sweep finds it as a duplicate.
+    const legacy = await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3" });
+    assert.equal(legacy.emitted, true);
+    const first = await w.runtime.source.sweep();
+    assert.deepEqual([first.emitted, first.duplicate], [0, 1]);
+    // Dot asks for rework; attempt 2 reports again with the same event id "r3".
+    const again = (taskId, type, version, eventId, payload) => ({ ...write(taskId, type, version, eventId, payload), attempt: 2 });
+    await w.room.gate.write(bearer.dot, write("t1", "task.needs_work", 4, "n4", { reason: "Synthetic rework", reportEventId: "r3" }));
+    await w.room.gate.write(bearer.claude, again("t1", "task.acknowledged", 5, "a1", {}));
+    await w.room.gate.write(bearer.claude, again("t1", "task.started", 6, "a2", {}));
+    await w.room.gate.write(bearer.claude, again("t1", "task.reported", 7, "r3",
+      { checklist: [{ criterionId: "ok", selfReported: "pass", inlineEvidence: "rows" }], limitations: [] }));
+    const second = await w.runtime.source.sweep();
+    assert.equal(second.emitted, 1, "attempt 2 is not suppressed by attempt 1's event");
+    const events = (await w.eventsBackend.transaction(tx => tx.list("evt:", 10))).map(row => row.value);
+    assert.equal(events.length, 2);
+    assert.equal(new Set(events.map(event => event.eventId)).size, 2);
+    assert.ok(events.every(event => event.data.taskId === "t1" && event.data.officeEventId === "r3" &&
+      Object.keys(event.data).length === 2), "the payload is unchanged: no attempt, no new field");
+    // Replays: the exact attempts emit nothing new, by the emitter or by a restarted runtime's sweep from the start.
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 1 })).eventId, legacy.eventId);
+    assert.equal((await w.runtime.emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 })).duplicate, true);
+    await w.eventsBackend.transaction(async tx => { for (const row of await tx.list("swp:", 10)) await tx.delete(row.key); });
+    const restarted = w.runtimeOf();
+    const replay = await restarted.source.sweep();
+    assert.deepEqual([replay.emitted, replay.duplicate], [0, 2]);
+    assert.equal((await w.eventsBackend.transaction(tx => tx.list("evt:", 10))).length, 2);
+    // The exact-attempt check: only that attempt's record, nothing beyond the task's attempts or the checked bound.
+    const check = restarted.emitter;
+    // A forged record for an attempt the task hasn't reached never counts.
+    await w.room.openStore({ ...ROOM, enabled: true }).transaction(async tx => {
+      const stored = await tx.get("idem:t1:2:r3");
+      await tx.put("idem:t1:3:r3", { ...stored, result: { ...stored.result, event: { ...stored.result.event, attempt: 3 } } });
+    });
+    for (const attempt of [3, 33, 0, 1.5, "2"]) {
+      assert.equal((await check.emit({ taskId: "t1", officeEventId: "r3", attempt })).emitted, false, String(attempt));
+    }
+  } finally { await w.room.cleanup(); }
+});
+
+test("with an exact attempt the emitter needs the check's firstAttempt answer", async () => {
+  const { createCompletionEmitter } = await import("../src/office-mcp-events-delivery.mjs");
+  const { createMemoryEventsBackend } = await import("../src/office-mcp-events-store.mjs");
+  const committedAt = "2027-01-01T00:00:00.000Z";
+  for (const [answer, emitted] of [[{ committedAt }, false], [{ committedAt, firstAttempt: "yes" }, false],
+    [{ committedAt, firstAttempt: true }, true], [{ committedAt, firstAttempt: false }, true]]) {
+    const emitter = createCompletionEmitter({ enabled: true, killSwitch: () => false, backend: createMemoryEventsBackend(), tenant: TENANT, ...ROOM,
+      now: () => 1, confirmCommitted: async () => answer });
+    assert.equal((await emitter.emit({ taskId: "t1", officeEventId: "r3", attempt: 2 })).emitted, emitted, JSON.stringify(answer));
+  }
 });
 
 test("the route builds the principal from the server binding only", async () => {

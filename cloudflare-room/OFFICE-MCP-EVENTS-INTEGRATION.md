@@ -21,7 +21,7 @@ createOfficeMcpEventsRuntime({ ..., transport, resolve, sealingKey, eventsBacken
 ## post-commit 與重啟
 
 - Lead 的 `task.reported` 和 Dot 的 inbox 記錄在同一個 Office 交易裡 commit。`createCompletionSource` 從事件 backend 裡的游標（`swp:`，記位置與那個位置上的確切項目：seq、taskId、attempt、eventId）往後讀 Dot 的 inbox，只對 `task.reported` 呼叫 G2 emitter；emitter 再用 `createCommittedReportCheck`（讀 `task:` 與 `idem:` 記錄）確認確實已 commit，並取得該事件存的 `committedAt` 當作 MCP 事件的 `timestamp`。
-- 同一份報告不論由 post-commit kick、定時 sweep 或重啟後的 sweep 處理，都只會有一個 eventId（emitter 以來源去重）。Office commit 後、emit 前當機，只會延到下一次 sweep。游標只越過已處理的位置；游標指的位置不再是完全相同的項目（還原，即使重用了同一個 seq），或游標格式不對，就 fail closed，不 emit。
+- 同一份報告不論由 post-commit kick、定時 sweep 或重啟後的 sweep 處理，都只會有一個 eventId（emitter 以來源去重）。**QA 修正（attempt）：** sweep 把 inbox 項目的確切 attempt 一起交給 emitter；`createCommittedReportCheck` 只看那個 attempt 的 idempotency 記錄，並回答較低的 attempt 是否已用同一個 event id 報告過。第一個用這個 id 報告的 attempt 沿用原本（v1）的來源身分，所以修正前已產生的事件不會再產生一次；rework 後的 attempt 重用同一個 id 時有自己的（v2）身分，不再被當成重複而漏掉通知。payload、事件名稱都沒變。超過 32 個 attempt 或超過任務目前 attempt 的，一律不算已 commit。Office commit 後、emit 前當機，只會延到下一次 sweep。游標只越過已處理的位置；游標指的位置不再是完全相同的項目（還原，即使重用了同一個 seq），或游標格式不對，就 fail closed，不 emit。
 - `runtime.tick()` = 一次 sweep + 一次投遞；`start()` 每 `intervalMs` 跑一次，`kick()` 立刻喚醒（給 outbox 的 post-commit kick 呼叫）。重啟只要用同一個事件 backend 建新的 runtime：游標、事件、投遞 lease 都是持久的。PostgreSQL 測試重啟資料庫後，同一 eventId 只送一次。
 
 ## ops 接線計畫（沒有做，要和 H 協調）
@@ -42,7 +42,7 @@ createOfficeMcpEventsRuntime({ ..., transport, resolve, sealingKey, eventsBacken
 ## 測試
 
 ```sh
-node --test test/office-mcp-events-integration.test.mjs     # 9（含 base gateway 逐位元比對；clone 沒有 5c2578e 時該項 skip）
+node --test test/office-mcp-events-integration.test.mjs     # 11（含 base gateway 逐位元比對；clone 沒有 5c2578e 時該項 skip）
 node --test test/office-mcp-events.test.mjs test/office-mcp-events-delivery.test.mjs test/office-mcp-events-transport.test.mjs test/office-mcp-gateway.test.mjs
 ROOM_PG_BIN=/usr/lib/postgresql/16/bin node --test test/office-mcp-events-integration-pg.integration.mjs test/office-mcp-events-pg.integration.mjs test/office-mcp-events-delivery-pg.integration.mjs   # 非 root
 ```

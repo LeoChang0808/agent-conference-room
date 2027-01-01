@@ -35,21 +35,39 @@ const checkRoom = ({ tenant, environment, officeId, roomId }) => {
  * The emitter's confirmCommitted: { committedAt } only when the room holds a committed `task.reported` event with
  * this task and event id (its idempotency record, for one of the task's attempts so far), where committedAt is
  * that event's own commit time as stored, in canonical ISO form; otherwise false.
+ *
+ * With `attempt` (QA fix: a rework attempt may reuse the same event id), only that exact attempt's idempotency record
+ * counts, and the answer is { committedAt, firstAttempt }: firstAttempt is true when no lower attempt holds a committed
+ * report with the same event id. The emitter keeps the original source identity for that first attempt, which is the
+ * one the check without `attempt` always found, so events emitted before this fix keep their identities. An attempt
+ * beyond MAX_ATTEMPTS_CHECKED can't be decided and answers false.
  */
 export function createCommittedReportCheck({ enabled = false, openStore, tenant, environment, officeId, roomId } = {}) {
   checkRoom({ tenant, environment, officeId, roomId });
   if (typeof openStore !== "function") throw new TypeError("A room store is required");
   const store = openStore({ environment, officeId, roomId, enabled });
-  return async ({ taskId, officeEventId } = {}) => {
+  return async ({ taskId, officeEventId, attempt: exact } = {}) => {
     if (enabled !== true || typeof taskId !== "string" || !ID.test(taskId) || typeof officeEventId !== "string" || !ID.test(officeEventId)) return false;
+    if (exact !== undefined && (!count(exact, 1) || exact > MAX_ATTEMPTS_CHECKED)) return false;
     return store.transaction(async tx => {
       const task = await tx.get("task:" + taskId);
       if (!object(task) || !count(task.attempt, 1)) return false;
-      for (let attempt = 1; attempt <= Math.min(task.attempt, MAX_ATTEMPTS_CHECKED); attempt++) {
+      const reportAt = async attempt => {
         const stored = await tx.get(`idem:${taskId}:${attempt}:${officeEventId}`);
         const event = stored?.result?.event;
-        if (object(event) && event.type === "task.reported" && event.taskId === taskId && event.eventId === officeEventId &&
-          event.attempt === attempt && canonicalTime(event.committedAt)) return { committedAt: event.committedAt };
+        return object(event) && event.type === "task.reported" && event.taskId === taskId && event.eventId === officeEventId &&
+          event.attempt === attempt && canonicalTime(event.committedAt) ? event.committedAt : null;
+      };
+      if (exact !== undefined) {
+        if (exact > task.attempt) return false;
+        const committedAt = await reportAt(exact);
+        if (committedAt === null) return false;
+        for (let lower = 1; lower < exact; lower++) if (await reportAt(lower) !== null) return { committedAt, firstAttempt: false };
+        return { committedAt, firstAttempt: true };
+      }
+      for (let attempt = 1; attempt <= Math.min(task.attempt, MAX_ATTEMPTS_CHECKED); attempt++) {
+        const committedAt = await reportAt(attempt);
+        if (committedAt !== null) return { committedAt };
       }
       return false;
     });
@@ -112,7 +130,8 @@ export function createCompletionSource({ enabled = false, openStore, backend, em
     let settled = null;
     for (const item of found.items) {
       if (item.type === "task.reported") {
-        const outcome = await emitter.emit({ taskId: item.taskId, officeEventId: item.eventId });
+        // The exact committed attempt from the inbox: a rework attempt that reuses an event id is its own completion.
+        const outcome = await emitter.emit({ taskId: item.taskId, officeEventId: item.eventId, attempt: item.attempt });
         if (outcome?.emitted === true) summary.emitted++;
         else if (outcome?.duplicate === true) summary.duplicate++;
         else { summary.stopped = outcome?.reason ?? "unknown"; summary.more = true; break; }

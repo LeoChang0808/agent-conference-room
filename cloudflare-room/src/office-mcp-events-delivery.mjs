@@ -217,18 +217,32 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
   const oid = ownerDigest(owner);
   const stats = { emitted: 0, duplicate: 0, unmatched: 0, refused: 0 };
   const on = () => { if (enabled !== true) return false; try { return killSwitch() === false; } catch { return false; } };
-  async function emit({ taskId, officeEventId } = {}) {
+  async function emit({ taskId, officeEventId, attempt } = {}) {
     if (!on()) return { emitted: false, reason: "off" };
-    if (typeof taskId !== "string" || !ID.test(taskId) || typeof officeEventId !== "string" || !ID.test(officeEventId)) {
+    if (typeof taskId !== "string" || !ID.test(taskId) || typeof officeEventId !== "string" || !ID.test(officeEventId) ||
+      (attempt !== undefined && !count(attempt, 1))) {
       stats.refused++;
       return { emitted: false, reason: "invalid" };
     }
-    let occurredAt = null;
-    try { occurredAt = occurrence(await confirmCommitted({ taskId, officeEventId })); } catch { occurredAt = null; }
+    let occurredAt = null, firstAttempt = true;
+    try {
+      const answer = await confirmCommitted(attempt === undefined ? { taskId, officeEventId } : { taskId, officeEventId, attempt });
+      occurredAt = occurrence(answer);
+      // With an exact attempt the check must say whether a lower attempt already reported with this event id.
+      if (attempt !== undefined) {
+        if (typeof answer?.firstAttempt !== "boolean") occurredAt = null;
+        else firstAttempt = answer.firstAttempt;
+      }
+    } catch { occurredAt = null; }
     if (occurredAt === null || !on()) { stats.refused++; return { emitted: false, reason: occurredAt === null ? "not_committed" : "off" }; }
+    // QA fix: the source identity binds the exact committed attempt. The first attempt that reported with this event id
+    // keeps the original (v1) identity, the one emitted before the fix, so existing events aren't emitted again; a later
+    // rework attempt that reuses the id gets its own (v2) identity instead of being taken for a duplicate.
+    const sourceParts = firstAttempt ? ["office-mcp-events.source.v1", taskId, officeEventId]
+      : ["office-mcp-events.source.v2", taskId, String(attempt), officeEventId];
     return backend.transaction(async tx => {
       await tx.lock("owner." + owner);
-      const sourceKey = `src:${oid}:${digest(["office-mcp-events.source.v1", taskId, officeEventId].join("\u0000"))}`;
+      const sourceKey = `src:${oid}:${digest(sourceParts.join("\u0000"))}`;
       const seen = await tx.get(sourceKey);
       if (seen) {
         stats.duplicate++;
