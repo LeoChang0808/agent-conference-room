@@ -153,3 +153,26 @@ node --test test/office-connector-edge.test.mjs   # 24，不需資料庫、套�
 ```
 
 涵蓋：並行的同一配對碼只有一個 code、程序內讀取與消耗不重疊、store 輸掉消耗競爭或被還原時 fail closed、Dot／Grok／未知／撤銷／scope 少或多／沒有到期時間／快到期／seat 答錯的 bearer 都拿不到 code、inspect 進行中開 kill switch 或撤銷或換席、inspect 逾時、檔案 store 的權限（0600、owner-only 目錄、硬連結、符號連結）與替換偵測、建構檢查（任意 redirect URI 與 seat 欄位被拒）、預設關閉與 kill switch（不碰 gateway）、Host／HTTPS／路徑白名單（含編碼、斜線、query 變體）、Grok 固定 bearer 經 edge 由真 gateway 開 session、gateway 自己的 Origin／cookie／GET 拒絕仍然有效、OAuth 開啟時 401 的 metadata 指標、兩份 metadata 的確切內容、完整 Duet 配對流程（consent → 302 帶 code/state/iss → PKCE 換 token → 用拿到的 bearer 開 gateway session）、錯誤 client／redirect 不轉址、弱請求（plain、缺 challenge、錯 resource、`offline_access`、重複參數）、CSRF、錯配對碼燒掉 pairing、各種到期、token 端點的 PKCE／client／redirect／grant type／瀏覽器呼叫、速率、封裝與解封、檔案 store 權限與連結、operator 指令、gateway Node listener 服務 edge（含無 body 的瀏覽器 GET）、tunnel 範例的正規式與 `EDGE_PATHS` 一致。
+
+## Dot（ChatGPT）的 OAuth client（package J，預設關閉，只有原始碼）
+
+同一個 edge 可以另外設定一個 Dot 席位的 client，和 Claude 的完全分開。設計依據 `dot-test-oauth-design.md`；OpenAI 端的要求來自 Leo 對 OpenAI 文件的摘要，這裡**沒有重新查證**，也沒有註冊任何 client。
+
+```js
+createConnectorEdge({ ..., room: { tenant, officeId, roomId },             // 這個 edge 的 gateway 服務的 Test 房，由 server 決定
+  dotOauth: { enabled: true, clientId, redirectUri, pairings, inspect, limits, room: { tenant, officeId, roomId } } })
+```
+
+- **client 與 callback 都來自設定。** `redirectUri` 必須是註冊時拿到的確切值（https、沒有 query／fragment／port／userinfo），而且主機必須是 `chatgpt.com` 或 `openai.com`（含子網域）；程式裡沒有寫死任何 OpenAI callback。授權與換 token 時逐字比對。沒有動態註冊、沒有 CIMD、沒有 refresh token。
+- **席位、租戶、房間固定在 server 設定。** `dotOauth.room` 必須等於 edge 的 `room`，否則建構失敗。請求裡帶的 `seat`、`tenant`、`room` 參數一律忽略；client ID 決定一切，別的租戶的 client ID 就是未知的 client（400，不轉址）。
+- **不共用 Claude 的任何東西。** client ID、pairing store（同一個物件或同一個檔案路徑都拒絕）、封裝記錄（AAD 綁 seat：Claude 的記錄打不開 Dot 的，反之亦然）、authorization code（code 綁定發出它的 client，用另一個 client 的 ID 換就 `invalid_grant`，而且在問 gate 之前就拒絕）。兩個 client 同時設定時 limits 必須相同。
+- **可信的 seat 檢查：** 發 code 前與換 token 時，core gate 的 `inspect` 必須回 `seat === "dot"`、恰好四個 scope、`expiresAt` 至少 60 秒後（P1 b70b790 的欄位）。Claude、Grok、operator 的 bearer、撤銷、快到期都拒絕，配對照樣作廢。
+- **操作：** `node src/office-dot-pairing-cli.mjs seal --client-id <ID> --bearer-file <Dot bearer 檔> --bearer-expires-at <ISO> --out <私有目錄>/dot-pairing.json`，規則與 Claude 的指令相同，只是記錄封給 seat dot。
+- **Claude 行為不變：** `test/office-connector-edge-claude-golden.test.mjs` 用固定的 Claude-only 腳本，比對所有回應與日誌的 SHA-256，數值是在 5c2578e（改動之前）錄下的；原有 24 個 Claude 測試一字未改照樣通過。
+
+未做：`ops/connector-edge/edge.mjs` 的 Dot 環境變數接線；ChatGPT 端是否用 public client（`token_endpoint_auth_methods_supported: ["none"]`）或一定要 client secret、是否送 `resource`、scope 格式，都未驗證；Secure MCP Tunnel 下瀏覽器授權頁怎麼走（設計文件的選項 A）也未定。
+
+```sh
+node --test test/office-dot-oauth.test.mjs                   # 7，只用虛構設定
+node --test test/office-connector-edge-claude-golden.test.mjs # 1，Claude 逐位元組不變
+```

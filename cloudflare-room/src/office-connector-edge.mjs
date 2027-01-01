@@ -20,6 +20,11 @@
 //   the four seat scopes, and when it expires. No dynamic client registration,
 //   no client ID metadata fetch, no refresh token.
 //
+// A second, separate client can be configured for the Dot seat (ChatGPT, package J): its own pre-registered
+// client ID, the exact OpenAI callback from config (on an OpenAI domain), its own pairing store, the Test room
+// fixed by the server for that client, and the same seat gate check with seat "dot". The two clients never share
+// a client ID, pairing store, pairing record or code, and a request cannot choose a seat, tenant or room.
+//
 // A pairing is spent at most once: consuming it is serialized in this process,
 // the store removes exactly the record that was read (a replacement or a
 // restored copy fails closed), and spent pairing IDs are remembered until they
@@ -43,6 +48,12 @@ export const EDGE_PATHS = Object.freeze({
 // documentation. Claude Code (loopback) and every other client are refused.
 export const CLAUDE_HOSTED_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback";
 export const OAUTH_SEAT = "claude";
+export const DOT_OAUTH_SEAT = "dot";
+// The Dot client's callback must be exactly the configured value, on one of OpenAI's own domains. The exact
+// callback comes from the client registration; nothing here guesses it.
+export const OPENAI_REDIRECT_DOMAINS = Object.freeze(["chatgpt.com", "openai.com"]);
+const SEAL_SEATS = [OAUTH_SEAT, DOT_OAUTH_SEAT];
+const ROOM_KEYS = "officeId,roomId,tenant";
 export const EDGE_SCOPES = Object.freeze(["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"]);
 export const OAUTH_LIMIT_BOUNDS = Object.freeze({
   pendingTtlMs: 600000, codeTtlMs: 60000, maxPending: 8, maxAttempts: 5, requestsPerMinute: 60, maxFormBytes: 4096,
@@ -88,15 +99,16 @@ const aadOf = record => Buffer.from(JSON.stringify({ v: record.v, id: record.id,
  * code can open it. The label "claude" is not trusted: the edge asks the seat
  * gate which seat the bearer really belongs to before it uses it.
  */
-export function sealPairing({ bearer, bearerExpiresAt, clientId, ttlMs, now, random = size => randomBytes(size) } = {}) {
+export function sealPairing({ bearer, bearerExpiresAt, clientId, ttlMs, now, random = size => randomBytes(size), seat = OAUTH_SEAT } = {}) {
   if (typeof now !== "function" || typeof random !== "function") throw new TypeError("A clock and randomness are required");
   const at = now();
   if (typeof bearer !== "string" || !BEARER.test(bearer) || typeof clientId !== "string" || !CLIENT_ID.test(clientId) ||
-    !count(ttlMs, 1) || ttlMs > PAIRING_MAX_TTL_MS || !count(bearerExpiresAt, 1) || bearerExpiresAt <= at + ttlMs) {
+    !count(ttlMs, 1) || ttlMs > PAIRING_MAX_TTL_MS || !count(bearerExpiresAt, 1) || bearerExpiresAt <= at + ttlMs ||
+    !SEAL_SEATS.includes(seat)) {
     throw new TypeError("A seat bearer that outlives the pairing, a client ID and a pairing of at most 15 minutes are required");
   }
   const code = "aop_" + b64(random(16));
-  const record = { v: 1, id: b64(random(16)), seat: OAUTH_SEAT, clientId, expiresAt: at + ttlMs };
+  const record = { v: 1, id: b64(random(16)), seat, clientId, expiresAt: at + ttlMs };
   const salt = random(16), iv = random(12);
   const cipher = createCipheriv("aes-256-gcm", keyFor(code, salt, record.id), iv);
   cipher.setAAD(aadOf(record));
@@ -106,10 +118,11 @@ export function sealPairing({ bearer, bearerExpiresAt, clientId, ttlMs, now, ran
 }
 
 /** Opens a sealed pairing with its code; throws E_PAIRING on any mismatch. */
-export function openPairing(record, code, { clientId, now }) {
+export function openPairing(record, code, { clientId, now, seat = OAUTH_SEAT }) {
   const fail = () => { throw Object.assign(new Error("E_PAIRING"), { code: "E_PAIRING" }); };
   if (!object(record) || record.v !== 1 || typeof record.id !== "string" || !PAIRING_ID.test(record.id) ||
-    record.seat !== OAUTH_SEAT || record.clientId !== clientId || !count(record.expiresAt, 1) || now() >= record.expiresAt ||
+    !SEAL_SEATS.includes(seat) || record.seat !== seat || record.clientId !== clientId || !count(record.expiresAt, 1) ||
+    now() >= record.expiresAt ||
     typeof code !== "string" || !PAIRING_CODE.test(code)) fail();
   let opened;
   try {
@@ -176,6 +189,7 @@ export function createFilePairingStore(path, { random = size => randomBytes(size
     }
   }
   return {
+    path,
     async read() {
       try {
         if (!await privateDirectory(dir)) return null;
@@ -224,6 +238,45 @@ function strictParams(text, maxPairs) {
   return out;
 }
 
+const sameRoom = (a, b) => object(a) && object(b) && Object.keys(a).sort().join() === ROOM_KEYS &&
+  Object.keys(b).sort().join() === ROOM_KEYS && a.tenant === b.tenant && a.officeId === b.officeId && a.roomId === b.roomId;
+const validRoom = value => object(value) && Object.keys(value).sort().join() === ROOM_KEYS && typeof value.tenant === "string" &&
+  /^tenant-[a-z0-9-]{1,48}$/.test(value.tenant) && /^office-test-[a-z0-9-]{1,48}$/.test(value.officeId ?? "") &&
+  /^room-test-[a-z0-9-]{1,48}$/.test(value.roomId ?? "");
+
+/** The Dot client's profile, from server config only. */
+function dotProfile(dotOauth, { room, sleep, claude }) {
+  const fail = reason => { throw new TypeError("Dot OAuth: " + reason); };
+  if (!object(dotOauth) || Object.keys(dotOauth).sort().join() !== "clientId,enabled,inspect,limits,pairings,redirectUri,room") {
+    fail("exactly enabled, clientId, redirectUri, pairings, inspect, limits and room are required");
+  }
+  if (dotOauth.enabled !== true || typeof dotOauth.clientId !== "string" || !CLIENT_ID.test(dotOauth.clientId)) fail("enabled true and a client ID");
+  let redirect;
+  try { redirect = new URL(dotOauth.redirectUri); } catch { redirect = null; }
+  if (!redirect || redirect.protocol !== "https:" || redirect.href !== dotOauth.redirectUri || redirect.search || redirect.hash ||
+    redirect.username || redirect.password || redirect.port ||
+    !OPENAI_REDIRECT_DOMAINS.some(domain => redirect.hostname === domain || redirect.hostname.endsWith("." + domain))) {
+    fail("the exact registered https callback on an OpenAI domain");
+  }
+  if (typeof dotOauth.inspect !== "function" || typeof sleep !== "function") fail("the seat gate's inspect and sleep");
+  if (typeof dotOauth.pairings?.read !== "function" || typeof dotOauth.pairings?.consume !== "function") fail("a pairing store");
+  const limits = dotOauth.limits;
+  if (!object(limits) || Object.keys(limits).length !== Object.keys(OAUTH_LIMIT_BOUNDS).length ||
+    !Object.entries(OAUTH_LIMIT_BOUNDS).every(([name, max]) => count(limits[name], 1) && limits[name] <= max)) fail("every limit");
+  // The server names the room this edge's gateway serves; the Dot client must be configured for that same room.
+  if (!validRoom(dotOauth.room) || !validRoom(room) || !sameRoom(dotOauth.room, room)) fail("the server's own Test room, the same for the client");
+  if (claude) {
+    if (dotOauth.clientId === claude.clientId) fail("a client ID of its own");
+    if (dotOauth.pairings === claude.pairings || (typeof dotOauth.pairings.path === "string" && dotOauth.pairings.path === claude.pairings.path)) {
+      fail("a pairing store of its own");
+    }
+    if (!Object.keys(OAUTH_LIMIT_BOUNDS).every(name => limits[name] === claude.limits[name])) fail("the same limits as the Claude client");
+  }
+  return { limits: Object.freeze({ ...limits }), profile: Object.freeze({ key: DOT_OAUTH_SEAT, seat: DOT_OAUTH_SEAT, clientId: dotOauth.clientId,
+    redirectUri: dotOauth.redirectUri, redirectOrigin: redirect.origin, pairings: dotOauth.pairings, inspect: dotOauth.inspect, label: "Dot",
+    room: Object.freeze({ ...dotOauth.room }) }) };
+}
+
 /**
  * `gateway` is the object createOfficeMcpGateway returns (its `handle` only).
  * `publicHost` is the one hostname the tunnel routes here, lower case, no port.
@@ -233,9 +286,11 @@ function strictParams(text, maxPairs) {
  * `inspect(bearer, { signal })` is the trusted seat gate's inspect and must answer
  * `{ seat, scopes, expiresAt }` for a credential valid now, or throw.
  * `sleep(ms, signal)` bounds each inspect call.
+ * `dotOauth`, when given, must be exactly `{ enabled: true, clientId, redirectUri, pairings, inspect, limits, room }`
+ * with `room` = `{ tenant, officeId, roomId }`, and `room` (the Test room this edge's gateway serves) must be the same.
  */
 export function createConnectorEdge({ enabled = false, killSwitch, publicHost, gateway, now, sleep,
-  random = size => randomBytes(size), log = () => {}, oauth } = {}) {
+  random = size => randomBytes(size), log = () => {}, oauth, dotOauth, room } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof random !== "function" ||
     typeof log !== "function" || typeof gateway?.handle !== "function") {
     throw new TypeError("A kill switch, clock, randomness, log and gateway are required");
@@ -257,6 +312,16 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     auth = Object.freeze({ clientId: oauth.clientId, pairings: oauth.pairings, inspect: oauth.inspect,
       limits: Object.freeze({ ...oauth.limits }) });
   }
+  const profiles = [];
+  if (auth) {
+    profiles.push(Object.freeze({ key: OAUTH_SEAT, seat: OAUTH_SEAT, clientId: auth.clientId, redirectUri: CLAUDE_HOSTED_REDIRECT_URI,
+      redirectOrigin: REDIRECT_ORIGIN, pairings: auth.pairings, inspect: auth.inspect, label: "Claude" }));
+  }
+  if (dotOauth !== undefined) {
+    const dot = dotProfile(dotOauth, { room, sleep, claude: auth });
+    profiles.push(dot.profile);
+    auth ??= Object.freeze({ limits: dot.limits });
+  }
 
   const pending = new Map(), codes = new Map(), failures = new Map(), spent = new Map();
   let requests = 0, window = { minute: -1, count: 0 }, queue = Promise.resolve();
@@ -264,8 +329,8 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     headers: { ...NO_STORE, ...(body === undefined ? {} : { "content-type": type }), ...headers },
     body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
   const refused = status => reply(status, { error: "Request refused" });
-  const html = (status, body, headers = {}) => reply(status, body, {
-    "content-security-policy": `default-src 'none'; form-action 'self' ${REDIRECT_ORIGIN}; frame-ancestors 'none'; base-uri 'none'`,
+  const html = (status, body, headers = {}, profile = profiles[0]) => reply(status, body, {
+    "content-security-policy": `default-src 'none'; form-action 'self' ${profile.redirectOrigin}; frame-ancestors 'none'; base-uri 'none'`,
     "x-frame-options": "DENY", "referrer-policy": "no-referrer", ...headers }, "text/html; charset=utf-8");
   const off = () => {
     let engaged;
@@ -307,14 +372,14 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
    * seat scopes, and a real expiry far enough ahead. Anything else, a throw or a
    * timeout included, is a refusal.
    */
-  async function seatCheck(bearer) {
+  async function seatCheck(bearer, profile) {
     const timer = new AbortController(), cancel = new AbortController();
     const timeout = Promise.resolve(sleep(auth.limits.callTimeoutMs, timer.signal)).then(() => {
       if (!timer.signal.aborted) { cancel.abort(); throw new Error("E_TIMEOUT"); }
     });
     let seen;
     try {
-      seen = await Promise.race([Promise.resolve().then(() => auth.inspect(bearer, { signal: cancel.signal })), timeout]);
+      seen = await Promise.race([Promise.resolve().then(() => profile.inspect(bearer, { signal: cancel.signal })), timeout]);
     } catch {
       seen = null;
     } finally {
@@ -322,9 +387,16 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     }
     stillOn();
     const at = now();
-    if (!object(seen) || seen.seat !== OAUTH_SEAT || !fullScopes(seen.scopes) || !Number.isFinite(seen.expiresAt) ||
+    if (!object(seen) || seen.seat !== profile.seat || !fullScopes(seen.scopes) || !Number.isFinite(seen.expiresAt) ||
       seen.expiresAt - at < MIN_TOKEN_LIFETIME_MS) return null;
     return { expiresAt: seen.expiresAt, scope: EDGE_SCOPES.join(" ") };
+  }
+
+  /** The configured client whose ID matches exactly (compared in constant time), or null. */
+  function profileFor(clientId) {
+    let found = null;
+    for (const profile of profiles) if (sameText(clientId, profile.clientId)) found = profile;
+    return found;
   }
 
   function serverMetadata() {
@@ -337,8 +409,10 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
 
   async function authorizePage(query, at) {
     const params = strictParams(query, 12);
+    // The client ID alone picks the profile: seat, callback, pairing store and room come from server config.
+    const profile = params ? profileFor(params.client_id) : null;
     // A bad client or redirect URI is never redirected to (RFC 6749 4.1.2.1).
-    if (!params || !sameText(params.client_id, auth.clientId) || params.redirect_uri !== CLAUDE_HOSTED_REDIRECT_URI) {
+    if (!profile || params.redirect_uri !== profile.redirectUri) {
       return ["client", html(400, page("Request refused", ["This sign-in request is not for this connector."]))];
     }
     // The credential carries all four scopes, so a request for fewer would be a fiction: refused.
@@ -346,26 +420,26 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     if (params.response_type !== "code" || params.code_challenge_method !== "S256" ||
       !CHALLENGE.test(params.code_challenge ?? "") || typeof params.state !== "string" || !/^[\x21-\x7e]{1,512}$/.test(params.state) ||
       (params.resource !== undefined && params.resource !== resource) || !fullScopes(scopes)) {
-      return ["params", html(400, page("Request refused", ["This sign-in request is incomplete or does not match what this connector grants."]))];
+      return ["params", html(400, page("Request refused", ["This sign-in request is incomplete or does not match what this connector grants."]), {}, profile)];
     }
-    const held = await auth.pairings.read();
+    const held = await profile.pairings.read();
     stillOn();
     const record = held?.record;
-    if (!object(record) || record.seat !== OAUTH_SEAT || record.clientId !== auth.clientId || !count(record.expiresAt, 1) ||
+    if (!object(record) || record.seat !== profile.seat || record.clientId !== profile.clientId || !count(record.expiresAt, 1) ||
       at >= record.expiresAt || spent.has(record.id)) {
-      return ["no_pairing", html(409, page("No pairing is open", ["Ask the operator to issue a seat credential and a pairing code, then start again."]))];
+      return ["no_pairing", html(409, page("No pairing is open", ["Ask the operator to issue a seat credential and a pairing code, then start again."]), {}, profile)];
     }
-    if (pending.size >= auth.limits.maxPending) return ["pending_full", html(429, page("Too many sign-ins", ["Try again in a few minutes."]))];
+    if (pending.size >= auth.limits.maxPending) return ["pending_full", html(429, page("Too many sign-ins", ["Try again in a few minutes."]), {}, profile)];
     const id = b64(random(16));
-    pending.set(id, { challenge: params.code_challenge, state: params.state, createdAt: at });
+    pending.set(id, { challenge: params.code_challenge, state: params.state, createdAt: at, profile: profile.key });
     const form = `<form method="post" action="${EDGE_PATHS.authorize}"><input type="hidden" name="request" value="${escape(id)}">` +
       `<label>Pairing code <input name="pairing_code" autocomplete="off" spellcheck="false" required></label> ` +
       `<button type="submit">Connect</button></form>`;
-    return ["authorize_page", html(200, page("Connect the AI Office Test Claude seat", [
-      `Seat: ${OAUTH_SEAT}. Test data only.`,
-      `After you enter the pairing code, you go back to ${new URL(CLAUDE_HOSTED_REDIRECT_URI).host}, which then holds this seat's credential until it expires.`,
+    return ["authorize_page", html(200, page(`Connect the AI Office Test ${profile.label} seat`, [
+      `Seat: ${profile.seat}. Test data only.`,
+      `After you enter the pairing code, you go back to ${new URL(profile.redirectUri).host}, which then holds this seat's credential until it expires.`,
       `Scopes: ${EDGE_SCOPES.join(", ")}.`,
-    ], form))];
+    ], form), {}, profile)];
   }
 
   async function authorizeSubmit(request) {
@@ -382,38 +456,40 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
       return ["form", html(400, page("Request refused", ["The form is incomplete."]))];
     }
     if (!entry) return ["request_unknown", html(400, page("Request expired", ["Start the connection again from your app."]))];
+    const profile = profiles.find(candidate => candidate.key === entry.profile);
+    const view = (status, body) => html(status, body, {}, profile);
     return exclusive(async () => {
       stillOn();
-      const held = await auth.pairings.read();
+      const held = await profile.pairings.read();
       stillOn();
       const record = held?.record, at = now();
-      const refusedPairing = () => ["pairing_refused", html(400, page("Pairing code refused", ["Start the connection again and check the code."]))];
+      const refusedPairing = () => ["pairing_refused", view(400, page("Pairing code refused", ["Start the connection again and check the code."]))];
       if (!object(record) || !PAIRING_ID.test(record.id ?? "") || spent.has(record.id)) return refusedPairing();
       let opened;
       try {
-        opened = openPairing(record, form.pairing_code.trim(), { clientId: auth.clientId, now: () => at });
+        opened = openPairing(record, form.pairing_code.trim(), { clientId: profile.clientId, now: () => at, seat: profile.seat });
       } catch {
         const attempts = (failures.get(record.id) ?? 0) + 1;
         failures.set(record.id, attempts);
         if (attempts >= auth.limits.maxAttempts) {
           failures.delete(record.id);
           spent.set(record.id, record.expiresAt);
-          await auth.pairings.consume(record.id, held.handle);
+          await profile.pairings.consume(record.id, held.handle);
         }
         return refusedPairing();
       }
       // Spend the pairing first: whatever happens next, this code never opens it again.
       failures.delete(record.id);
       spent.set(record.id, record.expiresAt);
-      if (await auth.pairings.consume(record.id, held.handle) !== true) {
-        return ["pairing_race", html(409, page("Pairing already used", ["Ask the operator for a new pairing code."]))];
+      if (await profile.pairings.consume(record.id, held.handle) !== true) {
+        return ["pairing_race", view(409, page("Pairing already used", ["Ask the operator for a new pairing code."]))];
       }
       stillOn();
-      const seat = await seatCheck(opened.bearer);
-      if (!seat) return ["seat_refused", html(403, page("Seat credential refused", ["The credential in this pairing is not a valid Claude seat credential. Ask the operator to issue a new one."]))];
+      const seat = await seatCheck(opened.bearer, profile);
+      if (!seat) return ["seat_refused", view(403, page("Seat credential refused", [`The credential in this pairing is not a valid ${profile.label} seat credential. Ask the operator to issue a new one.`]))];
       const code = b64(random(32));
-      codes.set(b64(sha256(code)), { bearer: opened.bearer, challenge: entry.challenge, createdAt: now() });
-      const location = new URL(CLAUDE_HOSTED_REDIRECT_URI);
+      codes.set(b64(sha256(code)), { bearer: opened.bearer, challenge: entry.challenge, createdAt: now(), profile: profile.key });
+      const location = new URL(profile.redirectUri);
       location.search = new URLSearchParams({ code, state: entry.state, iss: origin }).toString();
       return ["authorized", reply(302, undefined, { location: location.href, "referrer-policy": "no-referrer" })];
     });
@@ -440,17 +516,19 @@ export function createConnectorEdge({ enabled = false, killSwitch, publicHost, g
     const form = formOf(request);
     if (!form) return ["form", error(400, "invalid_request")];
     if (form.grant_type !== "authorization_code") return ["grant_type", error(400, "unsupported_grant_type")];
-    if (!sameText(form.client_id, auth.clientId)) return ["client", error(401, "invalid_client")];
+    const client = profileFor(form.client_id);
+    if (!client) return ["client", error(401, "invalid_client")];
     const key = typeof form.code === "string" && form.code.length <= 64 ? b64(sha256(form.code)) : null;
     const entry = key && codes.get(key);
     if (key) codes.delete(key); // A code is spent by its first use, right or wrong.
-    if (!entry || at - entry.createdAt >= auth.limits.codeTtlMs || form.redirect_uri !== CLAUDE_HOSTED_REDIRECT_URI ||
+    // A code is bound to the client that started it: another client's ID, even a configured one, is refused.
+    if (!entry || entry.profile !== client.key || at - entry.createdAt >= auth.limits.codeTtlMs || form.redirect_uri !== client.redirectUri ||
       (form.resource !== undefined && form.resource !== resource) || typeof form.code_verifier !== "string" ||
       !VERIFIER.test(form.code_verifier) || !sameText(b64(sha256(form.code_verifier)), entry.challenge)) {
       return ["grant", error(400, "invalid_grant")];
     }
     // Revoked, rotated, expired or not the Claude seat since the consent: no token.
-    const seat = await seatCheck(entry.bearer);
+    const seat = await seatCheck(entry.bearer, client);
     if (!seat) return ["seat_refused", error(400, "invalid_grant")];
     return ["token", reply(200, { access_token: entry.bearer, token_type: "Bearer",
       expires_in: Math.floor((seat.expiresAt - now()) / 1000), scope: seat.scope }, { pragma: "no-cache" })];

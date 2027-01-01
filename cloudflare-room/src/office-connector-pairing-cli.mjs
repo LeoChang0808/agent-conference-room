@@ -18,7 +18,13 @@ import { PAIRING_MAX_TTL_MS, sealPairing } from "./office-connector-edge.mjs";
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
 const mine = stat => uid() === null || stat.uid === uid();
 
-export async function runPairingCli(argv, { now = Date.now, write = text => process.stdout.write(text) } = {}) {
+export async function runPairingCli(argv, options = {}) {
+  return sealCommand(argv, { ...options, seat: "claude" });
+}
+
+/** The same command for the Dot seat (package J): the record is sealed for seat "dot" and only the Dot client opens it. */
+export async function sealCommand(argv, { now = Date.now, write = text => process.stdout.write(text), seat } = {}) {
+  if (seat !== "claude" && seat !== "dot") throw new TypeError("E_USAGE");
   const [command, ...rest] = argv;
   const options = {};
   for (let index = 0; index < rest.length; index += 2) {
@@ -49,7 +55,7 @@ export async function runPairingCli(argv, { now = Date.now, write = text => proc
   }
   const dir = await fs.lstat(dirname(options["--out"]));
   if (!dir.isDirectory() || (dir.mode & 0o077) !== 0 || !mine(dir)) throw new TypeError("E_OUT_DIR");
-  const { code, record } = sealPairing({ bearer, bearerExpiresAt, clientId: options["--client-id"], ttlMs: minutes * 60000, now });
+  const { code, record } = sealPairing({ bearer, bearerExpiresAt, clientId: options["--client-id"], ttlMs: minutes * 60000, now, seat });
   const out = await fs.open(options["--out"], FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600);
   try {
     await out.chmod(0o600);
@@ -58,7 +64,7 @@ export async function runPairingCli(argv, { now = Date.now, write = text => proc
   } finally {
     await out.close();
   }
-  write(`Pairing code (shown once, valid ${minutes} min, Claude seat only): ${code}\n`);
+  write(`Pairing code (shown once, valid ${minutes} min, ${seat === "dot" ? "Dot" : "Claude"} seat only): ${code}\n`);
   return { id: record.id, expiresAt: record.expiresAt };
 }
 
