@@ -139,17 +139,22 @@ export function captureHostInventoryDigest(){
 
 // Host-side producer runs only under independent watchdog. Observer is injectable
 // for offline tests; CLI below always binds the fixed authoritative function.
-export async function runProducer({leaseDir,evidenceDir,sessionSha,expectedInventorySha,inventoryCheck=captureHostInventoryDigest,observe=observeGlobalAuthoritative,sleep=ms=>new Promise(r=>setTimeout(r,ms))}){
+export async function runProducer({leaseDir,evidenceDir,sessionSha,expectedInventorySha,inventoryCheck=captureHostInventoryDigest,observe=observeGlobalAuthoritative,sleep=ms=>new Promise(r=>setTimeout(r,ms)),store}){
   ownerDir(leaseDir);ownerDir(evidenceDir);assert.notEqual(leaseDir,evidenceDir);
   assert.match(expectedInventorySha,/^[0-9a-f]{64}$/);assert.equal(inventoryCheck(),expectedInventorySha);
-  const uid=process.getuid(),sessionRaw=readTrustedLease(leaseDir,uid,'session.json');assert.equal(sha(sessionRaw),sessionSha);
-  const session=JSON.parse(sessionRaw),first=readTrustedLease(leaseDir,uid);
+  const uid=process.getuid();
+  // Optional exact Linux volume adapter; CLI remains legacy/default until
+  // separately reviewed launch/watchdog wiring. No fallback if adapter fails.
+  const get=store?.read??(name=>readTrustedLease(leaseDir,uid,name));
+  const publish=store?.publish??((raw)=>atomicWrite(leaseDir,'lease.json',raw));
+  const sessionRaw=await get('session.json');assert.equal(sha(sessionRaw),sessionSha);
+  const session=JSON.parse(sessionRaw),first=await get('lease.json');
   const lease=createRenewableLease(session,first);
   const initial=JSON.parse(first),baseManifest=initial.manifest,dns=JSON.parse(baseManifest).dnsApproval;
   let status=lease.status(),seq=status.sequence,currentRaw=first;
   for(;;){
     status=lease.status(5000);
-    assert.equal(inventoryCheck(),expectedInventorySha);assert.equal(readTrustedLease(leaseDir,uid),currentRaw);
+    assert.equal(inventoryCheck(),expectedInventorySha);assert.equal(await get('lease.json'),currentRaw);
     // The last immutable lease covers the overall deadline; wait only to exit.
     if(status.expiresAt===status.deadlineAt){await sleep(Math.min(1000,status.deadlineAt-Date.now()));continue;}
     const remaining=status.expiresAt-Date.now();
@@ -159,10 +164,10 @@ export async function runProducer({leaseDir,evidenceDir,sessionSha,expectedInven
     // Recompute parser proof independently of observer-supplied evidence.
     assert.deepEqual(reviewObservation({raws,dns,authority:session.authority,observedAt:evidence.observedAt}),evidence);
     const next=buildLeaseEnvelope({sessionId:session.sessionId,sequence:seq+1,baseManifest,evidence,deadlineAt:session.deadlineAt,expectedRecordSetSha256:session.recordSetSha256});
-    assert.equal(inventoryCheck(),expectedInventorySha);assert.equal(readTrustedLease(leaseDir,uid),currentRaw);
+    assert.equal(inventoryCheck(),expectedInventorySha);assert.equal(await get('lease.json'),currentRaw);
     lease.renew(next);lease.status(5000);
     atomicWrite(evidenceDir,'observation-'+(seq+1)+'.json',JSON.stringify({evidence,raws}));
-    atomicWrite(leaseDir,'lease.json',next);seq++;currentRaw=next;
+    await publish(next,sha(currentRaw));assert.equal(await get('lease.json'),next);seq++;currentRaw=next;
   }
 }
 
