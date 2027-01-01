@@ -1,0 +1,82 @@
+# External Test connector edge: runtime wiring (default off, offline)
+
+This folder runs the edge from `cloudflare-room/EXTERNAL-TEST-CONNECTOR.md` as a process: gateway plus edge plus the signed core seat-gate client. **No tunnel, hostname, token, published port, credential or provider connection is created here.** The image is not built and the compose profiles are not started by anything.
+
+| File | What it is |
+|---|---|
+| `edge.mjs` | Process entry: reads `CONNECTOR_EDGE_*`, refuses to start unless `CONNECTOR_EDGE_ENABLED` is exactly `true`, listens on **one Unix socket only** (0600, in an owner-only directory), never on TCP |
+| `compose.connector-edge.json` | Two services under profiles that nothing starts: `connector-edge` (internal `core` network only) and `cloudflared` (its own egress network only, no token) |
+| `edge.test.mjs` | Offline tests over a real Unix socket in a temp directory, with a fake seat gate |
+
+## Trust boundary
+
+`X-Forwarded-Proto` is not treated as proof. The boundary comes from the layout:
+
+- **The edge has no TCP listener.** Its only way in is `/run/connector-edge/edge.sock` (mode 0600, directory 0700, owned by uid 65532).
+- **Only the tunnel can open that socket.** The socket volume is mounted into exactly two containers, `connector-edge` and `cloudflared`, both running as uid 65532. No other service mounts it (a test enforces this).
+- **The tunnel cannot reach anything else.** `cloudflared` is only on `tunnel-egress`, its own bridge network for the outbound connection to Cloudflare. It is not on `core` or `db`.
+- **The edge cannot reach the internet.** `connector-edge` is only on the runtime's internal `core` network (external reference), where it talks to the core seat gate with the signed service identity. It has no database credential and is not on `db`.
+- **The hop is a Unix socket, not TLS.** TLS ends at the Cloudflare edge; cloudflared reaches Cloudflare outbound over TLS/QUIC on 7844; the last hop is a local socket, so nothing crosses a network in the clear. No `noTLSVerify` anywhere.
+- No `ports`, `expose`, `network_mode`, `privileged` or token environment variable. Both services are read-only, drop all capabilities, `no-new-privileges`, `restart: "no"`.
+
+## Switches (all default off)
+
+1. `CONNECTOR_EDGE_ENABLED` is `"false"` in the compose file: the process prints `connector_edge_disabled` and exits without listening.
+2. Control directory (read-only bind): the edge answers only while it holds a file `run` and no file `kill`; a missing or unreadable directory counts as stopped. Read on every request and after every wait.
+3. `CONNECTOR_EDGE_DUET_OAUTH` is absent: no OAuth paths at all (stage 1, Grok static header).
+4. `cloudflared` is under profile `tunnel-disabled` and has no token or credentials file; its image tag is a placeholder to pin before use.
+5. Stopping the tunnel container alone cuts every outside request.
+
+## Tunnel ingress (to put in the tunnel config directory once Leo approves a tunnel)
+
+```yaml
+tunnel: TUNNEL-UUID-PLACEHOLDER
+credentials-file: /etc/cloudflared/TUNNEL-UUID-PLACEHOLDER.json
+no-autoupdate: true
+ingress:
+  - hostname: office-test.example.invalid
+    path: ^/mcp$
+    service: unix:/run/connector-edge/edge.sock
+  - service: http_status:404
+```
+
+For stage 2 (Duet) the path becomes `^/(mcp|authorize|token|\.well-known/oauth-protected-resource/mcp|\.well-known/oauth-authorization-server)$`. This replaces the TCP origin (`http://office-connector-edge:8790`) in `tests/portable-connector-edge/cloudflared-config.example.yml`; I did not edit that file in this commit.
+
+## Image (not built; for the runtime owner)
+
+The named socket volume takes its owner and mode from the image's mount point when first created, so the image must create it:
+
+```dockerfile
+FROM node:22-bookworm-slim
+WORKDIR /app
+COPY cloudflare-room/src/office-connector-edge.mjs cloudflare-room/src/office-mcp-gateway.mjs \
+     cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/
+COPY ops/connector-edge/edge.mjs ops/connector-edge/
+RUN install -d -o 65532 -g 65532 -m 0700 /run/connector-edge
+USER 65532:65532
+```
+
+The four modules import only Node built-ins. The base image tag is a suggestion to pin by digest.
+
+## Values the runtime owner sets
+
+- `CONNECTOR_EDGE_CORE_URL`: the core seat-gate address on the core network (the compose file uses the seat topology's `http://runtime:8788` as a placeholder).
+- `CONNECTOR_EDGE_CORE_NETWORK`: the runtime's internal core network name.
+- `CONNECTOR_EDGE_KEY_DIR`: holds `service.json` `{"keyId","secret"}` (owner-only, one link), the same service identity the core adapter verifies.
+- `CONNECTOR_EDGE_CONTROL_DIR`, `CONNECTOR_EDGE_TUNNEL_DIR`: owner-only directories on the operator host.
+- For stage 2 only: `CONNECTOR_EDGE_DUET_OAUTH=true`, `CONNECTOR_EDGE_CLIENT_ID`, `CONNECTOR_EDGE_PAIRING`, plus a read-write owner-only bind for the pairing directory (the edge removes the pairing after use). Duet also needs the seat gate's `inspect` to return `expiresAt`; until then the edge refuses every Duet sign-in.
+
+## Shortest realistic first Test (after Leo's approvals)
+
+1. Runtime up (Dot's existing seat-test runtime), Grok seat issued for 2–4 hours.
+2. Build this image, write `service.json`, start `connector-edge` with `CONNECTOR_EDGE_ENABLED=true`, write `run` into the control directory.
+3. Start `cloudflared` with the approved tunnel credentials and the stage 1 ingress.
+4. Leo adds the Grok custom connector with `Authorization: Bearer <bearer>`; Dot creates one Test task for Grok.
+5. Stop: write `kill`, stop `cloudflared`.
+
+## Tests
+
+```sh
+node --test ops/connector-edge/edge.test.mjs   # offline: temp-dir Unix socket, fake seat gate, no TCP, no network
+docker compose -f ops/connector-edge/compose.connector-edge.json config -q   # needs the four *_DIR/NETWORK variables set to any value
+```

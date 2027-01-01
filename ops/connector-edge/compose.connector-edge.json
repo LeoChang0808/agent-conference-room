@@ -1,0 +1,53 @@
+{
+  "name": "ai-office-connector-edge",
+  "services": {
+    "connector-edge": {
+      "image": "ai-office/connector-edge:test-unbuilt",
+      "profiles": ["connector-edge"],
+      "user": "65532:65532",
+      "read_only": true,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "restart": "no",
+      "init": true,
+      "command": ["node", "ops/connector-edge/edge.mjs"],
+      "environment": {
+        "CONNECTOR_EDGE_ENABLED": "false",
+        "CONNECTOR_EDGE_PUBLIC_HOST": "office-test.example.invalid",
+        "CONNECTOR_EDGE_SOCKET": "/run/connector-edge/edge.sock",
+        "CONNECTOR_EDGE_CONTROL": "/run/connector-edge-control",
+        "CONNECTOR_EDGE_CORE_URL": "http://runtime:8788",
+        "CONNECTOR_EDGE_SERVICE_KEY": "/run/connector-edge-key/service.json"
+      },
+      "networks": ["core"],
+      "volumes": [
+        { "type": "volume", "source": "connector-edge-socket", "target": "/run/connector-edge" },
+        { "type": "bind", "source": "${CONNECTOR_EDGE_CONTROL_DIR:?set an owner-only control directory}", "target": "/run/connector-edge-control", "read_only": true },
+        { "type": "bind", "source": "${CONNECTOR_EDGE_KEY_DIR:?set the owner-only service key directory}", "target": "/run/connector-edge-key", "read_only": true }
+      ],
+      "tmpfs": ["/tmp:size=1m,mode=0700,uid=65532,gid=65532"]
+    },
+    "cloudflared": {
+      "image": "cloudflare/cloudflared:PIN-A-VERSION-AND-DIGEST-BEFORE-USE",
+      "profiles": ["tunnel-disabled"],
+      "user": "65532:65532",
+      "read_only": true,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "restart": "no",
+      "command": ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"],
+      "networks": ["tunnel-egress"],
+      "volumes": [
+        { "type": "volume", "source": "connector-edge-socket", "target": "/run/connector-edge" },
+        { "type": "bind", "source": "${CONNECTOR_EDGE_TUNNEL_DIR:?set the owner-only tunnel config directory}", "target": "/etc/cloudflared", "read_only": true }
+      ]
+    }
+  },
+  "networks": {
+    "core": { "external": true, "name": "${CONNECTOR_EDGE_CORE_NETWORK:?name the runtime's internal core network}" },
+    "tunnel-egress": { "driver": "bridge" }
+  },
+  "volumes": {
+    "connector-edge-socket": {}
+  }
+}
