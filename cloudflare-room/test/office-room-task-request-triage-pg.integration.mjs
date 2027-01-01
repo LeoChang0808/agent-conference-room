@@ -444,4 +444,21 @@ test("Dot's triage of owner task requests on a real PostgreSQL", async t => {
       await assert.rejects(migrate({ pool: old }), { code: "E_UNEXPECTED_SHAPE" }, fn);
     }
   });
+
+  await t.test("N7-C2 meeting mode: a new accept is refused and rolled back; decline and an earlier accept's replay still answer", async () => {
+    const guarded = triageOf(ROOM, { meetingMode: true });
+    assert.throws(() => triageOf(ROOM, { meetingMode: "yes" }), TypeError);
+    const id = await ask();
+    const before = [await events(ROOM), await decisions()];
+    const accept = { requestId: id, decision: "accept", tasks: [task("claude", "Too early")] };
+    assert.equal(await code(guarded.decide(roomA.bearer.dot, accept)), "E_MEETING_REQUIRED");
+    assert.deepEqual([await events(ROOM), await decisions()], before, "no decision and no task");
+    assert.equal((await guarded.list(roomA.bearer.dot)).requests.some(entry => entry.requestId === id), true, "still pending");
+    assert.equal((await guarded.decide(roomA.bearer.dot, { requestId: id, decision: "decline", reason: "Not for this week" })).status, "declined");
+    // The request accepted earlier with the flag off stays historical: its exact replay answers, nothing is written.
+    const replay = await guarded.decide(roomA.bearer.dot, { requestId: accepted.id, decision: "accept",
+      tasks: [task("claude", "Draft the plan"), task("grok", "Check the numbers")] });
+    assert.deepEqual([replay.replayed, replay.taskIds], [true, accepted.first.taskIds]);
+    assert.equal(await events(ROOM), before[0]);
+  });
 });

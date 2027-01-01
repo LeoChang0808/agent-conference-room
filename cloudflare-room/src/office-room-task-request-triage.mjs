@@ -448,8 +448,11 @@ const iso = ms => Number.isSafeInteger(ms) && ms > 0 ? new Date(ms).toISOString(
  * requestsPerMinute, cursorTtlMs, checkpoint); the gate itself is built per call over the joined store.
  * `faults` is a test seam: afterTask(n) may throw to simulate a crash after the n-th task write.
  */
-export function createTaskRequestTriage({ pool, environment, officeId, roomId, now, gate, enabled = false, faults } = {}) {
+export function createTaskRequestTriage({ pool, environment, officeId, roomId, now, gate, enabled = false, faults, meetingMode = false } = {}) {
   validPool(pool);
+  // N7-C2: with meeting mode on, tasks come only from a decided meeting (office-room-meeting-dispatch.mjs). A new
+  // accept here is refused and rolled back; a decline and an exact replay of an earlier accept still answer.
+  if (typeof meetingMode !== "boolean") throw new TypeError("Meeting mode must be explicit");
   if (enabled !== true || environment !== "test" || typeof officeId !== "string" || !TEST_SEAT_OFFICE.test(officeId) ||
       typeof roomId !== "string" || !TEST_SEAT_ROOM.test(roomId) || typeof now !== "function" || typeof gate?.checkpoint?.read !== "function" ||
       typeof gate.limits?.maxTextLength !== "number") {
@@ -508,6 +511,7 @@ export function createTaskRequestTriage({ pool, environment, officeId, roomId, n
         if (outcome?.outcome === "not_found") fail("E_REQUEST_NOT_FOUND", 404);
         if (outcome?.outcome === "conflict") fail("E_DECISION_CONFLICT", 409);
         if (outcome?.outcome !== "decided" && outcome?.outcome !== "replayed") fail("E_UNEXPECTED_RESULT", 503);
+        if (meetingMode && plan.decision === "accepted" && outcome.outcome === "decided") fail("E_MEETING_REQUIRED", 409);
         if (outcome.outcome === "decided" && plan.decision === "accepted") {
           for (const [i, task] of plan.tasks.entries()) {
             await seatGate.write(bearer, { schema: "ai-office.write.v1", synthetic: true, taskId: taskIds[i], attempt: 1,
