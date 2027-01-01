@@ -21,6 +21,13 @@
 //                     records the pair in the owner-only account config. It
 //                     creates no account, membership, session or grant.
 //
+// N7 B6: the owner's meeting status (office-account-meeting-status-pg.mjs) is off unless
+// AI_OFFICE_ACCOUNT_MEETING_STATUS is exactly "true" (only compose.account-meeting-status.json sets it) and Dot's
+// decisions are on. At start the service checks, on its own seat_account pool, that the reviewed function is in its exact
+// shape and that this role may EXECUTE it without a grant option; anything else refuses to start
+// (E_MEETING_STATUS_UNAVAILABLE). This service never migrates or grants it: both are separate operator steps. With it on,
+// the owner board also opens meeting-linked v2 task records (the room codec's opt-in; no grant).
+//
 // The default-off host-only browser preview (ACCOUNT-PREVIEW.md): only when
 // AI_OFFICE_ACCOUNT_PREVIEW_ENABLED is exactly "true" (compose.json sets "false"),
 // this service also starts the relay, an owner-only Unix socket on the
@@ -38,6 +45,7 @@ import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "..
 import { checkConsumeFunction, consumeOwnerClaim } from "../../cloudflare-room/src/office-account-owner-bootstrap.mjs";
 import { checkTaskRequestFunctions, createPgTaskRequestService } from "../../cloudflare-room/src/office-account-task-request.mjs";
 import { checkTriageFunctions, createPgTaskRequestDecisionReader } from "../../cloudflare-room/src/office-room-task-request-triage.mjs";
+import { checkOwnerMeetingStatusAccess, createPgOwnerMeetingStatusSource } from "../../cloudflare-room/src/office-account-meeting-status-pg.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { startAccountRelay } from "./account-preview.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
@@ -184,18 +192,26 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
       taskRequestDecisions = createPgTaskRequestDecisionReader({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
         officeId: room.officeId, roomId: room.roomId, enabled: true });
     }
+    // N7 B6: the owner's meeting status, explicit, default off, and only on the reviewed function with EXECUTE already granted.
+    let meetingStatus;
+    if (env.AI_OFFICE_ACCOUNT_MEETING_STATUS === "true") {
+      if (!taskRequestDecisions) throw coded("E_MEETING_STATUS_UNAVAILABLE");
+      if ((await checkOwnerMeetingStatusAccess({ pool })).ready !== true) throw coded("E_MEETING_STATUS_UNAVAILABLE");
+      meetingStatus = createPgOwnerMeetingStatusSource({ pool, environment: "test", accountOfficeId: account.accountOfficeId,
+        officeId: room.officeId, roomId: room.roomId, enabled: true });
+    }
     const common = { environment: "test", now, enabled: true };
     const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: sceneSvg !== undefined, sceneSvg,
       scope: { officeId: account.accountOfficeId, roomId: account.accountRoomId }, listenPort,
-      testSeatBoard: createPgTestSeatBoardReader({ pool, ...scope, now, enabled: true }),
+      testSeatBoard: createPgTestSeatBoardReader({ pool, ...scope, now, enabled: true, meetingTasks: meetingStatus !== undefined }),
       reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
       refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
       logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),
       ...(ownerClaim ? { ownerClaim } : {}), ...(taskRequests ? { taskRequests } : {}),
-      ...(taskRequestDecisions ? { taskRequestDecisions } : {}) });
+      ...(taskRequestDecisions ? { taskRequestDecisions } : {}), ...(meetingStatus ? { meetingStatus } : {}) });
     const origin = await server.start();
     return { origin, officePage: sceneSvg !== undefined, claimRoute: ownerClaim !== undefined,
-      taskRequests: taskRequests !== undefined, close: async () => { await server.close(); await pool.end(); } };
+      taskRequests: taskRequests !== undefined, meetingStatus: meetingStatus !== undefined, close: async () => { await server.close(); await pool.end(); } };
   } catch (error) {
     await pool.end();
     throw error;
@@ -221,6 +237,7 @@ export async function runAccount({ signal, say, paths, env = process.env }) {
     say(account.officePage ? "seat_runtime_account_ready" : "seat_runtime_account_ready_no_office_page");
     if (account.claimRoute) say("seat_runtime_account_owner_claim_route_on");
     if (account.taskRequests) say("seat_runtime_account_task_requests_on");
+    if (account.meetingStatus) say("seat_runtime_account_meeting_status_on");
     if (relay) say("seat_runtime_account_preview_relay_on");
     await untilAborted(signal);
   } finally {

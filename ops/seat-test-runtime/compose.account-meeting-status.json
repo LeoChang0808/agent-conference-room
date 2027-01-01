@@ -1,0 +1,9 @@
+{
+  "services": {
+    "account": {
+      "environment": {
+        "AI_OFFICE_ACCOUNT_MEETING_STATUS": "true"
+      }
+    }
+  }
+}

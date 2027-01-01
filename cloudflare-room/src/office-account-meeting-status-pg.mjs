@@ -348,6 +348,26 @@ export async function migrateOwnerMeetingStatus({ pool } = {}) {
   }, false);
 }
 
+/**
+ * B6, the Account service's boot check on its own seat_account pool: { ready: true } only when the function is in its
+ * exact reviewed shape and the connected role may EXECUTE it without a grant option; { ready: false, reason } otherwise.
+ * Reads the catalog only; grants nothing.
+ */
+export async function checkOwnerMeetingStatusAccess({ pool } = {}) {
+  validPool(pool);
+  return transaction(pool, async client => {
+    const state = await ownerMeetingStatusFunctionState(client);
+    if (state !== "current") return { ready: false, reason: state === "absent" ? "function_absent" : "function_unexpected" };
+    const { rows: [row] } = await client.query(`SELECT
+        pg_catalog.has_function_privilege(current_user, $1::regprocedure, 'EXECUTE')::text AS execute,
+        pg_catalog.has_function_privilege(current_user, $1::regprocedure, 'EXECUTE WITH GRANT OPTION')::text AS grant_option`,
+    [OWNER_MEETING_STATUS_SIGNATURE]);
+    if (row?.execute !== "true") return { ready: false, reason: "no_execute" };
+    if (row.grant_option !== "false") return { ready: false, reason: "grant_option" };
+    return { ready: true };
+  }, true);
+}
+
 export async function checkOwnerMeetingStatusFunction({ pool } = {}) {
   validPool(pool);
   return transaction(pool, async client => ({ state: await ownerMeetingStatusFunctionState(client) }), true);
