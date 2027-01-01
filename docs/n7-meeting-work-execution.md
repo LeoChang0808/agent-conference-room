@@ -38,7 +38,7 @@ explicitly; never truncate, collapse, invent or disguise workstreams.
 Stable task ID: `tr-<request UUID>-<ordinal 1..3>`; initial event `tr-created`,
 attempt 1, expected version 0. An identical creation replay returns the
 original event/ID without another write. A pre-existing legacy v1 task under
-that ID conflicts; it is never overwritten or upgraded. Strict meeting mode
+that ID conflicts; it is never overwritten or upgraded. The initial `meetingTasks` opt-in
 reserves only *new* ordinary creation in this exact namespace; historical
 ordinary v1 reads and exact replays keep their original behavior. Existing
 ordinary task.created still cannot take Dot or a meeting link.
@@ -114,3 +114,42 @@ N7 proof rejects stale/unbound meetings at creation; once a linked task was
 legitimately dispatched, each actual execution/review actor must hold the
 current P1 authority for that seat at the time of its transition, even if
 credentials later rotate. No production activation.
+
+
+## N7-STRICT enforcement (source-only follow-on)
+
+The additional default-false **server-only** option `meetingOnlyCreation: true`
+requires `meetingTasks: true` in the real-seat Test task model/service/P1 gate.
+It is not a runtime switch, external request property, new scope or transport
+operation. In this mode every fresh ordinary `task.created` is denied,
+including arbitrary IDs outside the meeting namespace, after checking exact
+historical idempotency. The model returns `E_MEETING_ONLY_CREATION` (409);
+normal legacy v1 reads/transitions and exact creation replay remain available.
+Changed content under an old event ID remains `E_IDEMPOTENCY_MISMATCH`, not an
+authorization. Mode OFF and the earlier `meetingTasks`-alone behavior are unchanged.
+The internal joined `createMeetingTask` path still works with a current
+decided plan and all its existing constraints, including the three-slot cap.
+
+P1 admission already increments its existing rate-window counter before a
+model operation; domain rejections write the existing audit record and
+preserve no task/assignment, event sequence, idempotency record, inbox or
+outbox effects. An exact replay retains the original result and counts toward
+the existing rate window; no additional audit/event/assignment is created.
+A malformed/unauthenticated gate request remains governed by existing P1 rules.
+
+The room port now registers the original live transaction handle in a private
+WeakMap while its callback is active and removes it in the finally block. The
+internal create gate checks exact-handle identity, environment/office/room
+binding, explicit `meetingTaskRecords`, and meeting-codec opt-in **before
+reading any record or using any caller-supplied method**. An expired, copied,
+wrapped, unregistered, foreign-room, or legacy/non-meeting port handle fails
+closed. The real creation proof separately validates the actual stored
+meeting shape using the reviewed codec; the registry is not proof that an
+arbitrary codec function is correct. The internal boolean predicate is not an
+authorization, scope, token or externally reachable operation.
+
+C2 must pass the original `tx` from the already-joined room-port callback,
+not a wrapper. The registry can establish live scoped port identity, not
+that the caller has locked its Account request or will stage the entire N3
+decision/plan together. Those orchestration responsibilities remain mandatory;
+no independent nested commit is introduced or allowed by the create method.
