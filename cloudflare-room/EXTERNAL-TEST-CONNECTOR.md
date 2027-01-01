@@ -6,7 +6,7 @@
 |---|---|
 | `src/office-connector-edge.mjs` | `createConnectorEdge`：exact Host、exact path 白名單，`/mcp` 原封不動交給既有 gateway；可選的 Duet OAuth 配對前端；`sealPairing`／`openPairing`；記憶體與檔案 pairing store |
 | `src/office-connector-pairing-cli.mjs` | 本機 operator 指令 `seal`：把已發好的 seat bearer 用一次性配對碼封起來 |
-| `test/office-connector-edge.test.mjs` | 17 個離線測試，用真的 `createOfficeMcpGateway` 加假的 seat gate |
+| `test/office-connector-edge.test.mjs` | 24 個離線測試，用真的 `createOfficeMcpGateway` 加假的 seat gate（同一個假 gate 也回答 edge 的 inspect） |
 | `../tests/portable-connector-edge/cloudflared-config.example.yml` | tunnel ingress 範例（佔位主機名 `office-test.example.invalid`，無 tunnel ID、無憑證） |
 
 沒有改任何既有檔案；gateway、seat authority、core adapter、`ops/seat-test-runtime/`、account／UI、outbox／worker／wake 都沒動。需要別人改的地方列在最後「需要的既有檔案變更（未做）」。
@@ -41,11 +41,14 @@
 ## 2. 選擇
 
 - **Grok Bot：固定 per-seat bearer header。** `Authorization: Bearer aot_…`，由本機 operator 發（既有 seat authority，最長 24 小時，第一次 Test 建議 2–4 小時），Leo 自己貼進 Grok 的 custom connector header。gateway 一行都不用改，edge 只做 Host／path 白名單。OAuth 前端關閉。
-- **Claude Duet：最小 OAuth 配對前端。** 文件上 Pro／Max 帳號的 custom connector 只有 OAuth 可用（固定 header 是限量 beta），所以 Duet 需要 OAuth。做法刻意縮到最小：
-  - **預先註冊的 public client**：只接受一個固定 client ID（Leo 在 Claude 的「Use your own OAuth client」輸入）和唯一的 redirect URI `https://claude.ai/api/mcp/auth_callback`。**沒有 DCR 註冊端點，也不支援 CIMD**（CIMD 需要我們的 server 主動去抓 client 的 URL，是一條外部連線）。
+- **Claude Duet：最小 OAuth 配對前端，只給 Claude 席位和 Claude 的 hosted client。** 文件上 Pro／Max 帳號的 custom connector 只有 OAuth 可用（固定 header 是限量 beta），所以 Duet 需要 OAuth。做法刻意縮到最小：
+  - **只有一種 client**：一個固定 client ID（Leo 在 Claude 的「Use your own OAuth client」輸入），redirect URI 寫死為 `CLAUDE_HOSTED_REDIRECT_URI`（`https://claude.ai/api/mcp/auth_callback`），設定裡不能換 redirect URI 或 seat（多給欄位就建構失敗）。**沒有 DCR 註冊端點，也不支援 CIMD**（CIMD 需要我們的 server 主動去抓 client 的 URL，是一條外部連線）。Claude Code 的 loopback 與其他任何 redirect 都拒絕。
   - **不在網路上發憑證。** access token 就是 operator 已在本機發好的 Claude 席位 `aot_` bearer。operator 用 `office-connector-pairing-cli.mjs seal` 把它以 AES-256-GCM 封起來，金鑰由一次性配對碼（`aop_` + 128 bit）經 HKDF 導出，AAD 綁定 seat、client ID 和到期時間。記錄裡沒有明文 bearer，也沒有配對碼的 digest；配對碼只印在 operator 終端機一次，Leo 在 consent 頁輸入。
-  - 配對最長 15 分鐘、用一次就燒掉，錯誤次數達上限也燒掉。authorization code 60 秒、只能用一次（錯的嘗試也會花掉它）。只收 S256。
-  - **沒有 refresh token。** `expires_in` 是 bearer 剩下的秒數（少於 60 秒就拒絕發）。到期或撤銷後，operator 重新 issue、重新 seal，Leo 在 Claude 按 Reconnect。
+  - **記錄上的 "claude" 不算數，由可信的 seat gate 決定。** edge 注入 core gate 的 `inspect`（與 gateway 用的同一個 client）。發 authorization code 之前、換 token 時，各問一次：必須是現在有效的憑證、`seat === "claude"`、恰好四個 seat scope、帶 gate 自己的到期時間且至少還有 60 秒。不符、撤銷、換發、未知、逾時（`callTimeoutMs`）或 gate 丟錯，一律不發；不小心封進 Dot 或 Grok 的 bearer 會被拒，配對照樣作廢。`expires_in` 用 gate 的到期時間，不用 operator 填的。
+  - **scope 不虛報。** 憑證實際有四個 scope，所以授權請求只能不帶 scope 或恰好要這四個（順序不拘）；要更少或多要（例如 `offline_access`）都拒絕。token 回的 `scope` 就是這四個。
+  - **配對只能用一次，而且只有一個贏家。** 讀取與消耗在程序內排隊，一次一個；store 的 `consume(id, handle)` 只有在移除的正是剛讀到的那一份時才回 true。檔案 store 先把檔案原子地 rename 到旁邊，再核對 ID、dev、inode、birth time、大小和修改時間；任何一項不同（中途被替換或還原）就回 false，檔案留在旁邊不刪除。消耗過的 ID 記到它到期為止，還原回來的舊配對不會再被接受。兩個同時送出的正確配對碼只有一個拿到 code。
+  - 配對最長 15 分鐘；錯誤次數達上限也作廢。authorization code 60 秒、只能用一次（錯的嘗試也會花掉它）。只收 S256。
+  - **沒有 refresh token。** 到期或撤銷後，operator 重新 issue、重新 seal，Leo 在 Claude 按 Reconnect。
   - 如果 Leo 的 Claude 帳號其實看得到 Request headers，Duet 也可以改用和 Grok 一樣的固定 header，OAuth 前端保持關閉。
 
 ## 3. 路徑與主機白名單
@@ -86,10 +89,10 @@ consent 頁：CSP `default-src 'none'; form-action 'self' https://claude.ai; fra
 6. 由 Dot 建一個無害的 Test 任務指派給 Grok，看 Grok 讀到並回報。記錄第一次請求被拒的原因（header、協定版本、GET），不要臨時放寬。
 
 階段 2，Claude Duet：
-1. 選一個 client ID（例如 `aioffice-duet-test`），在 edge 設定 `oauth: { enabled: true, seat: "claude", clientId, redirectUri: CLAUDE_HOSTED_REDIRECT_URI, pairings: createFilePairingStore("<path>"), limits }`；tunnel 換成階段 2 規則和 WAF 規則。
+1. 選一個 client ID（例如 `aioffice-duet-test`），在 edge 設定 `oauth: { enabled: true, clientId, pairings: createFilePairingStore("<path>"), inspect: coreGateClient.inspect, limits }` 並給 `sleep`；tunnel 換成階段 2 規則和 WAF 規則。**前提：seat gate 的 inspect 要回 `expiresAt`（見第 8 節），否則 edge 一律拒絕、不發 token。**
 2. operator `issue` Claude 席位，把 bearer 寫進 0600 檔，然後：
    `node src/office-connector-pairing-cli.mjs seal --seat claude --client-id <ID> --bearer-file <bearer 檔> --bearer-expires-at <issue 回傳的到期時間 ISO> --out <pairing 檔> --ttl-minutes 10`
-   終端機印一次配對碼；pairing 檔必須是 edge 行程使用者擁有的 0600 一般檔（不是連結），edge 用過就刪掉它。bearer 檔由 operator 自己刪。
+   bearer 檔必須是 operator 自己擁有、恰好 0600、只有一個 link、不是符號連結的一般檔；`--out` 所在目錄必須是 operator 擁有且只有 owner 能進（沒有 group/other 權限）。指令絕不覆寫，終端機印一次配對碼。pairing 檔與目錄也必須由 edge 行程的使用者擁有（同樣的 0600／owner-only 規則），edge 用過就移除它。bearer 檔由 operator 自己刪。指令本身無法判斷 bearer 屬於哪個席位，由 edge 問 gate。
 3. Leo 在 Claude 的 Customize > Connectors > Add custom connector：URL `https://<HOST>/mcp`、Sign in now、Use your own OAuth client、輸入 client ID、secret 留空。按 Connect，在 consent 頁輸入配對碼。
 4. 由 Dot 建一個 Test 任務指派給 Claude，從 Duet 叫它處理。
 
@@ -104,7 +107,10 @@ consent 頁：CSP `default-src 'none'; form-action 'self' https://claude.ai; fra
 - **沒有 refresh token**：每次 bearer 到期（最長 24 小時）Leo 都要重新配對。這是刻意的（不在網路上發憑證），代價是操作次數。
 - **OAuth 狀態在單一程序記憶體裡**：多個 edge 實例之間不共享，重啟會清掉進行中的授權（Leo 重按 Connect 即可）。
 - **pairing 檔的擺放**：operator 寫、edge 讀和刪，兩邊要共用一個目錄；哪個 volume、哪個 uid，屬於 runtime 擁有者的決定。
-- **token 端點不驗證 client secret**（public client + PKCE，這是 Claude 文件對 CIMD／DCR 的預期）。保護來自一次性配對碼、S256、單次 code 和 exact redirect URI。
+- **token 端點不驗證 client secret**（public client + PKCE，這是 Claude 文件對 CIMD／DCR 的預期）。保護來自一次性配對碼、S256、單次 code、exact redirect URI，以及兩次可信 gate 檢查。
+- **單一贏家只在一個 edge 程序內加上檔案 rename 保證。** 多個 edge 程序共用同一個 pairing 檔時，rename 仍只讓一個成功；消耗過的 ID 清單不跨程序、重啟就清空（配對本身最長 15 分鐘）。
+- **檔案身分比對**靠 dev、inode、birth time、大小、修改時間；不支援 birth time 的檔案系統上，刪掉再寫同內容、同時間、又重用同一 inode 的替換理論上分不出來（ext4、tmpfs 有 birth time）。
+- **`X-Forwarded-Proto` 本身不是證明。** edge 只把它當防呆；真正的保證要靠部署讓 tunnel 成為唯一能連到 edge 的對象（第二步的 runtime 接線處理）。
 - Grok 的 OAuth 沒有做；官方沒寫 redirect URI，固定 header 已經足夠。
 - 沒有做 Dot 自己席位的外部接入（Dot 的執行環境另定）。
 
@@ -117,6 +123,7 @@ consent 頁：CSP `default-src 'none'; form-action 'self' https://claude.ai; fra
 5. **用量**：provider 呼叫只用各方案內含額度，不另外付費。
 6. **停止開關與 checkpoint**：誰持有 kill switch、外部 checkpoint 檔放哪（沿用 real-seat brief 的第 6 項）。
 7. **放寬 header 白名單或協定版本**（只有在第一次連線實際被拒時才需要）：屬於 gateway 程式碼的變更，需要另外核准和審查。
+8. **seat gate 的 inspect 多回 `expiresAt`**（第 8 節的一行變更）：P1 共用檔，要由擁有者改並審查；Duet 的 OAuth 在這之前一律拒絕。
 
 ## 8. 需要的既有檔案變更（未做，交給擁有者）
 
@@ -130,13 +137,19 @@ consent 頁：CSP `default-src 'none'; form-action 'self' https://claude.ai; fra
   ```
   服務名 `office-connector-edge`，只在 `edge` 網路（加上既有連到 core 的網路），沒有 `ports`。cloudflared 放在停用的 profile、沒有 token。Dockerfile 要多 COPY 兩個新檔。
 - **`src/office-mcp-gateway.mjs`**：階段 1、2 都不需要改。只有第一次實測被拒時，才可能要加 header 或協定版本（第 7 節第 7 項）。
-- **seat authority／operator CLI**：不需要改；`issue` 已回傳 `expiresAt`，直接給 `seal` 用。
+- **seat gate 的 `inspect`（`src/office-room-seat-credential.mjs`，P1 的共用檔）**：要多回一個欄位，Duet 才能用。現在回 `{ seat, scopes }`；需要改成
+  ```js
+  return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))),
+    expiresAt: Math.min(value.expiresAt, grant.expiresAt) });
+  ```
+  core adapter 與 client 原樣轉傳 `result`，gateway 只看 `seat`、`scopes`，所以其他地方不用動；要補一個測試確認欄位存在且等於兩者較小值。沒改之前 edge 的 OAuth 一律拒絕（fail closed），Grok 的固定 header 不受影響。
+- **seat authority／operator CLI**：不需要改；`issue` 已回傳 `expiresAt`，直接給 `seal` 用（只當封裝上限，真正的到期由 gate 決定）。
 
 ## 測試
 
 ```sh
 cd cloudflare-room
-node --test test/office-connector-edge.test.mjs   # 17，不需資料庫、套件、網路或 socket
+node --test test/office-connector-edge.test.mjs   # 24，不需資料庫、套件、網路或 socket
 ```
 
-涵蓋：建構檢查、預設關閉與 kill switch（不碰 gateway）、Host／HTTPS／路徑白名單（含編碼、斜線、query 變體）、Grok 固定 bearer 經 edge 由真 gateway 開 session、gateway 自己的 Origin／cookie／GET 拒絕仍然有效、OAuth 開啟時 401 的 metadata 指標、兩份 metadata 的確切內容、完整 Duet 配對流程（consent → 302 帶 code/state/iss → PKCE 換 token → 用拿到的 bearer 開 gateway session）、錯誤 client／redirect 不轉址、弱請求（plain、缺 challenge、錯 resource、`offline_access`、重複參數）、CSRF、錯配對碼燒掉 pairing、各種到期、token 端點的 PKCE／client／redirect／grant type／瀏覽器呼叫、速率、封裝與解封、檔案 store 權限與連結、operator 指令、gateway Node listener 服務 edge（含無 body 的瀏覽器 GET）、tunnel 範例的正規式與 `EDGE_PATHS` 一致。
+涵蓋：並行的同一配對碼只有一個 code、程序內讀取與消耗不重疊、store 輸掉消耗競爭或被還原時 fail closed、Dot／Grok／未知／撤銷／scope 少或多／沒有到期時間／快到期／seat 答錯的 bearer 都拿不到 code、inspect 進行中開 kill switch 或撤銷或換席、inspect 逾時、檔案 store 的權限（0600、owner-only 目錄、硬連結、符號連結）與替換偵測、建構檢查（任意 redirect URI 與 seat 欄位被拒）、預設關閉與 kill switch（不碰 gateway）、Host／HTTPS／路徑白名單（含編碼、斜線、query 變體）、Grok 固定 bearer 經 edge 由真 gateway 開 session、gateway 自己的 Origin／cookie／GET 拒絕仍然有效、OAuth 開啟時 401 的 metadata 指標、兩份 metadata 的確切內容、完整 Duet 配對流程（consent → 302 帶 code/state/iss → PKCE 換 token → 用拿到的 bearer 開 gateway session）、錯誤 client／redirect 不轉址、弱請求（plain、缺 challenge、錯 resource、`offline_access`、重複參數）、CSRF、錯配對碼燒掉 pairing、各種到期、token 端點的 PKCE／client／redirect／grant type／瀏覽器呼叫、速率、封裝與解封、檔案 store 權限與連結、operator 指令、gateway Node listener 服務 edge（含無 body 的瀏覽器 GET）、tunnel 範例的正規式與 `EDGE_PATHS` 一致。
