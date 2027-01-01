@@ -1,0 +1,6 @@
+**
+!ops/
+!ops/connector-ingress-canary/
+!ops/connector-ingress-canary/synthetic-origin.mjs
+!ops/connector-ingress-canary/Dockerfile.origin
+!ops/connector-ingress-canary/Dockerfile.origin.dockerignore
