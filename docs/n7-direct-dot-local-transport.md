@@ -40,3 +40,26 @@ Offline review:
 - existing PG17 full-ingress fixture with ROOM_DIRECT_DOT=true, in a new isolated network-none test container.
   This exercises actual signed core, real PostgreSQL, distinct sockets, full three-seat meeting/dispatch/work/review,
   owner readback, restart and negative mTLS/remote Dot denial; credentials/providers remain fictional in the fixture.
+
+## One-shot local Dot client
+
+`ops/connector-edge/local-dot-client.mjs` is separate from the Edge image; mount this exact reviewed file read-only
+into a disposable cached official Node container. It checks the actual socket and directory ownership/modes and
+reads only an owner0600, single-link local bearer file. It accepts exactly one tools/list or tools/call JSON command
+on stdin, initializes/acknowledges a session, calls once, then attempts DELETE/204 session cleanup. It never retries
+an uncertain operation, never prints any bearer, and reports a failure's outcome as unknown when tool delivery
+may have occurred. Every request has an absolute eight-second deadline and a bounded response. No TCP fallback.
+
+Example after explicit real-seat grant, only from the authorized Dot runner (the shell variable includes **path only**):
+```bash
+printf '%s\n' '{"method":"tools/list"}' | docker run --rm -i --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user "$(id -u):$(id -g)" --log-driver none \
+  --mount "type=volume,source=<dedicated-direct-dot-volume>,target=/run/direct-dot,readonly" \
+  --mount "type=bind,source=$DOT_BEARER_FILE,target=/run/dot-bearer,readonly" \
+  --mount "type=bind,source=$PWD/ops/connector-edge/local-dot-client.mjs,target=/fixture/client.mjs,readonly" \
+  -e DOT_DIRECT_HOST=<exact-approved-worker-host> \
+  --entrypoint node node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 /fixture/client.mjs
+```
+For one scoped call, replace the stdin JSON with e.g. `{"method":"tools/call","name":"office_task_requests_pending","arguments":{}}`.
+Only the authenticated local runner reads the bearer; do not mount the public origin, keys, pairing, DB or Docker socket.
+Do not act on unknown outcomes by blindly retrying; read authoritative state using a new read-only call.

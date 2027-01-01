@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {request} from "node:http";
 import {loadEdgeConfig,startConnectorEdge} from "./edge.mjs";
+import {runLocalDot} from "./local-dot-client.mjs";
 import {GATEWAY_PROTOCOL_VERSIONS} from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 const HOST="office-test.example.invalid";
 const creds={dot:"aot_"+"d".repeat(43),claude:"aot_"+"c".repeat(43),grok:"aot_"+"g".repeat(43)};
@@ -64,4 +65,23 @@ test("direct socket alias or unsafe owner directory refuses before public listen
   await assert.rejects(startConnectorEdge(loadEdgeConfig({...w.env,CONNECTOR_EDGE_DOT_DIRECT_SOCKET:join(alias,"dot.sock")}),{gate}));
   await assert.rejects(stat(w.env.CONNECTOR_EDGE_SOCKET),{code:"ENOENT"});
  }finally{await w.close();}
+});
+
+test("local one-shot CLI uses only owner file, lists/calls, closes every session; no token returned",async()=>{
+ const w=await fixture();let run;
+ try{
+  run=await startConnectorEdge(loadEdgeConfig(w.env),{gate});await writeFile(join(w.dirs.control,"run"),"");
+  const bearerPath=join(w.root,"bearer");await writeFile(bearerPath,creds.dot+"\n",{mode:0o600});
+  const args={socketPath:w.env.CONNECTOR_EDGE_DOT_DIRECT_SOCKET,bearerPath,host:HOST};
+  for(let i=0;i<3;i++){
+   const result=await runLocalDot({...args,input:{method:"tools/list"}});
+   assert.equal(result.httpStatus,200);assert.equal(result.sessionCleanup,"closed");assert.ok(result.reply.result.tools.some(x=>x.name==="office_task_read"));assert.doesNotMatch(JSON.stringify(result),/aot_/);
+  }
+  const called=await runLocalDot({...args,input:{method:"tools/call",name:"office_task_read",arguments:{taskId:"fictional"}}});
+  assert.equal(called.httpStatus,200);assert.equal(called.sessionCleanup,"closed");
+  await assert.rejects(runLocalDot({...args,input:{method:"tools/call",name:"office_task_read",arguments:{taskId:creds.dot}}}),{code:"E_INPUT"});
+  await chmod(bearerPath,0o644);await assert.rejects(runLocalDot({...args,input:{method:"tools/list"}}),{code:"E_BEARER_FILE"});
+  await chmod(bearerPath,0o600);await writeFile(bearerPath,creds.grok+"\n");
+  await assert.rejects(runLocalDot({...args,input:{method:"tools/list"}}),{code:"E_INITIALIZE"});
+ }finally{await run?.close();await w.close();}
 });
