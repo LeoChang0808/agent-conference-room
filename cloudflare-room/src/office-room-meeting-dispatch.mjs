@@ -14,12 +14,14 @@
 //   decideRequest(input)      N3's reviewed decide function (binds and locks the pending owner request):
 //                             { outcome: "decided" | "replayed" | "conflict" | "not_found", taskIds, decidedAt },
 //                             input { requestId, planHash, taskIds }
-//   roomTx                    the already-held scoped room port transaction handle (openStore with
-//                             meetingTaskRecords and meetingRecordCheck, then .transaction), for the gate below
-// gate.createMeetingTask(bearer, { requestId, ordinal }, roomTx) is the P1 gate's internal-only meeting task creation
-// (N7-WORK, injected until it lands): it re-validates Dot's write and the whole decided plan, derives every task field
-// from the proof (owner, verifier, acceptance, delegate; the caller chooses none) and writes tr-<requestId>-<ordinal>
-// in the same roomTx, without committing. Any error it throws is passed on and rolls everything back.
+//   roomTx                    the original, already-held scoped room port transaction handle (openStore with
+//                             meetingTaskRecords and meetingRecordCheck, then .transaction), passed on unchanged
+//   createMeetingTask(bearer, { requestId, ordinal }, roomTx)   the P1 gate's internal-only N7-WORK creation, from
+//                             the gate built on this same joined transaction: it re-validates Dot's write and the
+//                             whole decided plan, derives every task field from the proof (owner, verifier,
+//                             acceptance, delegate; the caller chooses none) and writes tr-<requestId>-<ordinal> in
+//                             roomTx, without committing. Any error it throws is passed on and rolls everything back.
+// office-room-meeting-dispatch-pg.mjs builds this on PostgreSQL.
 // The proof is the N7 server-only helper readCurrentMeetingDecisionForDispatch({ scope, requestId, bearer, tx,
 // expected? }) -> { requestId, version, decision }, called inside this transaction: it authenticates Dot's current
 // write, validates the exact request-keyed decided v2 thread and a fresh all-seat pin, and creates nothing. It is called before any task is created and again before commit with expected: the first
@@ -120,10 +122,10 @@ function helperResult(value, requestId) {
 }
 
 /** One room's dispatch. Off unless enabled is exactly true. */
-export function createMeetingDispatch({ runInRoom, gate, environment, officeId, roomId, enabled = false, faults } = {}) {
-  if (typeof runInRoom !== "function" || typeof gate?.createMeetingTask !== "function" || environment !== "test" || typeof officeId !== "string" ||
+export function createMeetingDispatch({ runInRoom, environment, officeId, roomId, enabled = false, faults } = {}) {
+  if (typeof runInRoom !== "function" || environment !== "test" || typeof officeId !== "string" ||
     !TEST_OFFICE.test(officeId) || typeof roomId !== "string" || !TEST_ROOM.test(roomId)) {
-    throw new TypeError("An explicit real-seat Test room, its transaction and the gate's meeting task creation are required");
+    throw new TypeError("An explicit real-seat Test room and its transaction are required");
   }
   const scope = Object.freeze({ environment, officeId, roomId });
   async function dot(tx, bearer) {
@@ -180,7 +182,7 @@ export function createMeetingDispatch({ runInRoom, gate, environment, officeId, 
         if (first.version !== stored.version || !same(first.decision, stored.decision)) fail("E_UNEXPECTED_STATE", 500);
         // The gate derives each task from the proof; only the request and the ordinal are passed. Errors propagate.
         for (const entry of plan) {
-          await gate.createMeetingTask(bearer, { requestId, ordinal: entry.ordinal }, tx.roomTx);
+          await tx.createMeetingTask(bearer, { requestId, ordinal: entry.ordinal }, tx.roomTx);
           await faults?.afterTask?.(entry.ordinal);
         }
         // Before the single commit, under the same lock: the whole plan proved again (same decision, current pin).

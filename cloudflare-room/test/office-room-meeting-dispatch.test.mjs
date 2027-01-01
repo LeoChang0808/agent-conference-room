@@ -66,6 +66,7 @@ function world() {
   let hooks = {};
   // The gate's internal meeting task creation: re-proves the decided plan on the same roomTx and derives every field.
   const gate = { createMeetingTask: async (bearer, input, roomTx) => {
+    assert.equal(typeof roomTx.put, "function", "the original room transaction is passed on");
     assert.deepEqual(Object.keys(input).sort(), ["ordinal", "requestId"], "the caller passes no owner or verifier");
     const { requestId, ordinal } = input;
     await hooks.gateFail?.(ordinal);
@@ -80,7 +81,8 @@ function world() {
         ...(item.delegate ? { delegate: item.delegate } : {}) } });
     return { taskId };
   } };
-  const dispatch = createMeetingDispatch({ runInRoom: work => runInRoom(work, copy => ({ ...n3(copy), ...hooks.tx?.(copy) })), gate, ...ROOM, enabled: true,
+  const dispatch = createMeetingDispatch({ runInRoom: work => runInRoom(work, copy => ({ ...n3(copy), createMeetingTask: gate.createMeetingTask,
+    ...hooks.tx?.(copy) })), ...ROOM, enabled: true,
     faults: { afterTask: n => hooks.afterTask?.(n) } });
   return { threads, dispatch, seats, state, pending, data: () => data, set hooks(value) { hooks = value; } };
 }
@@ -104,12 +106,11 @@ const tasksFor = (w, requestId = REQUEST) => {
 };
 const written = w => [...w.data().keys()].filter(key => key.startsWith("task:") || key.startsWith("decision:")).sort();
 
-test("off unless enabled; an explicit Test room, its transaction and the gate's meeting task creation are required", async () => {
-  const off = createMeetingDispatch({ runInRoom: () => assert.fail("no transaction"), gate: { createMeetingTask() {} }, ...ROOM });
+test("off unless enabled; an explicit Test room and its transaction are required", async () => {
+  const off = createMeetingDispatch({ runInRoom: () => assert.fail("no transaction"), ...ROOM });
   assert.equal(await code(off.dispatch(BEARER.dot, { requestId: REQUEST, tasks: [] })), "E_FEATURE_DISABLED");
-  for (const options of [{ officeId: "office-syn-a" }, { roomId: "room-syn-a" }, { environment: "production" }, { runInRoom: undefined },
-    { gate: {} }]) {
-    assert.throws(() => createMeetingDispatch({ runInRoom: () => {}, gate: { createMeetingTask() {} }, ...ROOM, enabled: true, ...options }), TypeError);
+  for (const options of [{ officeId: "office-syn-a" }, { roomId: "room-syn-a" }, { environment: "production" }, { runInRoom: undefined }]) {
+    assert.throws(() => createMeetingDispatch({ runInRoom: () => {}, ...ROOM, enabled: true, ...options }), TypeError);
   }
 });
 

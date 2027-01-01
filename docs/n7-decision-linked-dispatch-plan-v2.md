@@ -135,3 +135,13 @@ Dot closes each task only after its verifier has attested the current report.
 **Limits.** The cap is N3's existing 3 tasks (no migration). The N3 `meetingMode` guard stays; Dot's direct ordinary
 task creation in strict mode is guarded by the gate (N7-WORK) and the runtime wiring (A2). Old `tr-` v1 records and
 N3 replays are unchanged.
+
+## C4: on the actual N7-WORK gate and PostgreSQL (current)
+
+`office-room-meeting-dispatch-pg.mjs` runs the dispatch in one joined room transaction: N3's `inRoomTransaction`; the
+real-seat P1 gate built on that transaction with `meetingTasks`, `internalMeetingTaskCreate` and
+`internalMeetingAuthority`; the room port opened with `meetingTaskRecords` and the N7 meeting record check; N3's
+reviewed decide function on the same connection. The original port transaction handle goes to
+`createMeetingTask` unchanged (no copy or wrapper), so the gate's planned `meetingOnlyCreation` handle check can apply.
+The dispatcher now takes `createMeetingTask` from the transaction (the gate is built per transaction), not from its
+constructor. No new grant: core needs only its existing EXECUTE on N3's decide function.
