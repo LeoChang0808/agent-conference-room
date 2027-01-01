@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {writeFileSync,existsSync,lstatSync,realpathSync,readFileSync,openSync,fstatSync,closeSync,constants} from 'node:fs';
-import {resolve,dirname,basename} from 'node:path';
+import {resolve,dirname,basename,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {performance} from 'node:perf_hooks';
 import {createRenewableLease} from './renewable-lease.mjs';
@@ -112,26 +112,44 @@ function readPlan(p){
   const raw=readFileSync(fd,'utf8');assert.equal(Buffer.byteLength(raw),st.size);return JSON.parse(raw);
  }finally{closeSync(fd);}
 }
+// A two-step interlock avoids a stale "not started" observation spanning
+// multiple Docker inspect calls. Launcher must not start until our exclusive
+// armed marker is present; if it starts before arm, verification refuses.
+function startRequested(p){
+ try{
+  const fd=openSync(p.startedPath,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{const s=fstatSync(fd);assert.ok(s.isFile()&&s.uid===process.getuid()&&s.nlink===1&&(s.mode&0o777)===0o600&&s.size===6);
+   assert.equal(readFileSync(fd,'utf8'),'start\n');return true;
+  }finally{closeSync(fd);}
+ }catch(e){if(e.code==='ENOENT')return false;throw e;}
+}
 export async function superviseRenewable(plan,{adapter=docker,alive=processAlive,sleep=ms=>new Promise(r=>setTimeout(r,ms)),
   readLease,readSession,clock}={}){
  const p=validateRenewableWatchdogPlan(plan),uid=process.getuid(),getLease=readLease??(()=>readTrustedLease(p.leaseDir,uid)),
   getSession=readSession??(()=>readTrustedLease(p.leaseDir,uid,'session.json'));
- let lease;const started=performance.now();let reason='lease_or_deadline',ready=false,seenRunning=false,startMarkerAt=null;
+ let lease;const started=performance.now(),armedPath=join(dirname(p.readyPath),'armed');let reason='lease_or_deadline',ready=false,seenRunning=false,startMarkerAt=null;
  try{
   const sessionRaw=getSession();assert.equal(sha(sessionRaw),p.sessionSha);
   lease=createRenewableLease(JSON.parse(sessionRaw),getLease(),clock);
+  assert.ok(!existsSync(p.startedPath)&&!existsSync(armedPath));
   verifyScope(p,adapter);assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
   writeFileSync(p.readyPath,'renewable-watchdog-ready\n',{mode:0o600,flag:'wx'});ready=true;
   for(;;){
    if(!alive(p.producerPid,p.producerStart)){reason='producer_death';break;}
    if(!alive(p.parentPid,p.parentStart)){reason='parent_death';break;}
    lease.renew(getLease());lease.status(5000);
-   const marker=existsSync(p.startedPath);
-   if(marker&&startMarkerAt===null)startMarkerAt=performance.now();
+   const marker=startRequested(p);
    if(!marker&&startMarkerAt!==null)throw Error('start marker removed');
-   const running=verifyScope(p,adapter,{started:seenRunning,allowStarting:marker&&!seenRunning});
-   if(running)seenRunning=true;
-   else if(marker&&!seenRunning&&performance.now()-startMarkerAt>=3000)throw Error('start deadline');
+   if(marker&&startMarkerAt===null){
+    // Still stopped at the time of authorization, not just a stale pre-marker read.
+    verifyScope(p,adapter);lease.status(5000);
+    startMarkerAt=performance.now();
+    writeFileSync(armedPath,'renewable-watchdog-armed\n',{mode:0o600,flag:'wx'});
+   }else{
+    const running=verifyScope(p,adapter,{started:seenRunning,allowStarting:startMarkerAt!==null&&!seenRunning});
+    if(running)seenRunning=true;
+    else if(startMarkerAt!==null&&!seenRunning&&performance.now()-startMarkerAt>=3000)throw Error('start deadline');
+   }
    await sleep(250);
   }
  }catch{reason=ready?'scope_or_lease_refused':'initial_scope_refused';}

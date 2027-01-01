@@ -68,7 +68,9 @@ try{
  watchdog=spawn(process.execPath,[join(dirname(fileURLToPath(import.meta.url)),'renewable-watchdog.mjs'),planPath],{env:{...process.env,AI_OFFICE_RENEWABLE_WATCHDOG:'true'},stdio:'inherit'});
  for(let i=0;i<60&&!existsSync(plan.readyPath);i++){assert.equal(watchdog.exitCode,null);await wait(100);}
  assert.ok(existsSync(plan.readyPath));
- writeFileSync(plan.startedPath,'start\n',{mode:0o600});D(['start',connector]);
+ writeFileSync(plan.startedPath,'start\n',{mode:0o600,flag:'wx'});
+ const armed=join(watchDir,'armed');for(let i=0;i<40&&!existsSync(armed);i++){assert.equal(watchdog.exitCode,null);await wait(100);}
+ assert.equal(readFileSync(armed,'utf8'),'renewable-watchdog-armed\n');D(['start',connector]);
  assert.equal(inspect('container',connector).State.Running,true);await wait(1000);
  producer.kill('SIGTERM');
  for(let i=0;i<100&&!existsSync(plan.resultPath);i++)await wait(100);

@@ -119,3 +119,21 @@ for(const mode of ['producer-death','lease-expiry','overall-cap','authority-tamp
   }finally{Date.now=real;await rm(f.root,{recursive:true,force:true});}
  });
 }
+test('two-step start arm: watchdog sees stopped first; premature unarmed start refuses',async()=>{
+ for(const early of [false,true]){
+  const f=await fixture(Date.now(),Date.now()+300000),w=watchdogFixture(f);let steps=0;
+  try{
+   await superviseRenewable(w.plan,{adapter:w.adapter,alive:pid=>!(steps>2&&pid===w.plan.producerPid),
+    sleep:async()=>{
+     steps++;
+     if(steps===1){await writeFile(w.plan.startedPath,'start\n',{mode:0o600,flag:'wx'});if(early)w.cs.get(w.plan.connectorId).State.Running=true;}
+     if(steps===2){assert.equal(await readFile(join(f.watchDir,'armed'),'utf8'),'renewable-watchdog-armed\n');w.cs.get(w.plan.connectorId).State.Running=true;}
+    }});
+   const result=JSON.parse(await readFile(w.plan.resultPath,'utf8'));
+   assert.equal(result.cleaned,true);
+   assert.equal(result.reason,early?'scope_or_lease_refused':'producer_death');
+   if(early)await assert.rejects(readFile(join(f.watchDir,'armed'),'utf8'));
+   assert.deepEqual(w.removed,[w.plan.connectorId,w.plan.relayId,w.plan.holderId,w.plan.networkId]);
+  }finally{await rm(f.root,{recursive:true,force:true});}
+ }
+});
