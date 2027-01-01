@@ -87,9 +87,13 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
   const killSwitch = () => kill;
   const events = createOfficeMcpEvents({ enabled: true, killSwitch, backend, secretBox, verifier, replay: createReplay({ now }), ...tenant,
     authority: { current: async () => live(true) }, limits: EVENT_LIMITS, now });
-  const committed = new Set();
+  // Office commits: source -> the commit time the room stored. emit() may run later than the commit.
+  const committed = new Map();
   const emitter = createCompletionEmitter({ enabled: true, killSwitch, backend, ...tenant, now,
-    confirmCommitted: async ({ taskId, officeEventId }) => committed.has(taskId + "/" + officeEventId) });
+    confirmCommitted: async ({ taskId, officeEventId }) => {
+      const committedAt = committed.get(taskId + "/" + officeEventId);
+      return committedAt === undefined ? false : { committedAt };
+    } });
   const authorityCalls = [];
   const worker = (extra = {}) => createDeliveryWorker({ enabled: true, killSwitch, backend, secretBox, transport, guard, ...tenant,
     authority: { current: async input => { authorityCalls.push(input); return live(await authorityActive(authorityCalls.length)); } },
@@ -98,9 +102,10 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
   const subscribe = (extra = {}) => events.handle({ principal: dot, method: "events/subscribe", revalidate, params: {
     name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { mode: "webhook", url: extra.url ?? CALLBACK, secret: extra.secret ?? secret },
     cursor: extra.cursor ?? null } });
-  const commit = (taskId, officeEventId) => { committed.add(taskId + "/" + officeEventId); return emitter.emit({ taskId, officeEventId }); };
+  const record = (taskId, officeEventId) => { committed.set(taskId + "/" + officeEventId, new Date(time.now).toISOString()); };
+  const commit = (taskId, officeEventId) => { record(taskId, officeEventId); return emitter.emit({ taskId, officeEventId }); };
   return {
-    time, transport, guard, verifier, events, emitter, worker, secret, subscribe, commit, committed, authorityCalls, sealKey, secretBox, dot,
+    time, transport, guard, verifier, events, emitter, worker, secret, subscribe, commit, record, committed, authorityCalls, sealKey, secretBox, dot,
     lookups, unsubscribe: (extra = {}) => events.handle({ principal: dot, method: "events/unsubscribe", revalidate,
       params: { name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { url: extra.url ?? CALLBACK } } }),
     setKill: value => { kill = value; },
@@ -639,5 +644,27 @@ export const CASES = [
     assert.equal(posts(h.transport).length, 0);
     assert.equal((await h.deliveries())[0].lastReason, "seat_changed");
     assert.equal((await h.get(subscriptionKey(sub.id))).state, "invalidated");
+  }],
+  ["the event timestamp is the commit time, however late the emit or the delivery", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.() });
+    await h.subscribe();
+    const committedAt = new Date(h.time.now).toISOString();
+    h.record("task-ts", "evt-office-1");
+    h.time.now += 3 * 3600000; // Emitted three hours after the commit, as a sweep after a restart would.
+    await h.subscribe(); // ChatGPT refreshed its subscription in the meantime.
+    const emitted = await h.emitter.emit({ taskId: "task-ts", officeEventId: "evt-office-1" });
+    assert.equal(emitted.timestamp, committedAt);
+    h.time.now += 60000;
+    await h.worker().runOnce();
+    const [sent] = posts(h.transport);
+    assert.equal(JSON.parse(sent.body).timestamp, committedAt, "the envelope carries the occurrence time");
+    assert.equal(sent.headers["webhook-timestamp"], String(Math.floor(h.time.now / 1000)), "the header carries the send time");
+    for (const bad of [true, { committedAt: "2030-01-01" }, { committedAt: "2030-01-01T00:00:00+01:00" }, { committedAt: 5 }, {}]) {
+      const other = harness(backend(), { transport: transport?.() });
+      const emitter = (await import("../../src/office-mcp-events-delivery.mjs")).createCompletionEmitter({ enabled: true,
+        killSwitch: () => false, backend: { transaction: async () => { throw new Error("never reached"); } }, ...TENANT_A,
+        now: () => other.time.now, confirmCommitted: async () => bad });
+      assert.deepEqual(await emitter.emit({ taskId: "task-ts", officeEventId: "evt-x" }), { emitted: false, reason: "not_committed" }, JSON.stringify(bad));
+    }
   }],
 ];

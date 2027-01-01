@@ -107,6 +107,7 @@ test("a report committed while nothing ran is sent after a restart, once, with o
     const key = secret();
     await dot.rpc("events/subscribe", subscribeParams(key));
     await claudeReports(w.room, bearer, "t1");
+    w.room.clock.value += 600000; // The sweep runs ten minutes after the commit.
     // The first process emits but stops before delivering.
     const swept = await w.runtime.source.sweep();
     assert.equal(swept.emitted, 1);
@@ -118,6 +119,8 @@ test("a report committed while nothing ran is sent after a restart, once, with o
     const posts = eventPosts(w.transport);
     assert.equal(posts.length, 1);
     assert.equal(posts[0].headers["webhook-id"], delivery.eventId);
+    const committed = await w.room.gate.readEvent(bearer.dot, { taskId: "t1", attempt: 1, eventId: "r3" });
+    assert.equal(JSON.parse(posts[0].body).timestamp, committed.committedAt, "the envelope carries the report's commit time");
     await claudeReports(w.room, bearer, "t2", "b");
     const loop = w.runtimeOf();
     const running = loop.start();
@@ -214,11 +217,24 @@ test("only committed reports emit, and a cursor that no longer matches the inbox
     assert.equal((await w.runtime.emitter.emit({ taskId: "t9", officeEventId: "r3" })).reason, "not_committed");
     assert.equal((await w.runtime.source.sweep()).emitted, 1);
     const [row] = await w.eventsBackend.transaction(tx => tx.list("swp:", 10));
-    assert.deepEqual(row.value, { position: 3, seq: row.value.seq });
-    await w.eventsBackend.transaction(tx => tx.put(row.key, { position: 3, seq: row.value.seq + 100 }));
+    const anchor = row.value;
+    assert.deepEqual(anchor, { position: 3, seq: anchor.seq, taskId: "t1", attempt: 1, eventId: "r3" });
+    assert.equal((await w.runtime.source.sweep()).scanned, 0, "an intact anchor sweeps on");
+    for (const bad of [{ ...anchor, seq: anchor.seq + 100 }, { ...anchor, position: 99 }, { ...anchor, eventId: "r4" }, { ...anchor, taskId: "t2" },
+      { ...anchor, attempt: 2 }, { position: 3, seq: anchor.seq }, { ...anchor, extra: 1 }]) {
+      await w.eventsBackend.transaction(tx => tx.put(row.key, bad));
+      await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" }, JSON.stringify(bad));
+    }
+    // A restore that put another event at the same position and the same sequence: the anchor still refuses it.
+    await w.eventsBackend.transaction(tx => tx.put(row.key, anchor));
+    await w.room.openStore({ ...ROOM, enabled: true }).transaction(async tx => {
+      const item = await tx.get("inbox:dot:3");
+      const event = await tx.get("event:" + item.seq);
+      await tx.put("inbox:dot:3", { ...item, eventRef: { ...item.eventRef, eventId: "r3-restored" } });
+      await tx.put("event:" + item.seq, { ...event, eventId: "r3-restored" });
+    });
     await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" });
-    await w.eventsBackend.transaction(tx => tx.put(row.key, { position: 99, seq: 1 }));
-    await assert.rejects(w.runtime.source.sweep(), { code: "E_SOURCE_DAMAGED" });
+    assert.equal((await w.eventsBackend.transaction(tx => tx.list("evt:", 10))).length, 1, "nothing was emitted from the replaced item");
   } finally { await w.room.cleanup(); }
 });
 

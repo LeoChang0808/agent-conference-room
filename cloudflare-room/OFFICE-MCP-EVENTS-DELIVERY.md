@@ -32,7 +32,7 @@ transport 介面（mock 以外尚未實作，G3 照此實作，這次沒有改�
 
 ## 安全與正確性
 
-- **post-commit：** emitter 只在 `confirmCommitted({ taskId, officeEventId })` 恰好回 `true` 才產生事件；第一次 emit 決定不透明的 128-bit `evt_…` 與時間，之後同一來源的 emit 都回同一個事件（`duplicate`），不重新排入。沒有符合的訂閱時照樣記錄事件（`unmatched`），日後帶 cursor refresh 可以補送。
+- **post-commit：** emitter 只在 `confirmCommitted({ taskId, officeEventId })` 回 `{ committedAt }`（room 存的那筆 Office 事件的 commit 時間，標準 ISO 8601 UTC）才產生事件；第一次 emit 決定不透明的 128-bit `evt_…`，事件 `timestamp` 就是這個發生時間、不是 emit 時間，所以延遲或重啟後補送也帶原本的 commit 時間（`webhook-timestamp` header 仍是每次送出的時間）；之後同一來源的 emit 都回同一個事件（`duplicate`），不重新排入。沒有符合的訂閱時照樣記錄事件（`unmatched`），日後帶 cursor refresh 可以補送。
 - **durable retry：** 每筆投遞 `dlv:<owner digest>:<subscription>:<epoch>:<event>`；claim 在 transaction 內用 `FOR UPDATE SKIP LOCKED` 取得 lease（attempt 先加一），網路呼叫在 transaction 外，結果只有 lease token 還相符才寫回（過期 lease 的舊 worker 被擋下）。lease 至少是 timeout 的 3 倍。重啟後同一 eventId 再送；接收端用 `webhook-id` 去重。
 - **送之前兩次檢查：** DNS 查詢前先看一次（省掉明顯無效的查詢）；**DNS 之後、POST 之前**（`postSigned` 的 `prepare`）依序：
   1. `authority.current({ owner })` 必須恰好 active 且 expiresAt 未到，binding 必須等於訂閱的 `seatBinding`（不同就 `seat_changed`，並把同一 generation 的訂閱設為 `invalidated`；DNS 前的第一次檢查也一樣）；

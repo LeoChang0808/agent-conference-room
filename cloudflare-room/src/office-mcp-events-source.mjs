@@ -19,6 +19,10 @@ const object = value => value !== null && typeof value === "object" && !Array.is
 const count = (value, min) => Number.isSafeInteger(value) && value >= min;
 const damaged = () => Object.assign(new Error("E_SOURCE_DAMAGED"), { code: "E_SOURCE_DAMAGED" });
 const MAX_ATTEMPTS_CHECKED = 32;
+const canonicalTime = text => typeof text === "string" && Number.isFinite(Date.parse(text)) && new Date(Date.parse(text)).toISOString() === text;
+const sameItem = (a, b) => a.position === b.position && a.seq === b.seq && a.taskId === b.taskId && a.attempt === b.attempt &&
+  a.eventId === b.eventId;
+const CURSOR_KEYS = ["position", "seq", "taskId", "attempt", "eventId"];
 
 const checkRoom = ({ tenant, environment, officeId, roomId }) => {
   if (typeof tenant !== "string" || !TENANT.test(tenant) || environment !== "test" ||
@@ -28,8 +32,9 @@ const checkRoom = ({ tenant, environment, officeId, roomId }) => {
 };
 
 /**
- * The emitter's confirmCommitted: true only when the room holds a committed `task.reported` event with this
- * task and event id (its idempotency record, for one of the task's attempts so far).
+ * The emitter's confirmCommitted: { committedAt } only when the room holds a committed `task.reported` event with
+ * this task and event id (its idempotency record, for one of the task's attempts so far), where committedAt is
+ * that event's own commit time as stored, in canonical ISO form; otherwise false.
  */
 export function createCommittedReportCheck({ enabled = false, openStore, tenant, environment, officeId, roomId } = {}) {
   checkRoom({ tenant, environment, officeId, roomId });
@@ -44,7 +49,7 @@ export function createCommittedReportCheck({ enabled = false, openStore, tenant,
         const stored = await tx.get(`idem:${taskId}:${attempt}:${officeEventId}`);
         const event = stored?.result?.event;
         if (object(event) && event.type === "task.reported" && event.taskId === taskId && event.eventId === officeEventId &&
-          event.attempt === attempt && Number.isFinite(Date.parse(event.committedAt))) return true;
+          event.attempt === attempt && canonicalTime(event.committedAt)) return { committedAt: event.committedAt };
       }
       return false;
     });
@@ -56,8 +61,9 @@ export function createCommittedReportCheck({ enabled = false, openStore, tenant,
  *   -> { sweep() -> { scanned, emitted, duplicate, more, stopped? } }
  * One sweep reads up to batchSize inbox positions after the cursor in one room transaction, checks each against
  * its committed event, emits the reports, and moves the cursor only over positions whose emit settled. The cursor
- * names a position and its sequence; if that position no longer holds the same item (a restore), nothing is
- * emitted and the sweep fails closed.
+ * names a position with the exact item there: its sequence, task, attempt and event id. If that position no
+ * longer holds exactly that item (a restore, even one that reused the same sequence), or the cursor has any
+ * other shape, nothing is emitted and the sweep fails closed.
  */
 export function createCompletionSource({ enabled = false, openStore, backend, emitter, tenant, environment, officeId, roomId,
   batchSize } = {}) {
@@ -74,7 +80,10 @@ export function createCompletionSource({ enabled = false, openStore, backend, em
   async function pass() {
     if (enabled !== true) return { scanned: 0, emitted: 0, duplicate: 0, more: false, stopped: "off" };
     const cursor = await backend.transaction(tx => tx.get(cursorKey));
-    if (cursor !== null && !(object(cursor) && count(cursor.position, 1) && count(cursor.seq, 1))) throw damaged();
+    if (cursor !== null && !(object(cursor) && Object.keys(cursor).length === CURSOR_KEYS.length &&
+      CURSOR_KEYS.every(key => Object.hasOwn(cursor, key)) && count(cursor.position, 1) && count(cursor.seq, 1) &&
+      typeof cursor.taskId === "string" && ID.test(cursor.taskId) && count(cursor.attempt, 1) &&
+      typeof cursor.eventId === "string" && ID.test(cursor.eventId))) throw damaged();
     const found = await store.transaction(async tx => {
       const box = await tx.get("inbox:dot");
       const last = box === undefined ? 0 : box.last;
@@ -85,13 +94,13 @@ export function createCompletionSource({ enabled = false, openStore, backend, em
         const { taskId, attempt, eventId } = item.eventRef;
         const event = await tx.get("event:" + item.seq);
         if (!object(event) || event.seq !== item.seq || event.taskId !== taskId || event.attempt !== attempt || event.eventId !== eventId ||
-          typeof event.type !== "string" || !Number.isFinite(Date.parse(event.committedAt))) throw damaged();
-        return { position, seq: item.seq, taskId, eventId, type: event.type };
+          typeof event.type !== "string" || !canonicalTime(event.committedAt)) throw damaged();
+        return { position, seq: item.seq, taskId, attempt, eventId, type: event.type };
       };
       if (cursor) {
         if (cursor.position > last) throw damaged();
         const anchor = await read(cursor.position);
-        if (anchor.seq !== cursor.seq) throw damaged();
+        if (!sameItem(anchor, cursor)) throw damaged();
       }
       const from = cursor?.position ?? 0;
       const end = Math.min(last, from + batchSize);
@@ -108,7 +117,7 @@ export function createCompletionSource({ enabled = false, openStore, backend, em
         else if (outcome?.duplicate === true) summary.duplicate++;
         else { summary.stopped = outcome?.reason ?? "unknown"; summary.more = true; break; }
       }
-      settled = { position: item.position, seq: item.seq };
+      settled = { position: item.position, seq: item.seq, taskId: item.taskId, attempt: item.attempt, eventId: item.eventId };
       summary.scanned++;
     }
     if (settled) await backend.transaction(tx => tx.put(cursorKey, settled));

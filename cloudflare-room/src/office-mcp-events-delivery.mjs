@@ -186,6 +186,13 @@ const ownerOf = ({ tenant, environment, officeId, roomId }) => {
   "A server-selected tenant and Test room are required");
   return ownerKey({ tenant, environment, officeId, roomId });
 };
+/** The commit time from a commit check, only as a canonical ISO 8601 UTC string; anything else is null. */
+const occurrence = answer => {
+  const text = object(answer) ? answer.committedAt : undefined;
+  if (typeof text !== "string" || text.length > 32) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === text ? text : null;
+};
 const activeFor = (subscription, owner, at) => object(subscription) && subscription.owner === owner &&
   subscription.state === "active" && count(subscription.expiresAt, 0) && at < subscription.expiresAt;
 // The epoch is part of the key: a delivery queued for one epoch of a subscription can never stand in for another's.
@@ -196,9 +203,11 @@ const pendingDelivery = (owner, subscription, event, at) => ({ state: "pending",
 
 /**
  * Called after the Office write has committed (from the outbox's post-commit kick, after review). It asks
- * `confirmCommitted({ taskId, officeEventId })` again and emits nothing unless that is exactly true.
- * The first emit for a committed completion fixes an opaque 128-bit eventId and the timestamp; every later
- * emit for the same completion returns the same event (duplicate) and queues nothing new.
+ * `confirmCommitted({ taskId, officeEventId })` again and emits nothing unless that resolves { committedAt },
+ * the authoritative commit time of that Office event as the room stored it (canonical ISO 8601, UTC).
+ * The first emit for a committed completion fixes an opaque 128-bit eventId, and the event's timestamp is that
+ * occurrence time, never the emission time, so a delayed emit or a replay after a restart carries the time the
+ * report was committed. Every later emit for the same completion returns the same event and queues nothing.
  */
 export function createCompletionEmitter({ enabled = false, killSwitch, backend, confirmCommitted, tenant, environment, officeId,
   roomId, now, random = size => randomBytes(size) } = {}) {
@@ -214,9 +223,9 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
       stats.refused++;
       return { emitted: false, reason: "invalid" };
     }
-    let committed = false;
-    try { committed = (await confirmCommitted({ taskId, officeEventId })) === true; } catch { committed = false; }
-    if (!committed || !on()) { stats.refused++; return { emitted: false, reason: committed ? "off" : "not_committed" }; }
+    let occurredAt = null;
+    try { occurredAt = occurrence(await confirmCommitted({ taskId, officeEventId })); } catch { occurredAt = null; }
+    if (occurredAt === null || !on()) { stats.refused++; return { emitted: false, reason: occurredAt === null ? "not_committed" : "off" }; }
     return backend.transaction(async tx => {
       await tx.lock("owner." + owner);
       const sourceKey = `src:${oid}:${digest(["office-mcp-events.source.v1", taskId, officeEventId].join("\u0000"))}`;
@@ -228,7 +237,7 @@ export function createCompletionEmitter({ enabled = false, killSwitch, backend, 
       const at = now();
       const seq = ((await tx.get(sequenceKey(owner)))?.seq ?? 0) + 1;
       const event = { eventId: "evt_" + random(16).toString("base64url"), owner, seq, name: COMPLETION_EVENT,
-        timestamp: new Date(at).toISOString(), data: { taskId, officeEventId } };
+        timestamp: occurredAt, data: { taskId, officeEventId } };
       await tx.put(sequenceKey(owner), { seq });
       await tx.put("evt:" + event.eventId, event);
       await tx.put(`eix:${oid}:${pad(seq)}`, { eventId: event.eventId });
