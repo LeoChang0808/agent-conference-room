@@ -1,0 +1,8 @@
+FROM ai-office/egress-guard:rendered-fixture-c97109a
+USER 65532:65532
+WORKDIR /registration
+COPY ops/connector-registration-preflight/guard-validation.mjs ops/connector-registration-preflight/preflight.mjs /registration/ops/connector-registration-preflight/
+COPY ops/connector-dns-resolver/resolver.mjs /registration/ops/connector-dns-resolver/
+COPY ops/connector-egress-policy/policy.mjs ops/connector-egress-policy/render.mjs ops/connector-egress-policy/reviewed-synthetic-fixture.mjs /registration/ops/connector-egress-policy/
+ENV AI_OFFICE_INTERNAL_GUARD_VALIDATION=false
+ENTRYPOINT ["node","/registration/ops/connector-registration-preflight/guard-validation.mjs"]

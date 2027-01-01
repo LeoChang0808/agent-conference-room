@@ -1,0 +1,13 @@
+**
+!ops/
+!ops/connector-registration-preflight/
+!ops/connector-registration-preflight/Dockerfile.guard-validation
+!ops/connector-registration-preflight/Dockerfile.guard-validation.dockerignore
+!ops/connector-registration-preflight/guard-validation.mjs
+!ops/connector-registration-preflight/preflight.mjs
+!ops/connector-dns-resolver/
+!ops/connector-dns-resolver/resolver.mjs
+!ops/connector-egress-policy/
+!ops/connector-egress-policy/policy.mjs
+!ops/connector-egress-policy/render.mjs
+!ops/connector-egress-policy/reviewed-synthetic-fixture.mjs
