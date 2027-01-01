@@ -1,6 +1,6 @@
 // N7 B5: the owner meeting status function and source (office-account-meeting-status-pg.mjs) on a private throwaway
 // PostgreSQL. Real N1 requests, a real real-seat room with the real P1 operator and gate, a real N7 meeting through the
-// strict PG adapter, and the real role migration run with the proposed ACCOUNT_FUNCTIONS entry, so the function is
+// strict PG adapter, and the real role migration run with the reviewed ACCOUNT_FUNCTIONS entry, so the function is
 // called as seat_account itself. That grant exists only in this disposable cluster; nothing here is activated.
 // All identities are fictional.
 import assert from "node:assert/strict";
@@ -120,16 +120,18 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
     request_key, title, description, status, created_at) VALUES ('test', $1, $2, $3, $4, 'viewer-a', 'viewerkeyviewerkey01', 'Viewer request', '', 'pending', $5)`,
   [viewerOwn, ACCOUNT.officeId, ROOM.officeId, ROOM.roomId, now()]);
 
-  // The real role migration, in this throwaway cluster only, with the proposed entry beside today's list.
-  assert.equal(ACCOUNT_FUNCTIONS.some(entry => entry.name === OWNER_MEETING_STATUS_ROLE_ENTRY.name), false, "not in the live list");
-  const before = await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: "account-fixture-password-not-secret-0", database: DB });
+  // Reproduce the pre-wiring permission boundary in this throwaway cluster only, then exercise today's explicit
+  // operator role migration with its reviewed default list. Never grant a duplicate entry.
+  assert.deepEqual(ACCOUNT_FUNCTIONS.filter(entry => entry.name === OWNER_MEETING_STATUS_ROLE_ENTRY.name ||
+    entry.signature === OWNER_MEETING_STATUS_SIGNATURE), [OWNER_MEETING_STATUS_ROLE_ENTRY]);
+  const before = await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: "account-fixture-password-not-secret-0", database: DB,
+    functions: ACCOUNT_FUNCTIONS.filter(entry => entry !== OWNER_MEETING_STATUS_ROLE_ENTRY) });
   assert.equal(before.functions.includes(OWNER_MEETING_STATUS_SIGNATURE), false);
   const account = new Pool({ host: cluster.host, port: 5432, user: ACCOUNT_ROLE, database: DB, max: 4 });
   pools.push(account);
   await assert.rejects(query(account, `SELECT ${OWNER_MEETING_STATUS_SIGNATURE.split("(")[0]}('test','a','office-test-a','room-test-a','${"a".repeat(64)}','${discussed}')`),
     error => error.code === "42501", "without the reviewed entry seat_account cannot call it");
-  const after = await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: "account-fixture-password-not-secret-0", database: DB,
-    functions: [...ACCOUNT_FUNCTIONS, OWNER_MEETING_STATUS_ROLE_ENTRY] });
+  const after = await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: "account-fixture-password-not-secret-0", database: DB });
   assert.deepEqual(after.functions.filter(f => !before.functions.includes(f)), [OWNER_MEETING_STATUS_SIGNATURE],
     "the effective-privilege check accepts exactly this one new EXECUTE");
   const client = await su.connect();

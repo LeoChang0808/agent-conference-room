@@ -1,7 +1,7 @@
 # N7 task B6: owner meeting status in the Account service (runtime plan, source only, not activated)
 
-Status: source and tests only. Nothing here is migrated, granted or turned on anywhere but the throwaway test cluster.
-It builds on B5 (`n7-owner-meeting-status-sql.md`) and its B5.1 security fix.
+Status: source/runtime wiring and fixture evidence, including the explicit operator wiring added in `d9aa839`. This
+document does not establish any current live migration, grant or route activation. It builds on B5 (`n7-owner-meeting-status-sql.md`) and its B5.1 security fix.
 
 ## What the wiring does
 
@@ -32,11 +32,11 @@ It builds on B5 (`n7-owner-meeting-status-sql.md`) and its B5.1 security fix.
   binding and request. It isn't sent to any other service or written anywhere.
 - No real credentials, tunnel, provider call or new live access.
 
-## The operator steps it waits for (not done, each needs Leo's approval)
+## The explicit Test operator steps (separate authorization and evidence)
 
-1. Apply B5 + B5.1's migration (`migrateOwnerMeetingStatus`) to the real Account database, as its owner.
-2. Add `OWNER_MEETING_STATUS_ROLE_ENTRY` to `ACCOUNT_FUNCTIONS` and run the role migration, which grants `seat_account`
-   `EXECUTE` and verifies the effective privileges.
+1. Apply B5 + B5.1's migration (`account meeting-status migrate`) to the approved Test Account database, as its owner.
+2. Run the role migration (`account roles`), which grants `seat_account` only the exact reviewed
+   `OWNER_MEETING_STATUS_ROLE_ENTRY` (already included in `ACCOUNT_FUNCTIONS` by `d9aa839`) and verifies effective privileges.
 3. Add `compose.account-meeting-status.json` to the account service's compose files.
 
 Until step 2, turning the flag on makes the service refuse to start rather than run without the check.

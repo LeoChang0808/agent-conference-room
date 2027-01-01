@@ -1,9 +1,9 @@
 // N7 B5: the owner meeting status source's pure parts, without a database: the row mapping, input refusal before
-// any connection, and the role-list entry that a reviewed change would add (and that is not added). The SQL function
+// any connection, and the exact reviewed role-list entry wired by N7. The SQL function
 // itself is exercised on a real PostgreSQL in office-account-meeting-status-pg.integration.mjs.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ACCOUNT_FUNCTIONS } from "../../ops/seat-test-runtime/db-roles.mjs";
+import { ACCOUNT_FUNCTIONS, CORE_FUNCTIONS, loadFunctionCheck } from "../../ops/seat-test-runtime/db-roles.mjs";
 import * as source from "../src/office-account-meeting-status-pg.mjs";
 
 const { OWNER_MEETING_STATUS_ROLE_ENTRY: ENTRY, OWNER_MEETING_STATUS_SIGNATURE, createPgOwnerMeetingStatusSource, ownerStatusFromSqlProjection } = source;
@@ -41,7 +41,7 @@ test("bad input is refused before any connection, and the source is off unless e
   }
 });
 
-test("the role-list entry has ACCOUNT_FUNCTIONS' exact form, names this module's check, and is not in the live list", async () => {
+test("the role-list has exactly the reviewed Account-only entry and resolves its exact fail-closed shape check", async () => {
   assert.deepEqual(Object.keys(ENTRY), Object.keys(ACCOUNT_FUNCTIONS[0]));
   assert.equal(ENTRY.signature, OWNER_MEETING_STATUS_SIGNATURE);
   assert.equal(ENTRY.signature, "account_synthetic.read_owner_meeting_status(text,text,text,text,text,text)");
@@ -49,6 +49,11 @@ test("the role-list entry has ACCOUNT_FUNCTIONS' exact form, names this module's
   const loaded = await import(new URL(ENTRY.module, new URL("../../ops/seat-test-runtime/db-roles.mjs", import.meta.url)).href);
   assert.equal(typeof loaded[ENTRY.check], "function");
   assert.equal(loaded[ENTRY.check], source.ownerMeetingStatusFunctionState);
-  assert.equal(ACCOUNT_FUNCTIONS.some(entry => entry.name === ENTRY.name || entry.signature === ENTRY.signature), false,
-    "granting seat_account EXECUTE is a separate reviewed step");
+  const matches = entries => entries.filter(entry => entry.name === ENTRY.name || entry.signature === ENTRY.signature);
+  assert.deepEqual(matches(ACCOUNT_FUNCTIONS), [ENTRY]);
+  assert.equal(matches(ACCOUNT_FUNCTIONS)[0], ENTRY);
+  assert.deepEqual(matches(CORE_FUNCTIONS), [], "seat_core gains no meeting-status EXECUTE entry");
+  assert.equal(await loadFunctionCheck(ENTRY), source.ownerMeetingStatusFunctionState);
+  assert.equal(await loadFunctionCheck({ ...ENTRY, check: "unreviewedMissingCheck" }), null,
+    "an unavailable check is not a fallback permission");
 });

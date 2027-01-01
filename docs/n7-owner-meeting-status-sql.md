@@ -1,8 +1,8 @@
 # N7 owner meeting status: the SQL source (B5, option A) — source only, not activated
 
-Status: a prototype in source with fixture evidence. Nothing is migrated in any runtime, no role is granted anything, and
-nothing mounts the source. The live `EXECUTE` grant, the operator migration and the runtime switch stay separate decisions
-for Leo after independent fixture QA (`docs/n7-owner-status-reader-options.md`, "Integration review amendment").
+Status: B5 implementation with fixture evidence; N7 operator wiring landed in `d9aa839`. Source wiring is not proof
+of a running grant, migration or mounted route. The actual `EXECUTE` grant, operator migration and default-off runtime
+switch remain separate operations for an approved Test deployment.
 
 ## What is in source
 
@@ -15,8 +15,9 @@ for Leo after independent fixture QA (`docs/n7-owner-status-reader-options.md`, 
   `checkOwnerMeetingStatusFunction({ pool })` and `ownerMeetingStatusFunctionState(client)` (the exact-shape check).
 - `createPgOwnerMeetingStatusSource(...)`: B3's reader, `read({ tokenHash, requestId })`, on the Account service's own
   `seat_account` pool.
-- `OWNER_MEETING_STATUS_ROLE_ENTRY`: the exact entry a reviewed change would add to `ACCOUNT_FUNCTIONS` in
-  `ops/seat-test-runtime/db-roles.mjs`. It is not added.
+- `OWNER_MEETING_STATUS_ROLE_ENTRY`: the exact reviewed entry in `ACCOUNT_FUNCTIONS` since `d9aa839` in
+  `ops/seat-test-runtime/db-roles.mjs`. It is Account-only, not in `CORE_FUNCTIONS`. An absent function is skipped;
+  a present but unexpected function or unavailable check fails closed. Listing does not itself grant privileges.
 
 `portable-account-server.mjs`: B3's route now passes the reader `{ tokenHash, requestId }`, after the owner's own list
 has shown the request. The digest goes only to this service's own database; the reader must be that, never another
@@ -68,8 +69,8 @@ again); otherwise `unconfirmed`. Never `current`: that needs the core's live all
   reference at every nesting level, wrong types, oversized text and lists, control characters, duplicate IDs, self
   verification, wrong delegates, wrong seat order, a non-integer time) each return NULL; a good record's rebuilt decision
   equals the stored one key for key.
-- The real role migration (`migrateRole`) in that cluster: without the entry `seat_account` gets `42501`; with
-  `[...ACCOUNT_FUNCTIONS, OWNER_MEETING_STATUS_ROLE_ENTRY]` its effective-privilege check accepts exactly one new
+- The real role migration (`migrateRole`) in that cluster: with the reviewed entry explicitly excluded from its fixture
+  list, `seat_account` gets `42501`; using today's unmodified default `ACCOUNT_FUNCTIONS` accepts exactly one new
   `EXECUTE`, and the entry's `check` reads the function as current.
 - As `seat_account`, with a real N7 meeting through the strict PG adapter and real P1 seats: the owner's own request
   shows its phase, submitted seats and later the decision (`unconfirmed`); a P1 reissue makes it `stale`; a v1 record is
@@ -81,12 +82,14 @@ again); otherwise `unconfirmed`. Never `current`: that needs the core's live all
 - Damaged or foreign records are refused, never partly shown.
 - The owner-role, session, request-ownership, envelope, round, pin, decision-key and generation checks were each removed in turn (11 mutations); every removal failed the suite.
 
-## To activate later (not done)
+## Activation boundaries (source wiring, not a live operation)
 
-1. Review the function body and shape check, and the role entry.
-2. Operator: `migrateOwnerMeetingStatus` on the Test database.
-3. Add the entry to `ACCOUNT_FUNCTIONS` and rerun `account roles`; confirm its effective-privilege report.
-4. Mount `createPgOwnerMeetingStatusSource` in `ops/seat-test-runtime/account.mjs` behind its own exact `"true"` flag,
-   beside `AI_OFFICE_TASK_TRIAGE`, and add the module to the runtime image closure (Dot's packaging worker).
+1. Operator: after prerequisite migrations, run the explicit `account meeting-status migrate` command for the approved
+   Test project. This creates the reviewed function without granting it.
+2. Separately run `account roles` and verify the effective-privilege report; the exact entry is already in the reviewed
+   Account allowlist. A mismatching function shape or ACL refuses the operation.
+3. Use the explicit meeting-status compose override, which requires the exact flag and `AI_OFFICE_TASK_TRIAGE`, then
+   verify the service's read-only boot checks. The account runtime cannot migrate or grant the function itself.
 
-Until then the owner page shows no meeting status, and authority stays `unknown` / `unconfirmed`.
+Without the runtime switch, the owner route remains absent. Even with it enabled, authority stays `unbound`, `stale` or
+`unconfirmed`; the owner reader cannot claim live `current` authority.
