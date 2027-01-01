@@ -15,13 +15,26 @@
 //
 // GET /mcp (the server-to-client SSE stream) is refused with 405; whether a
 // provider needs it is unresolved. Responses are plain JSON, never a stream.
+//
+// The kill switch is read again after every gate call; once engaged, no session
+// is created and no gate answer is returned. Before any gate call, a credential
+// without a live session must take a slot of the failed-authentication budget,
+// so unknown credentials can never have more calls in flight than that budget
+// allows, and every credential has a bound on its requests in flight.
+//
+// A call timeout, or an engaged kill switch, only ends the response. The gate
+// gets an AbortSignal (`{ signal }`) it may use, but aborting rolls nothing back:
+// a write may have committed. The client learns only that the outcome is unknown
+// and recovers by sending the same request again (the same eventId), which the
+// task model answers idempotently. The gateway never retries on its own.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const GATEWAY_PATH = "/mcp";
 export const GATEWAY_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2025-11-25"]);
 export const GATEWAY_LIMIT_BOUNDS = Object.freeze({
   maxBodyBytes: 65536, requestsPerMinute: 120, failedAuthPerMinute: 120, maxSessions: 64,
-  maxSessionsPerCredential: 4, sessionIdleMs: 3600000, sessionMaxMs: 86400000, callTimeoutMs: 30000,
+  maxSessionsPerCredential: 4, maxPendingPerCredential: 16, sessionIdleMs: 3600000, sessionMaxMs: 86400000,
+  callTimeoutMs: 30000,
 });
 const SCOPES = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
 const MINUTE = 60000;
@@ -97,6 +110,7 @@ const stopped = code => Object.assign(new Error(code), { code });
  * `killSwitch()` is read on every request; anything but exactly false stops the gateway.
  * `allowedHost` and `bearerPattern` are the server's; `limits` must give every value in GATEWAY_LIMIT_BOUNDS.
  * `sleep(ms, signal)` bounds gate calls; `log(entry)` receives only { request, status, reason }.
+ * Each gate call also gets `{ signal }`, aborted when the gateway stops waiting; it undoes nothing.
  */
 export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allowedHost, bearerPattern, limits, now, sleep,
   log = () => {}, random = size => randomBytes(size) } = {}) {
@@ -121,7 +135,8 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
 
   const sessions = new Map();
   const windows = new Map();
-  let failed = { window: -1, count: 0 }, requests = 0;
+  const pending = new Map();
+  let failed = { window: -1, count: 0 }, requests = 0, unknownInFlight = 0;
 
   const digestOf = bearer => createHash("sha256").update(bearer, "utf8").digest();
   const off = () => {
@@ -142,12 +157,16 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (failed.window !== windowOf(at)) failed = { window: windowOf(at), count: 0 };
     failed.count++;
   }
+  const failedNow = at => failed.window === windowOf(at) ? failed.count : 0;
+  const hasLive = digest => [...sessions.values()].some(session => timingSafeEqual(session.digest, digest));
   function limited(key, at) {
     const window = windowOf(at);
-    const entry = windows.get(key);
-    const next = entry?.window === window ? entry.count + 1 : 1;
     // Old windows are dropped, so the map holds at most one entry per recent credential.
     for (const [other, value] of windows) if (value.window !== window) windows.delete(other);
+    const entry = windows.get(key);
+    // Only admitted credentials reach here, but the map is bounded in its own right too.
+    if (!entry && windows.size >= limits.failedAuthPerMinute + limits.maxSessions) return true;
+    const next = entry ? entry.count + 1 : 1;
     windows.set(key, { window, count: next });
     return next > limits.requestsPerMinute;
   }
@@ -157,18 +176,25 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     }
   }
 
-  /** A gate call that cannot hold the request longer than callTimeoutMs. */
+  /**
+   * A gate call that cannot hold the request longer than callTimeoutMs. On timeout
+   * its signal is aborted; whatever the gate already did stands.
+   */
   async function bounded(call) {
-    const timer = new AbortController();
+    const timer = new AbortController(), cancel = new AbortController();
     const timeout = Promise.resolve(sleep(limits.callTimeoutMs, timer.signal)).then(() => {
-      if (!timer.signal.aborted) throw stopped("E_GATE_TIMEOUT");
+      if (timer.signal.aborted) return;
+      cancel.abort();
+      throw stopped("E_GATE_TIMEOUT");
     });
     try {
-      return await Promise.race([Promise.resolve().then(call), timeout]);
+      return await Promise.race([Promise.resolve().then(() => call(cancel.signal)), timeout]);
     } finally {
       timer.abort();
     }
   }
+  /** After any wait: an engaged kill switch ends the request with no session and no answer. */
+  const stillOn = (reason, extra) => { if (off()) refuse(503, reason, extra); };
 
   function headerChecks(request) {
     const { method, path, headers } = request;
@@ -288,17 +314,21 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (!tool.input.check(params.arguments)) {
       return [result(message, toolError({ code: "E_INVALID_REQUEST", status: 400 })), "tool_input:" + tool.name];
     }
+    let value;
     try {
-      const value = await bounded(() => gate[tool.operation](bearer, params.arguments));
-      return [result(message, { content: [{ type: "text", text: JSON.stringify(value) }] }), "tool:" + tool.name];
+      value = await bounded(signal => gate[tool.operation](bearer, params.arguments, { signal }));
     } catch (error) {
+      // The operation may have committed: say only that the outcome is unknown.
+      if (error?.code === "E_GATE_TIMEOUT") refuse(504, "tool_timeout", { unknown: true });
+      stillOn("off_during_call", { unknown: true });
       if (error?.code === "E_UNAUTHENTICATED") {
         sessions.delete(found.key);
         refuse(401, "tool_unauthenticated");
       }
-      if (error?.code === "E_GATE_TIMEOUT") refuse(504, "gate_timeout");
       return [result(message, toolError(error)), "tool_error:" + tool.name];
     }
+    stillOn("off_during_call", { unknown: true });
+    return [result(message, { content: [{ type: "text", text: JSON.stringify(value) }] }), "tool:" + tool.name];
   }
 
   /**
@@ -313,24 +343,44 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       const bearer = headerChecks(request);
       const at = now();
       expire(at);
-      const digest = digestOf(bearer);
-      // Past the failed-authentication limit, only a credential with a live session is still asked about.
-      if (failed.window === windowOf(at) && failed.count >= limits.failedAuthPerMinute &&
-        ![...sessions.values()].some(session => timingSafeEqual(session.digest, digest))) refuse(429, "auth_rate");
-      if (limited(digest.toString("base64url"), at)) refuse(429, "rate");
-      // Every request is authenticated again before anything else happens.
-      let seen;
+      const digest = digestOf(bearer), key = digest.toString("base64url");
+      // A credential without a live session needs a slot of the failed-authentication budget;
+      // the slots still in flight count against it, so concurrent unknown credentials cannot pile up.
+      const unknown = !hasLive(digest);
+      if (unknown && failedNow(at) + unknownInFlight >= limits.failedAuthPerMinute) refuse(429, "auth_rate");
+      if ((pending.get(key) ?? 0) >= limits.maxPendingPerCredential) refuse(429, "pending");
+      if (limited(key, at)) refuse(429, "rate");
+      pending.set(key, (pending.get(key) ?? 0) + 1);
+      let reserved = unknown;
+      if (reserved) unknownInFlight++;
+      const release = () => {
+        if (reserved) unknownInFlight--;
+        reserved = false;
+      };
       try {
-        seen = await bounded(() => gate.inspect(bearer));
-        if (!object(seen) || typeof seen.seat !== "string" || !Array.isArray(seen.scopes)) throw stopped("E_UNAUTHENTICATED");
-      } catch (error) {
-        if (error?.code === "E_GATE_TIMEOUT") refuse(504, "gate_timeout");
-        noteFailedAuth(at);
-        // A credential that no longer holds ends its sessions.
-        for (const [key, session] of sessions) if (timingSafeEqual(session.digest, digest)) sessions.delete(key);
-        refuse(401, "unauthenticated");
+        // Every request is authenticated again before anything else happens.
+        let seen;
+        try {
+          seen = await bounded(signal => gate.inspect(bearer, { signal }));
+          if (!object(seen) || typeof seen.seat !== "string" || !Array.isArray(seen.scopes)) throw stopped("E_UNAUTHENTICATED");
+        } catch (error) {
+          release();
+          if (error?.code === "E_GATE_TIMEOUT") refuse(504, "gate_timeout");
+          stillOn("off_during_call");
+          noteFailedAuth(at);
+          // A credential that no longer holds ends its sessions.
+          for (const [other, session] of sessions) if (timingSafeEqual(session.digest, digest)) sessions.delete(other);
+          refuse(401, "unauthenticated");
+        }
+        release();
+        stillOn("off_during_call");
+        [response, reason] = await dispatch(request, bearer, digest, at, seen);
+      } finally {
+        release();
+        const left = pending.get(key) - 1;
+        if (left > 0) pending.set(key, left);
+        else pending.delete(key);
       }
-      [response, reason] = await dispatch(request, bearer, digest, at, seen);
     } catch (error) {
       if (!(error instanceof Refusal)) {
         [response, reason] = [reply(500, { error: "Request refused" }), "internal"];
@@ -340,7 +390,7 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
         if (error.status === 401) extra["www-authenticate"] = "Bearer";
         response = error.extra.rpc
           ? reply(error.status, { jsonrpc: "2.0", id: error.extra.rpc.id, error: { code: error.extra.rpc.code, message: error.extra.rpc.message } })
-          : reply(error.status, { error: "Request refused" }, extra);
+          : reply(error.status, { error: error.extra.unknown ? "Outcome unknown" : "Request refused" }, extra);
       }
     }
     try {
@@ -351,7 +401,10 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     return response;
   }
 
-  return Object.freeze({ handle, sessionCount: () => sessions.size });
+  return Object.freeze({ handle, sessionCount: () => sessions.size,
+    /** Counts only, for tests and health checks; no key, digest or session ID. */
+    stats: () => Object.freeze({ sessions: sessions.size, pending: [...pending.values()].reduce((a, b) => a + b, 0),
+      unknownInFlight, windows: windows.size }) });
 }
 
 function exactKeysLoose(value) {

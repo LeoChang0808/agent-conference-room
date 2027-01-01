@@ -16,7 +16,7 @@ const BEARERS = Object.freeze({ claude: "aot_" + "c".repeat(43), dot: "aot_" + "
 const PATTERN = /^aot_[A-Za-z0-9_-]{43}$/;
 // Fixture values, not approved limits.
 const LIMITS = { maxBodyBytes: 4096, requestsPerMinute: 30, failedAuthPerMinute: 5, maxSessions: 4, maxSessionsPerCredential: 2,
-  sessionIdleMs: 600000, sessionMaxMs: 3600000, callTimeoutMs: 1000 };
+  maxPendingPerCredential: 3, sessionIdleMs: 600000, sessionMaxMs: 3600000, callTimeoutMs: 1000 };
 const LATEST = GATEWAY_PROTOCOL_VERSIONS.at(-1);
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -53,24 +53,40 @@ function fakeGate() {
     if (!held) throw denied();
     return held;
   };
+  // A deferred call waits until the test settles it, then runs as usual.
+  const later = (name, bearer, options, run) => {
+    if (!fake.defer?.(name, bearer)) return run();
+    return new Promise((resolve, reject) => {
+      fake.waiting.push({ name, signal: options?.signal, resolve: () => Promise.resolve().then(run).then(resolve, reject),
+        reject: error => reject(error) });
+    });
+  };
   const gate = {
-    async inspect(bearer) {
+    async inspect(bearer, options) {
       calls.push(["inspect"]);
+      fake.signals.push(options?.signal);
       if (fake.hang === "inspect") return new Promise(() => {});
-      const { seat, scopes } = check(bearer);
-      return { seat, scopes: [...scopes] };
+      return later("inspect", bearer, options, () => {
+        const { seat, scopes } = check(bearer);
+        return { seat, scopes: [...scopes] };
+      });
     },
   };
   for (const op of OPS) {
-    gate[op] = async (bearer, input) => {
+    gate[op] = async (bearer, input, options) => {
       calls.push([op, input]);
+      fake.signals.push(options?.signal);
       if (fake.hang === op) return new Promise(() => {});
-      check(bearer);
-      if (fake.failWith) throw fake.failWith;
-      return { ok: true, op, seat: creds.get(bearer).seat };
+      return later(op, bearer, options, () => {
+        check(bearer);
+        if (fake.failWith) throw fake.failWith;
+        fake.effects.push(op);
+        return { ok: true, op, seat: creds.get(bearer).seat };
+      });
     };
   }
-  const fake = { gate, creds, calls, hang: null, failWith: null, ops: () => calls.filter(([name]) => name !== "inspect") };
+  const fake = { gate, creds, calls, hang: null, failWith: null, defer: null, waiting: [], signals: [], effects: [],
+    ops: () => calls.filter(([name]) => name !== "inspect") };
   return fake;
 }
 
@@ -389,7 +405,7 @@ test("per-credential and failed-authentication rates are bounded", async () => {
 test("a gate that does not answer is cut off at the call timeout", async () => {
   const w = world();
   const a = await open(w.gateway);
-  for (const hang of ["inspect", "readTask"]) {
+  for (const [hang, why, text] of [["inspect", "gate_timeout", "Request refused"], ["readTask", "tool_timeout", "Outcome unknown"]]) {
     w.fake.hang = hang;
     const calls = w.fake.calls.length;
     const pending = a.call(tool(2, "office_task_read", ARGS.office_task_read));
@@ -399,8 +415,8 @@ test("a gate that does not answer is cut off at the call timeout", async () => {
     assert.ok(started(), hang);
     w.clock.advance(LIMITS.callTimeoutMs);
     const response = await pending;
-    assert.equal(response.status, 504, hang);
-    assert.equal(w.logs.at(-1).reason, "gate_timeout");
+    assert.deepEqual([response.status, json(response).error], [504, text], hang);
+    assert.equal(w.logs.at(-1).reason, why);
     w.fake.hang = null;
     w.clock.advance(MINUTE);
   }
@@ -496,4 +512,166 @@ test("the Node listener bounds the body, header count and duplicates, and never 
       TypeError);
   }
   assert.throws(() => createGatewayNodeListener({}, { maxBodyBytes: 10, bodyTimeoutMs: 10, maxHeaderCount: 10 }), TypeError);
+});
+
+const until = async condition => {
+  for (let i = 0; i < 200 && !condition(); i++) await turn();
+  assert.ok(condition(), "Condition was not reached");
+};
+
+test("a kill switch engaged while a gate call is pending fails closed", async () => {
+  // 1. initialize: the pending inspection succeeds after the switch is engaged.
+  let w = world();
+  w.fake.defer = name => name === "inspect";
+  const init = w.gateway.handle(request(rpc(1, "initialize", initParams())));
+  await until(() => w.fake.waiting.length === 1);
+  w.state.engaged = true;
+  w.fake.waiting.shift().resolve();
+  const refused = await init;
+  assert.deepEqual([refused.status, refused.headers["mcp-session-id"], w.gateway.sessionCount()], [503, undefined, 0]);
+  assert.equal(w.logs.at(-1).reason, "off_during_call");
+  // A failing inspection is still 503, and is not counted as a failed authentication.
+  w.state.engaged = false;
+  w.fake.creds.delete(BEARERS.grok);
+  const failing = w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }));
+  await until(() => w.fake.waiting.length === 1);
+  w.state.engaged = true;
+  w.fake.waiting.shift().resolve();
+  assert.equal((await failing).status, 503);
+  assert.deepEqual(w.gateway.stats(), { sessions: 0, pending: 0, unknownInFlight: 0, windows: 2 });
+
+  // 2. A tool write whose inspection is pending never reaches the operation.
+  w = world();
+  let a = await open(w.gateway);
+  w.fake.defer = name => name === "inspect";
+  const write = a.call(tool(2, "office_task_write", ARGS.office_task_write));
+  await until(() => w.fake.waiting.length === 1);
+  w.state.engaged = true;
+  w.fake.waiting.shift().resolve();
+  assert.equal((await write).status, 503);
+  assert.deepEqual([w.fake.ops(), w.fake.effects, w.gateway.sessionCount()], [[], [], 0]);
+
+  // 3. A pending operation's answer is withheld; its effect may already stand.
+  w = world();
+  a = await open(w.gateway);
+  w.fake.defer = name => name === "write";
+  const pendingWrite = a.call(tool(2, "office_task_write", ARGS.office_task_write));
+  await until(() => w.fake.waiting.length === 1);
+  w.state.engaged = true;
+  w.fake.waiting.shift().resolve();
+  const withheld = await pendingWrite;
+  assert.deepEqual([withheld.status, json(withheld)], [503, { error: "Outcome unknown" }]);
+  assert.ok(!withheld.body.includes("ok"));
+  assert.deepEqual(w.fake.effects, ["write"]);
+  assert.equal(w.gateway.sessionCount(), 0);
+  // A gate error during the switch is withheld too.
+  w = world();
+  a = await open(w.gateway);
+  w.fake.defer = name => name === "readTask";
+  w.fake.failWith = Object.assign(new Error("x"), { code: "E_NOT_FOUND", status: 404 });
+  const failed = a.call(tool(3, "office_task_read", ARGS.office_task_read));
+  await until(() => w.fake.waiting.length === 1);
+  w.state.engaged = true;
+  w.fake.waiting.shift().resolve();
+  assert.deepEqual([(await failed).status, json(await failed)], [503, { error: "Outcome unknown" }]);
+});
+
+test("concurrent unknown credentials share the failed-authentication budget", async () => {
+  const w = world();
+  const live = await open(w.gateway, BEARERS.dot);
+  const inspected = () => w.fake.calls.filter(([name]) => name === "inspect").length;
+  const before = inspected();
+  // Unknown credentials wait at the gate; the live session does not.
+  w.fake.defer = (name, bearer) => name === "inspect" && bearer !== BEARERS.dot;
+  const stranger = n => "aot_" + String(n).padStart(43, "u");
+  const flood = Array.from({ length: 20 }, (_, i) => w.gateway.handle(request(rpc(1, "initialize", initParams()),
+    { bearer: stranger(i) })));
+  await until(() => w.fake.waiting.length === LIMITS.failedAuthPerMinute);
+  await turn();
+  assert.equal(inspected() - before, LIMITS.failedAuthPerMinute);
+  assert.deepEqual(w.gateway.stats(), { sessions: 1, pending: 5, unknownInFlight: 5, windows: 6 });
+  // The live session is served while the budget is held.
+  assert.equal((await live.call(rpc(2, "ping"))).status, 200);
+  // A valid credential without a session is unknown too, so it waits its turn.
+  assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }))).status, 429);
+  for (const waiting of w.fake.waiting.splice(0)) waiting.resolve();
+  const statuses = (await Promise.all(flood)).map(response => response.status);
+  assert.deepEqual([statuses.filter(s => s === 401).length, statuses.filter(s => s === 429).length], [5, 15]);
+  assert.equal(inspected() - before, LIMITS.failedAuthPerMinute + 1);
+  assert.deepEqual(w.gateway.stats(), { sessions: 1, pending: 0, unknownInFlight: 0, windows: 6 });
+  // The budget is spent for this minute: more unknown credentials are refused without the gate or a window entry.
+  for (let i = 20; i < 40; i++) {
+    assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: stranger(i) }))).status, 429);
+  }
+  assert.equal(inspected() - before, LIMITS.failedAuthPerMinute + 1);
+  assert.equal(w.gateway.stats().windows, 6);
+  assert.equal((await live.call(rpc(3, "ping"))).status, 200);
+  // A new minute gives a new budget; a successful inspection gives its slot back at once.
+  w.clock.advance(MINUTE);
+  w.fake.defer = null;
+  const g = await open(w.gateway, BEARERS.grok);
+  assert.equal((await g.call(rpc(2, "ping"))).status, 200);
+  assert.equal(w.gateway.stats().unknownInFlight, 0);
+});
+
+test("each credential's requests in flight are bounded", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  const d = await open(w.gateway, BEARERS.dot);
+  w.fake.defer = (name, bearer) => name === "readTask" && bearer === BEARERS.claude;
+  const held = Array.from({ length: LIMITS.maxPendingPerCredential }, (_, i) =>
+    a.call(tool(10 + i, "office_task_read", ARGS.office_task_read)));
+  await until(() => w.fake.waiting.length === LIMITS.maxPendingPerCredential);
+  const extra = await a.call(tool(20, "office_task_read", ARGS.office_task_read));
+  assert.deepEqual([extra.status, w.logs.at(-1).reason], [429, "pending"]);
+  // Another seat is not held up.
+  assert.equal(JSON.parse(json(await d.call(tool(21, "office_task_read", ARGS.office_task_read))).result.content[0].text).seat, "dot");
+  assert.equal(w.gateway.stats().pending, LIMITS.maxPendingPerCredential);
+  for (const waiting of w.fake.waiting.splice(0)) waiting.resolve();
+  assert.deepEqual((await Promise.all(held)).map(response => response.status), [200, 200, 200]);
+  assert.equal(w.gateway.stats().pending, 0);
+  w.fake.defer = null;
+  assert.equal((await a.call(tool(22, "office_task_read", ARGS.office_task_read))).status, 200);
+});
+
+test("a timeout aborts the gate's signal but undoes nothing and never retries", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  assert.ok(w.fake.signals.every(signal => signal instanceof AbortSignal && !signal.aborted));
+  w.fake.defer = name => name === "write";
+  const calls = w.fake.ops().length;
+  const pending = a.call(tool(2, "office_task_write", ARGS.office_task_write));
+  await until(() => w.fake.waiting.length === 1 && w.clock.pending() === 1);
+  const [waiting] = w.fake.waiting.splice(0);
+  w.clock.advance(LIMITS.callTimeoutMs);
+  const response = await pending;
+  assert.deepEqual([response.status, json(response)], [504, { error: "Outcome unknown" }]);
+  assert.equal(waiting.signal.aborted, true);
+  // The gate finishes anyway: the effect stands and the gateway does not call again.
+  waiting.resolve();
+  await until(() => w.fake.effects.length === 1);
+  await turn();
+  assert.equal(w.fake.ops().length, calls + 1);
+  // Recovery is the client's: the same request again, answered by the idempotent task model.
+  w.fake.defer = null;
+  const retry = await a.call(tool(3, "office_task_write", ARGS.office_task_write));
+  assert.equal(retry.status, 200);
+  assert.deepEqual(w.fake.ops().slice(calls).map(([name, input]) => [name, input.eventId]), [["write", "e1"], ["write", "e1"]]);
+  assert.equal(w.gateway.stats().pending, 0);
+});
+
+test("the per-credential rate map stays bounded even for many valid credentials", async () => {
+  const w = world();
+  const valid = Array.from({ length: 12 }, (_, i) => "aot_" + String(i).padStart(43, "v"));
+  for (const bearer of valid) w.fake.creds.set(bearer, { seat: "grok", scopes: ALL });
+  const bound = LIMITS.failedAuthPerMinute + LIMITS.maxSessions;
+  // Each inspection succeeds, so no failure is counted; only the map bound stops new entries.
+  for (const [i, bearer] of valid.entries()) {
+    const response = await w.gateway.handle(request(rpc(1, "ping"), { bearer }));
+    assert.equal(response.status, i < bound ? 400 : 429, String(i));
+  }
+  assert.equal(w.gateway.stats().windows, bound);
+  w.clock.advance(MINUTE);
+  assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: valid.at(-1) }))).status, 400);
+  assert.equal(w.gateway.stats().windows, 1);
 });
