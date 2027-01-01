@@ -5,8 +5,11 @@ G3 `office-mcp-events-transport.mjs`, package I/K wiring, `ops/seat-test-runtime
 `n7-workstream-notification-semantics.md`. No code change, live request, regrant, new provider, secret or email.
 
 Sources read on 2027-01-01, read-only:
-- OpenAI, [MCP Events](https://developers.openai.com/plugins/build/mcp-events.md) (the fetch tool served a copy stored on 2026-12-31).
+- OpenAI, [MCP Events](https://developers.openai.com/plugins/build/mcp-events.md), fetched again for the follow-up (the fetch tool
+  served its copy stored on 2026-12-31 04:25 UTC, not a fresh live read).
 - Grok, [Bot MCP](https://docs.grok.com/grok-bot/mcp) and [routine triggers](https://docs.grok.com/grok-bot/routine-triggers).
+- Follow-up: `docs/n8-grok-bot-routine-wake-proposal.md` on the pushed docs head `5c23295` is the canonical Grok design;
+  section 4 defers to it.
 
 **Unverified:** anything marked *unverified* below isn't settled by those pages or by a real run. Account or workspace
 eligibility, and whether ChatGPT actually wakes Dot from an event, are unverified. So are whether Grok's webhook starts a
@@ -18,12 +21,12 @@ fixture.
 | Requirement (OpenAI page) | Current code | Verdict |
 |---|---|---|
 | Eligible ChatGPT conversations (web or desktop, cloud tasks), dots; workspace plugin and event-task controls; Work Cloud on desktop | Nothing to implement server-side | **Unverified** for Leo's accounts and workspace |
-| Streamable HTTP `initialize`, or MCP 2.0 `2026-07-28` with `server/discover` | Gateway negotiates `2025-06-18` or `2025-11-25`; no `server/discover` | Works only if ChatGPT accepts one of those versions (**unverified**). 2.0 discovery is a gap |
-| Advertise `events`; `events/list`, `events/subscribe`, `events/unsubscribe` on the same authenticated endpoint; pagination | Yes, single page; list's outer field named `events` | Outer field name **unverified** (G1 notes the page didn't show it) |
+| Streamable HTTP `initialize`, or MCP 2.0 `2026-07-28` with `server/discover` | Gateway negotiates `2025-06-18` or `2025-11-25` over `initialize`; no `server/discover` | The page accepts either path, so `initialize` is enough and 2.0 is optional. Whether ChatGPT accepts those two version strings is **unverified** |
+| Advertise `events`; `events/list`, `events/subscribe`, `events/unsubscribe` on the same authenticated endpoint; pagination | Yes, single page; result field `events` | Meets it: the page's example result puts the definitions in `result.events` |
 | Return only events the account may discover; check authorization for event and arguments | Dot seat only, scope `office.inbox:read`, live authority plus exact-credential recheck | Meets it. There's no dedicated events scope (see 4) |
 | `whsec_` secret decoding to 24 to 64 bytes | Yes; sealed with AES-256-GCM bound to the subscription ID; never returned or logged | Meets it |
 | Deterministic subscription ID from principal, URL, name and canonical arguments; idempotent create | Yes (`sub_` + SHA-256), owner is the room's Dot seat, not a token | Meets it |
-| Signed verification with `type: "verification"`, fresh single-use challenge, unique `webhook-id`, `X-MCP-Subscription-Id`; 2xx echoing the challenge, constant-time compare; bounded cache; `-32015` with `data.reason` | Yes: 256-bit challenge, `vrf_` ID, signed, constant-time compare, cache keyed by owner, URL and secret (10 minutes in the Test runtime), fixed reason set | The echo format is assumed to be a JSON body `{"challenge": …}`; a plain-text echo fails closed (**unverified** which one ChatGPT sends) |
+| Signed verification with `type: "verification"`, fresh single-use challenge, unique `webhook-id`, `X-MCP-Subscription-Id`; 2xx echoing the challenge, constant-time compare; bounded cache; `-32015` with `data.reason` | Yes: 256-bit challenge, `vrf_` ID, signed, constant-time compare, cache keyed by owner, URL and secret (10 minutes in the Test runtime), fixed reason set | Meets it: the page's example response is the JSON body `{"challenge": "…"}` (no content type stated), which is exactly what the verifier requires |
 | HTTPS only; resolve at connection time, connect to the validated IP with the hostname kept for TLS; block non-public addresses; no redirects, no proxies; same rules for verification and delivery; no credentials or fragments | Yes: DNS names only, port 443, every answer must be public (IANA special-purpose v4 and v6, NAT64, 6to4, Teredo, mapped, 2000::/3 only), pinned first answer, `remoteAddress` rechecked after connect, TLS 1.2+ with system CA, no proxy variables read, 3xx is an error | Meets it in code. Only the synthetic callback has run; the real transport and resolver have never reached the internet (see 3) |
 | Standard Webhooks: `webhook-id` = `eventId`, `webhook-timestamp`, `v1,` HMAC-SHA256 over `id.timestamp.body`, exact bytes, both keys during rotation | Yes, checked against the Standard Webhooks test vector; rotation keeps the old key for `rotationMs` | Meets it. The receiver's timestamp tolerance isn't specified (receiver side) |
 | Payload `eventId`, `name`, `timestamp`, `data`, `cursor`; one event per request; at most 262144 bytes | Yes; `data` is only `taskId` and `officeEventId`; oversized is refused locally | Meets it |
@@ -34,38 +37,44 @@ fixture.
 
 ## 2. Gaps to close before any real provider step
 
-Each fix below is small and source-only, and needs its own review. None of them is a reason to widen scope.
+Follow-up corrections: the page settles two items the first version listed as gaps. Its `events/list` example uses
+`result.events`, and its verification example echoes `{"challenge": "…"}` as JSON, so the current code already matches both
+and no change is proposed for either. The rest is split into blockers (must be settled before a real callback) and optional
+items. Each fix is small, needs its own review, and none widens scope or adds a migration.
 
-1. **Verification echo format (unverified):** confirm from a real ChatGPT verification, or from the OpenAI example code, whether
-   the callback echoes JSON `{"challenge": …}` or the raw challenge. Until then keep the strict JSON form (fail closed).
-   Proposal: accept exactly one documented form, never both by guesswork.
-2. **`events/list` result field (unverified):** confirm the outer field name; keep `events` until then.
-3. **MCP 2.0 `server/discover`:** not implemented. Only needed if ChatGPT uses `2026-07-28` without `initialize` (unverified).
-4. **Per-seat scope:** subscriptions reuse `office.inbox:read`. Proposal: a dedicated `office.events:subscribe` scope on the
-   Dot seat only, which changes P1 seat permissions and needs Leo's approval. Claude and Grok stay refused, as the Docker
-   acceptance already showed for Claude.
-5. **Callback URL at rest:** the URL (path and query may carry ChatGPT's own routing token, unverified) is stored in plain
-   text in `sub:` records. It's never logged or returned. Proposal: treat it as secret-equivalent: seal it with the
-   existing secret box, or at least keep it out of any backup or export that is readable by anyone but the operator.
-6. **Callback host allowlist (unverified):** the page publishes no ChatGPT callback domain, so any public HTTPS host passes.
-   Proposal: after one approved real verification, pin the observed host suffix in an operator-set allowlist, in addition
-   to the public-address rules, never instead of them.
-7. **`Retry-After`:** honour it for 429 and 503, capped by `maxBackoffMs`, still within `maxAttempts`.
-8. **Record cleanup:** `dlv:` and `evt:` records grow without a bound beyond `maxReplayEvents`; add bounded retention.
-9. **Egress containment (Leo's rule):** the real transport needs outbound public HTTPS 443 to arbitrary hosts. A Docker
-   egress bridge is not proof that the process can't reach the home LAN or host. Before any real callback, choose one:
+**Blockers before any real provider step:**
+1. **Egress containment:** the real transport needs outbound public HTTPS 443 to arbitrary hosts. A Docker egress bridge is
+   not proof that the process can't reach the host, the home LAN, metadata or IPv6 local ranges. Before any real callback,
+   choose one:
    - independently tested target-only outbound controls, or
    - a dedicated narrow relay.
 
    Either way: no exposed host port, no WARP or private-range routes, and no claim of containment until the negative tests
    in 3 pass. If the only egress is an HTTP proxy, the design needs CONNECT to the pinned IP with TLS kept end to end; that's
    a separate design, not a config change.
-10. **Follow-on topic (C7):** `office.completion.ready` stays a committed-report hint only. The proposed action-ready topic
-    in `n7-workstream-notification-semantics.md` is still a design; it needs its own review and no extra seats by default.
+2. **Eligibility and version acceptance (unverified):** the account or workspace must be eligible (cloud tasks, dots,
+   workspace controls, Work Cloud on desktop), and ChatGPT must accept one of the gateway's protocol versions over
+   `initialize`. Only an approved real verification can settle both.
+3. **Callback URL at rest:** the URL (its path and query may carry ChatGPT's own routing token, unverified) is stored in plain
+   text in `sub:` records. It's never logged or returned. Proposal: treat it as secret-equivalent and seal it with the existing
+   secret box, or at least keep it out of any backup or export readable by anyone but the operator.
+
+**Optional (not blockers):**
+4. **MCP 2.0 `server/discover`:** the page accepts Streamable HTTP with `initialize` as an alternative, so 2.0 is a later
+   option, not a requirement.
+5. **Dedicated subscribe scope:** subscriptions reuse `office.inbox:read` on the Dot seat only. A separate
+   `office.events:subscribe` scope would change P1 seat permissions, so it needs its own approval; not proposed now.
+6. **Callback host allowlist (unverified):** the page publishes no ChatGPT callback domain. After one approved real
+   verification, an operator-set host suffix could be added on top of the public-address rules, never instead of them.
+7. **`Retry-After`:** honour it for 429 and 503, capped by `maxBackoffMs`, still within `maxAttempts`.
+8. **Record retention:** `dlv:` and `evt:` records grow without a bound beyond `maxReplayEvents`; add bounded retention.
+9. **C7 follow-on topic:** `office.completion.ready` stays a committed-report hint only. The action-ready topic in
+   `n7-workstream-notification-semantics.md` is still a design that needs its own review, with no extra seats by default.
 
 ## 3. Proposed tests (offline unless marked; none run in this change)
 
-- **Verification:** real ChatGPT-shaped fixtures for the echo once the format is confirmed; replayed challenge refused;
+- **Verification:** the documented echo `{"challenge": "…"}` accepted, with and without a JSON content type; a plain-text echo
+  and an extra-field or wrong-case echo refused (current behaviour, pinned by a test); replayed challenge refused;
   challenge from another subscription refused; slow, oversized, 3xx, non-2xx and TLS-name-mismatch answers each map to a
   fixed reason with nothing stored.
 - **Address and rebinding:** a resolver that returns public then private on the second lookup (the check happens per
@@ -78,9 +87,9 @@ Each fix below is small and source-only, and needs its own review. None of them 
   verification; expiry stops delivery; a cursor from another epoch returns `truncated: true`; `ttlMs: null` gets a non-null
   `refreshBefore`.
 - **Retry and replay:** the same `eventId` over retries with new timestamps; no retry on 410 and 413; `Retry-After` (after
-  fix 7); a lost ACK produces exactly one duplicate with the same `webhook-id`.
+  optional item 7); a lost ACK produces exactly one duplicate with the same `webhook-id`.
 - **Privacy:** the callback body holds only the two IDs; logs and stats contain no URL, secret, body or ID; the callback URL
-  is sealed at rest (after fix 5).
+  is sealed at rest (after blocker 3).
 - **Per-seat scopes:** Claude, Grok, a revoked Dot bearer and a reissued Dot bearer each refused at subscribe, at
   unsubscribe and at delivery.
 - **Egress containment (isolated, approved fixture only):** from the delivery process, connections to RFC 1918 ranges, the
@@ -92,57 +101,47 @@ Each fix below is small and source-only, and needs its own review. None of them 
 
 ## 4. Grok Bot: a separate webhook wake route (design only)
 
-Grok Bot doesn't support MCP Events yet (its MCP page says subscriptions are "planned post-beta"). Its routine triggers page
-documents a native **Webhook** trigger instead. That makes it a different route from Dot's: Office sends one POST, instead
-of ChatGPT subscribing.
+The canonical design is `docs/n8-grok-bot-routine-wake-proposal.md` on `5c23295`. This section only records how it relates to
+C7 and corrects the first version of this review where it differed.
 
-What the Grok pages say:
-- **Request:** POST to the routine's URL with `Authorization: Bearer <key>`. The body is optional JSON, which the Bot receives
-  with the routine's instruction.
-- **Response:** `200` means the routine accepted the request and started a run, unless the routine's narrowing (body and
-  headers) didn't match. It doesn't mean the run finished. Any other response means no run started.
-- **Limits:** 200 runs per hour per routine, 300 per hour per account. A run over either limit fails with "Automation run rate
-  limit exceeded" and isn't retried.
-- **Not stated:** HMAC signing, deduplication, retries other than for rate limits, key rotation, body size, the URL's host and
-  plan eligibility. Treat all of these as unverified.
+What Grok's official pages say:
+- **MCP:** Grok Bot's MCP page lists MCP subscriptions and Events as not yet supported ("planned post-beta"). So Dot's MCP
+  Events route doesn't apply to Grok, and C7's `office.completion.ready` must not be reused as Grok's wake.
+- **Routine webhook:** a native Webhook trigger takes a POST to the routine's URL with `Authorization: Bearer <key>`.
+- **HTTP 200 (corrected):** `200` means only that the webhook request was accepted. If the routine's configured filter
+  doesn't match the request, no run starts. A run is shown only by a distinct run ID in the routine's history, which keeps
+  20 records, and even that is a started run, not completed work.
+- **Not stated:** HMAC signing, deduplication, replay protection, delivery queries, retries other than for rate limits, key
+  rotation and body size. None of these is assumed.
 
-Proposed shape (nothing created, no key obtained, no webhook called):
-- **Trigger:** only a committed inbox item addressed to Grok (for example a designated-verifier report), the same committed
-  proof as the emitter. Never a report alias or inferred presence.
-- **Body:** fixed and minimal: an opaque event ID, task ID and event ID, and a fixed action class. No evidence, prompt text,
-  grant or bearer. The routine's instruction tells Grok to read its own inbox with its existing scoped credential. The body is
-  data, not instructions.
-- **Dedup:** one durable record per exact source (tenant, room, Grok seat, source event, attempt) is written before the POST.
-  A replay of the same source never sends twice.
-- **ACK and outcome-unknown:** `200` marks the record `accepted` (a run started, not completed). Any other status marks it
-  `refused` with a fixed reason. A timeout or connection loss after the request may have been sent marks it
-  `outcome_unknown` and is **not** retried automatically, because Grok documents no dedup and a retry could start a second
-  run. Grok's next pull of its inbox covers the gap.
-- **Quota gate:** a local cap well under Grok's limits (for example 10 per hour per room), checked in the same transaction
-  as the dedup record. Over the cap, don't send, and record `quota_deferred`. Never spend a paid overage.
-- **Destination:** the same pinned HTTPS transport and public-address guard as G3, no redirects, no proxy. The exact URL host
-  is operator-set once and must match.
-- **Key handling:** the bearer key is a secret Office holds. Store it sealed, in core only, in an owner-only read-only file,
-  never in env, logs, stats or task records. Rotation and revocation are manual (unverified in Grok's docs).
-- **Kill switch and authority:** the same kill switch, plus a live check that Grok's seat is still active and the inbox item is
-  still current, just before the POST.
-- **Approval gates:** creating the routine, obtaining its key and the first real invocation are each Leo's explicit step.
-  The first real run is one bounded, event-specific call with dedup, ACK and the quota gate in place.
-
-Proposed offline tests: dedup under concurrent emits; `200` versus each non-200; timeout after write gives
-`outcome_unknown` with no retry; quota deferral; a redirect refused; the key never appears in logs, stats or records; the
-body holds only the fixed fields; the kill switch and a revoked seat each stop the send.
+How the route works, per the canonical proposal:
+- **Nudge only:** the outbound body carries no secrets, task IDs, room names or text, only the canonical opaque hint
+  (`{"schema":"ai-office.grok-wake.v1","hintId":"<opaque digest>"}`, or an empty body if the routine takes none). The
+  routine's owner-installed instruction ignores the body as instructions and has Grok pull its own inbox and meeting packet
+  with its existing scoped credential.
+- **No invented HMAC and no automated retries:** a timeout or anything after the send started is `unknown` and is never
+  resent automatically. Only a proven pre-send failure with no bytes transmitted may get one delayed retry under the same
+  key.
+- **Dedup, ledger and quota:** one durable ledger row per stable server hint ID, with the state machine, quota and
+  coalescing in the canonical proposal (section 4). The first version's "10 per hour" example is withdrawn in favour of its
+  limits.
+- **Live proof (not authorized here):** only after separate authorization, one matched and one non-matched harmless control
+  request. For each, record the HTTP receipt, then check routine history for a distinct run ID, captured promptly because
+  only 20 are retained. The matched case must show the actual Office task read, the exact attempt, the committed report or
+  action and the ACK; the control must show no run and no Office action. HTTP 200 alone proves neither.
+- **Approvals:** creating the routine, obtaining its key, and any real request are each Leo's separate step. Nothing here
+  creates, obtains or calls anything.
 
 ## 5. Claude Duet
 
-Per Leo's reading of Claude Duet's official help (not re-read for this review), Duet documents scheduled and interval routines and check-ins, not a direct external webhook. So the Claude seat
-wakes only by its own scheduled pull of its inbox. Claude Code's cloud automation is a different product and isn't a Duet
-wake route; don't describe it as one.
+Claude Duet's official help documents scheduled and interval routines and check-ins, and no direct external webhook. So the
+Claude seat wakes only by its own scheduled pull of its inbox. (Not re-fetched for this review.) Claude Code's cloud
+automation is a different product and isn't a Duet wake route; don't describe it as one.
 
 ## 6. Summary of routes
 
 | Seat | Route | Status |
 |---|---|---|
 | Dot (ChatGPT) | MCP Events webhook, ChatGPT subscribes to Office | Code complete offline and in the synthetic Docker fixture; real eligibility, transport, egress and wake unverified |
-| Grok Bot | Native routine webhook, Office POSTs with a bearer key | Design only (section 4) |
-| Claude (Duet) | Scheduled pull of its own inbox | No push route documented |
+| Grok Bot | Native routine webhook, Office POSTs an opaque hint with a bearer key | Design only (canonical: `n8-grok-bot-routine-wake-proposal.md`) |
+| Claude (Duet) | Scheduled pull of its own inbox | No push route in Duet's official help |
