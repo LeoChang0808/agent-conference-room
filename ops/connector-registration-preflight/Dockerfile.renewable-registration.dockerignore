@@ -1,0 +1,16 @@
+**
+!ops/
+!ops/connector-registration-preflight/
+!ops/connector-registration-preflight/Dockerfile.renewable-registration
+!ops/connector-registration-preflight/Dockerfile.renewable-registration.dockerignore
+!ops/connector-registration-preflight/renewable-lease.mjs
+!ops/connector-registration-preflight/renewable-child.mjs
+!ops/connector-registration-preflight/renewable-registration.mjs
+!ops/connector-registration-preflight/guard-validation.mjs
+!ops/connector-registration-preflight/preflight.mjs
+!ops/connector-dns-resolver/
+!ops/connector-dns-resolver/resolver.mjs
+!ops/connector-egress-policy/
+!ops/connector-egress-policy/policy.mjs
+!ops/connector-egress-policy/render.mjs
+!ops/connector-egress-policy/reviewed-synthetic-fixture.mjs

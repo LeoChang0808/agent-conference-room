@@ -1,0 +1,10 @@
+FROM cloudflare/cloudflared@sha256:9279d09c5f587cdbab2ae8caceb5ea6a9b887e003973d8af2056177e51ff5640 AS cloudflared
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298
+COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+WORKDIR /registration
+COPY ops/connector-registration-preflight/renewable-lease.mjs ops/connector-registration-preflight/renewable-child.mjs ops/connector-registration-preflight/renewable-registration.mjs ops/connector-registration-preflight/guard-validation.mjs ops/connector-registration-preflight/preflight.mjs /registration/ops/connector-registration-preflight/
+COPY ops/connector-dns-resolver/resolver.mjs /registration/ops/connector-dns-resolver/
+COPY ops/connector-egress-policy/policy.mjs ops/connector-egress-policy/render.mjs ops/connector-egress-policy/reviewed-synthetic-fixture.mjs /registration/ops/connector-egress-policy/
+USER 65532:65532
+ENV AI_OFFICE_RENEWABLE_TEST=false
+ENTRYPOINT ["node","/registration/ops/connector-registration-preflight/renewable-registration.mjs"]
