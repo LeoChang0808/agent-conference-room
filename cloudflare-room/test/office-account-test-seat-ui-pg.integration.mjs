@@ -15,6 +15,14 @@ import { call } from "./support/account-http.mjs";
 const NOW = Date.parse("2030-01-01T00:00:00Z");
 const FETCH = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
 const NAV = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+// The binding table as the first patch created it, before the room key.
+const LEGACY = `CREATE TABLE account_synthetic.account_test_seat_rooms (
+  environment text NOT NULL CHECK (environment = 'test'),
+  account_office_id text COLLATE "C" NOT NULL,
+  office_id text COLLATE "C" NOT NULL CHECK (office_id ~ '^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$'),
+  room_id text COLLATE "C" NOT NULL CHECK (room_id ~ '^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$'),
+  PRIMARY KEY (environment, account_office_id),
+  FOREIGN KEY (environment, account_office_id) REFERENCES account_synthetic.account_offices (environment, office_id))`;
 const statements = text => text.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean);
 const get = (origin, path, name, headers = FETCH) =>
   call(origin, path, { headers: { ...headers, ...(name ? { cookie: "__Host-office-account-test=" + cookieOf(name) } : {}) } });
@@ -65,6 +73,17 @@ test("real-seat Test board in the Account and Office pages on a real PostgreSQL"
     await query(odd, `CREATE TABLE account_synthetic.account_test_seat_rooms (environment text, account_office_id text,
       office_id text, room_id text)`);
     await assert.rejects(migrateTestSeatBoard({ pool: odd }), { code: "E_UNEXPECTED_SHAPE" });
+    // Exactly the reviewed shape: a nullable column or an extra constraint is refused too.
+    for (const [name, ddl] of [
+      ["nullable_room", LEGACY.replace("room_id text COLLATE \"C\" NOT NULL", "room_id text COLLATE \"C\"")],
+      ["extra_check", LEGACY.replace("PRIMARY KEY", "CHECK (length(office_id) > 0),\n  PRIMARY KEY")],
+      ["wrong_key", LEGACY.replace("PRIMARY KEY (environment, account_office_id),",
+        "PRIMARY KEY (environment, account_office_id),\n  UNIQUE (environment, room_id),")],
+    ]) {
+      const db = await database(cluster, pools, name, BOTH);
+      await query(db, ddl);
+      await assert.rejects(migrateTestSeatBoard({ pool: db }), { code: "E_UNEXPECTED_SHAPE" }, name);
+    }
     for (const pool of [rooms, accounts]) {
       const { rows } = await query(pool, "SELECT (pg_catalog.to_regclass('account_synthetic.account_test_seat_rooms') IS NULL)::text AS absent");
       assert.equal(rows[0].absent, "true", "A refused migration leaves nothing behind");
@@ -93,6 +112,10 @@ test("real-seat Test board in the Account and Office pages on a real PostgreSQL"
     assert.deepEqual(await bind(), { status: "bound" });
     assert.deepEqual(await bind(), { status: "present" });
     await assert.rejects(bind({ officeId: "office-test-b", roomId: "room-test-b" }), { code: "E_BOUND_ELSEWHERE" });
+    // One real-seat room belongs to one Account office: another workspace cannot bind it, by the step or by hand.
+    await assert.rejects(bind({ accountOfficeId: "office-acct-b" }), { code: "E_ROOM_BOUND_ELSEWHERE" });
+    await assert.rejects(query(pool, `INSERT INTO account_synthetic.account_test_seat_rooms VALUES ('test', 'office-acct-b', $1, $2)`,
+      [ROOM.officeId, ROOM.roomId]), /account_test_seat_rooms_room_key|duplicate/);
     const check = extra => checkTestSeatBinding({ pool, environment: "test", accountOfficeId: ACCOUNT.officeId, ...ROOM, ...extra });
     assert.deepEqual(await check(), { bound: true });
     assert.deepEqual(await check({ roomId: "room-test-b" }), { bound: false });
@@ -144,6 +167,33 @@ test("real-seat Test board in the Account and Office pages on a real PostgreSQL"
     assert.deepEqual([workspace.status, workspace.body.officeId, workspace.body.synthetic], [200, ACCOUNT.officeId, true]);
   });
 
+  await t.test("a table from before the room key is upgraded only when no room is bound twice", async () => {
+    const { seedAccounts } = await import("./support/test-seat-board-harness.mjs");
+    const rows = db => query(db, `SELECT account_office_id || '>' || room_id AS v FROM account_synthetic.account_test_seat_rooms
+      ORDER BY account_office_id`).then(result => result.rows.map(row => row.v));
+    const legacy = async (name, bindings) => {
+      const db = await database(cluster, pools, name, BOTH);
+      await seedAccounts(db, NOW, people);
+      await query(db, LEGACY);
+      for (const [office, room] of bindings) {
+        await query(db, "INSERT INTO account_synthetic.account_test_seat_rooms VALUES ('test', $1, 'office-test-a', $2)", [office, room]);
+      }
+      return db;
+    };
+    const clean = await legacy("legacy_clean", [["office-acct-a", "room-test-a"], ["office-acct-b", "room-test-b"]]);
+    assert.deepEqual(await migrateTestSeatBoard({ pool: clean }), { status: "upgraded" });
+    assert.deepEqual(await migrateTestSeatBoard({ pool: clean }), { status: "present" });
+    assert.deepEqual(await rows(clean), ["office-acct-a>room-test-a", "office-acct-b>room-test-b"]);
+    const twice = await legacy("legacy_twice", [["office-acct-a", "room-test-a"], ["office-acct-b", "room-test-a"]]);
+    await assert.rejects(migrateTestSeatBoard({ pool: twice }), { code: "E_DUPLICATE_ROOM" });
+    // Nothing deleted or rebound, no key added; both steps that use the binding refuse until a person resolves it.
+    assert.deepEqual(await rows(twice), ["office-acct-a>room-test-a", "office-acct-b>room-test-a"]);
+    const scope = { pool: twice, environment: "test", accountOfficeId: "office-acct-a", officeId: "office-test-a", roomId: "room-test-a" };
+    await assert.rejects(checkTestSeatBinding(scope), { code: "E_MIGRATION_REQUIRED" });
+    await assert.rejects(bindTestSeatRoom({ ...scope, accountOfficeId: "office-acct-b" }), { code: "E_MIGRATION_REQUIRED" });
+    await assert.rejects(startBoardServer({ pool: twice, now }), { code: "E_MIGRATION_REQUIRED" });
+  });
+
   await t.test("the harness runs the explicit steps in order on a fresh database", async () => {
     const fresh = await database(cluster, pools, "harness_fresh", BOTH);
     const freshDirectory = await mkdtemp(join(directory, "fresh-"));
@@ -153,5 +203,11 @@ test("real-seat Test board in the Account and Office pages on a real PostgreSQL"
     assert.deepEqual((await get(prepared.server.origin, "/test-seat/board", "owner-a")).body.board.tasks, []);
     assert.equal((await get(prepared.server.origin, "/test-seat/board", "member-a")).status, 401);
     assert.match(new URL(prepared.server.origin).hostname, /^127\.0\.0\.1$/);
+    // The startup check needs the P1 room itself, not only the mapping.
+    const scope = { pool: fresh, environment: "test", accountOfficeId: ACCOUNT.officeId, ...ROOM };
+    assert.deepEqual(await checkTestSeatBinding(scope), { bound: true });
+    await query(fresh, "DELETE FROM office_synthetic.room_records WHERE room_id = $1 AND record = 'seat-generation'", [ROOM.roomId]);
+    assert.deepEqual(await checkTestSeatBinding(scope), { bound: false });
+    await assert.rejects(startBoardServer({ pool: fresh, now }), /not bound/);
   });
 });

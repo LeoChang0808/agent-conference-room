@@ -23,6 +23,7 @@ import { createSeatCheckpoint, createSeatOperator } from "../../src/office-room-
 import { createSeatCredentialTaskGate } from "../../src/office-room-seat-credential.mjs";
 import { createPgRoomStoragePort } from "../../src/office-room-storage-pg.mjs";
 import { createPortableAccountServer } from "../../src/portable-account-server.mjs";
+import { previewTestAssets } from "./office-preview-scenario.mjs";
 
 export const DAY = 24 * 60 * 60 * 1000;
 export const LIMITS = { maxIdLength: 64, maxTextLength: 400, maxListItems: 8, maxRequestLength: 6000, maxPageSize: 50, maxAuditEntries: 500 };
@@ -79,6 +80,9 @@ export async function startBoardServer({ pool, now, account = ACCOUNT, room = RO
   const health = await checkTestSeatBinding({ pool, environment: "test", accountOfficeId: account.officeId,
     officeId: room.officeId, roomId: room.roomId });
   if (health.bound !== true) throw new Error("The Account office is not bound to this real-seat room");
+  // The pre-rendered office scene named by OFFICE_PREVIEW_TEST_SCENE, as in the other preview tests;
+  // without it the existing renderer draws the scene.
+  sceneSvg ??= (await previewTestAssets()).sceneSvg;
   const reader = createPgTestSeatBoardReader({ pool, environment: "test", accountOfficeId: account.officeId,
     officeId: room.officeId, roomId: room.roomId, now, enabled: true });
   const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: true, sceneSvg, scope: account,

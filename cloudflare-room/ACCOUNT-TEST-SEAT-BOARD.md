@@ -8,7 +8,7 @@
   - `createPgTestSeatBoardReader({ pool, environment: "test", accountOfficeId, officeId, roomId, now, timeoutMs, enabled })` 回傳 `{ scope, read(tokenHash) }`。`officeId`/`roomId` 只接受 `office-test-*`/`room-test-*`，synthetic 名稱在建構時就丟 TypeError。`enabled !== true` 時 `read` 一律回 `{ available: false }`，不碰資料庫。
   - `projectTestSeatBoard({ taskRows, eventRows, scope })` 沿用 `projectTaskBoard` 的白名單投影，輸出 `{ environment: "test", namespace: "test-seat", tasks, events, truncated }`，不含 `synthetic` 欄位。
 - `src/portable-account-server.mjs` 新增選項 `testSeatBoard`（reader），只在提供時掛上 `GET /test-seat/board`；`scope.accountOfficeId` 必須等於 server 的 `officeId`，否則建構失敗。
-- `schema/office-account-test-seat-board-postgres.sql` 新增 `account_synthetic.account_test_seat_rooms`：每個 Account office 最多綁一個 real-seat Test room，CHECK 只允許 `office-test-*`/`room-test-*`，外鍵指向 `account_offices`。
+- `schema/office-account-test-seat-board-postgres.sql` 新增 `account_synthetic.account_test_seat_rooms`：每個 Account office 最多綁一個 real-seat Test room，每個 real-seat room 也最多屬於一個 Account office（`UNIQUE (environment, office_id, room_id)`），CHECK 只允許 `office-test-*`/`room-test-*`，外鍵指向 `account_offices`。
 
 ## 讀取規則
 
@@ -31,9 +31,9 @@
 
 三個都是 operator 手動呼叫的單一交易，沒有任何 server、runtime 或 Worker 匯入這個模組，也都不建立、修改或授予帳號、membership、session、座席憑證或房間 grant。
 
-1. `migrateTestSeatBoard({ pool })`：在**已經有** `account_synthetic` Account 表與 `office_synthetic.room_records` 的同一個 database 裡，套用 `schema/office-account-test-seat-board-postgres.sql`。缺任一者回 `E_PREREQUISITE`，什麼都不建。表已存在時只檢查欄位、collation 與五條約束是否是審過的樣子（`present`），不一致回 `E_UNEXPECTED_SHAPE`。用 advisory lock 與 5 秒 statement/lock timeout。不下 GRANT：runtime 的 DB 角色對新表只需要 `SELECT`，由 operator 依既有權限慣例另外設定。
-2. `bindTestSeatRoom({ pool, environment: "test", accountOfficeId, officeId, roomId })`：Account office 必須已存在（否則 `E_NO_ACCOUNT_OFFICE`）；房間必須是 P1 operator 已 `init` 過的 real-seat Test 房（`seat-generation` 紀錄存在，否則 `E_NO_REAL_SEAT_ROOM`）；只看存在與否，不讀任何座席值。已綁同一間回 `present`；已綁別間回 `E_BOUND_ELSEWHERE`，不會改綁，改綁需要人工處理。synthetic 名稱在參數驗證就被拒。
-3. `checkTestSeatBinding(...)`：唯讀、不需 session，回 `{ bound }`。給啟動時的健康檢查：server 設定的 office 與 room 必須正好是綁定的那一對，否則不要啟動。
+1. `migrateTestSeatBoard({ pool })`：在**已經有** `account_synthetic` Account 表與 `office_synthetic.room_records` 的同一個 database 裡，套用 `schema/office-account-test-seat-board-postgres.sql`。缺任一者回 `E_PREREQUISITE`，什麼都不建。表已存在時逐項比對欄位型別、collation、NOT NULL 與六條具名約束，必須完全一致（`present`），多一條、少一條或可為 NULL 都回 `E_UNEXPECTED_SHAPE`。第一版（沒有房間唯一鍵）的表是唯一可升級的舊形狀：沒有任何房間被綁兩次才加上唯一鍵（`upgraded`）；有重複就回 `E_DUPLICATE_ROOM`，不刪除、不改綁、不加鍵，留給人處理。用 advisory lock 與 5 秒 statement/lock timeout。不下 GRANT：runtime 的 DB 角色對新表只需要 `SELECT`，由 operator 依既有權限慣例另外設定。
+2. `bindTestSeatRoom({ pool, environment: "test", accountOfficeId, officeId, roomId })`：Account office 必須已存在（否則 `E_NO_ACCOUNT_OFFICE`）；房間必須是 P1 operator 已 `init` 過的 real-seat Test 房（`seat-generation` 紀錄存在，否則 `E_NO_REAL_SEAT_ROOM`）；只看存在與否，不讀任何座席值。已綁同一間回 `present`；已綁別間回 `E_BOUND_ELSEWHERE`；房間已屬於別的 Account office 回 `E_ROOM_BOUND_ELSEWHERE`（資料庫唯一鍵也擋）。不會改綁，改綁需要人工處理。表不是目前形狀時回 `E_MIGRATION_REQUIRED`。synthetic 名稱在參數驗證就被拒。
+3. `checkTestSeatBinding(...)`：唯讀、不需 session，回 `{ bound }`；只有綁定列存在、且 P1 房的 `seat-generation` 仍在時才是 `true`。表不是目前形狀時丟 `E_MIGRATION_REQUIRED`。給啟動時的健康檢查：server 設定的 office 與 room 必須正好是綁定的那一對，否則不要啟動。
 
 ### Server 與頁面
 
@@ -60,8 +60,10 @@
 ```sh
 node --test test/portable-account-test-seat-page.test.mjs                      # 5，頁面與 server
 ROOM_PG_BIN=<含 initdb 的目錄> \
-  node --test test/office-account-test-seat-ui-pg.integration.mjs              # 5（含父測試），真 PostgreSQL
+  node --test test/office-account-test-seat-ui-pg.integration.mjs              # 6（含父測試），真 PostgreSQL
 ```
+
+兩者和其他預覽測試一樣，透過 `test/support/office-preview-scenario.mjs` 讀 `OFFICE_PREVIEW_TEST_SCENE` 指定的預先產生場景檔（產生方式見 PORTABLE-OFFICE-PREVIEW.md），所以沒有 Python 的 PG runner 也能跑；沒設時才呼叫既有的 Python 產生器。
 
 ## 限制
 
@@ -69,5 +71,6 @@ ROOM_PG_BIN=<含 initdb 的目錄> \
 - 沒有登入方式：在正式登入核准前，瀏覽器拿不到 session，頁面只會顯示「無法確認」。測試以假的 session 列與固定 cookie 驗證。
 - 真實瀏覽器（Chrome）沒有在這裡跑過；頁面邏輯以假 DOM 測試，HTTP 以真 loopback 與真 PostgreSQL 測試。
 - 不提供改綁或解除綁定的工具；不下 DB GRANT。
+- 形狀比對以 PostgreSQL 16／17 的 `pg_get_constraintdef` 輸出為準；若日後版本改變輸出（例如把 NOT NULL 也列成約束），migration 會保守地回 `E_UNEXPECTED_SHAPE`，不會放行。
 - 會議狀態沒有 real-seat 來源，維持未知；合成任務與額度卡在這個模式下隱藏。
 - schema 名稱 `account_synthetic` 沿用既有命名，表內資料仍為 Test。

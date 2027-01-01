@@ -16,6 +16,7 @@ import { NOW } from "./contracts/account-read-cases.mjs";
 import { FETCH, SCOPE, call, seedHttp, tokenHash } from "./support/account-http.mjs";
 import { memoryLogoutDriver } from "./support/account-logout-memory.mjs";
 import { memoryRefreshDriver } from "./support/account-refresh-memory.mjs";
+import { previewTestAssets } from "./support/office-preview-scenario.mjs";
 
 const NAV = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
 const TASK = { taskId: "ta1", attempt: 1, title: "Room A task", assignee: "claude", state: "acknowledged", acceptance: [],
@@ -32,7 +33,9 @@ async function world(options) {
   const driver = memoryLogoutDriver(base);
   await seedHttp(driver);
   const common = { environment: "test", now: () => NOW, enabled: true };
-  const server = createPortableAccountServer({ enabled: true, scope: SCOPE,
+  // The pre-rendered scene when OFFICE_PREVIEW_TEST_SCENE names one, otherwise the existing renderer.
+  const { sceneSvg } = await previewTestAssets();
+  const server = createPortableAccountServer({ enabled: true, scope: SCOPE, sceneSvg,
     reader: createAccountReadRepository({ source: driver.source(), ...common }),
     refresher: createAccountSessionRefresh({ store: refreshStore, ...common }),
     logouter: createAccountLogout({ store: driver.store(), ...common }), ...options });
@@ -93,7 +96,8 @@ test("without the board the Office and Account pages stay exactly as before", as
     assert.doesNotMatch(account.text, /data-test-seat|testSeatIntro">/);
     assert.equal((await call(origin, "/test-seat/board", { as: "one", headers: FETCH })).status, 404);
   } finally { await server.close(); }
-  const svg = (await loadPortableOfficeAssets({ accountLink: true, accountSnapshot: true })).get("/")[1];
+  const svg = (await loadPortableOfficeAssets({ ...await previewTestAssets(), dotPng: undefined, accountLink: true, accountSnapshot: true }))
+    .get("/")[1];
   const html = await readFile(new URL("../src/portable-office-preview/index.html", import.meta.url), "utf8");
   // The only template change is the body placeholder; off, it renders the original tag.
   assert.equal(svg.includes("<body>"), true);
