@@ -2,7 +2,8 @@
 # Dependencies come from the existing pinned pg-only lockfile; nothing else is installed.
 # The mount points are made here, owned by 999 with mode 0700, so that each new named
 # volume starts owner-only for the runtime user (including a new backup volume mounted
-# at /backup/to by copy-data, and the owner-claim service's anonymous /claims volume). /tmp stays the root-owned tmpfs; the runtime makes its
+# at /backup/to by copy-data, the owner-claim service's anonymous /claims volume and the
+# preview's account-link memory volume). /tmp stays the root-owned tmpfs; the runtime makes its
 # own 0700 /tmp/seat-run inside it.
 FROM docker.io/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS dependencies
 WORKDIR /runner
@@ -10,9 +11,9 @@ COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
 FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS seat-test-runtime
-RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims \
- && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims \
- && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims
+RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims /account-link \
+ && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims /account-link \
+ && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/events /secrets/link /control /link /backup/from /backup/to /claims /account-link
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
@@ -68,6 +69,7 @@ COPY cloudflare-room/src/portable-office-preview.mjs cloudflare-room/src/portabl
 COPY cloudflare-room/src/portable-office-preview/index.html cloudflare-room/src/portable-office-preview/index.html
 COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/portable-office-preview/preview.js
 COPY office_motion.js office_motion.js
+COPY ops/seat-test-runtime/account-preview.mjs ops/seat-test-runtime/account-preview.mjs
 COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
 COPY ops/seat-test-runtime/db-roles.mjs ops/seat-test-runtime/db-roles.mjs

@@ -1,6 +1,6 @@
 # 主機本機瀏覽器預覽（預設關閉，待核准）
 
-讓 owner 之後能在**自己電腦**的瀏覽器打開 Account 頁面的轉接層。本包只有來源與離線測試：沒有接線、沒有實際綁主機 port、沒有登入。檔案：`account-preview.mjs`、`account-preview.test.mjs`、`compose.account-preview.json`（預設不套用）。
+讓 owner 之後能在**自己電腦**的瀏覽器打開 Account 頁面的轉接層。已接進 runtime，但預設關閉：compose.json 裡沒有任何 port，開關都是 `"false"`；只有 `compose.account-preview.json`（預設不套用）會發布主機 port。沒有實際綁過主機 port、沒有登入。檔案：`account-preview.mjs`、`account-preview.test.mjs`、`compose.account-preview.json`，以及下面「接線」列出的既有檔案。
 
 ## 形狀
 
@@ -29,14 +29,23 @@
 - 回應原樣傳回：`Set-Cookie`（`__Host-`、`Secure`、`HttpOnly`、`SameSite=Lax`）**不修改**；只有指向 Account 自己 origin 的 `Location` 改成 preview 的 origin。
 - 上游連不到回 502，逾時 504；不記錄 body、cookie 或 header。
 
-## 需要別人改的共用檔（本包沒有動）
+## 接線（預設關閉）
 
-1. `account.mjs`：在 `runAccount` 裡 Account server 啟動後，`startAccountRelay({ socketPath: paths.accountLink, targetPort: ACCOUNT_PORT })`，並在關閉時 `close()`；只在 `/account-link` 存在（套用了 override）時才啟動。
-2. `layout.mjs`：`accountLink: join(root, "account-link/http.sock")`。
-3. `role.mjs`：新角色 `account-preview`：讀 env，查 `account-preview` 別名在 preview 網路上的 IPv4 當 `listenAddress` 與 `interfaceAddress`，呼叫 `startPreview({ env, listenAddress, interfaceAddress, upstream: { socketPath: "/account-link/http.sock", port: 8090 } })`；`ready account-preview` 走既有的 ready 標記。
-4. `Dockerfile`／`Dockerfile.dockerignore`：COPY `account-preview.mjs`；建立 `/account-link`（999 擁有、0700）讓新 volume 繼承。
-5. `ops.mjs`：`account preview start|stop`，start 用 `-f compose.json -f compose.account-enabled.json -f compose.account-preview.json --profile account-preview up -d --wait account-preview`，port 從呼叫者環境讀；一般 `stop` 也要停 `account-preview`。
-6. `runtime.test.mjs`：graph／compose 測試會因為新檔案與新 role 而需要更新。
+1. `compose.json`：新 service `account-preview`（profile `account-preview`，`AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "false"`，**沒有 port**，只在 `preview` 網路，只掛 `account-link`，健康檢查 `ready account-preview`，等 account healthy）。新網路 `preview` 在這裡是 `internal: true`。新記憶體 volume `account-link`（tmpfs、999、0700），只有 account 與 account-preview 掛。account 多了 `AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "false"` 與 `account-link`，網路仍只有 `db`。
+2. `compose.account-preview.json`（核准後才由使用者自己套）：只加三樣東西：兩個 service 的開關改成 `${AI_OFFICE_ACCOUNT_PREVIEW_ENABLED:-false}`（套了也還是關，要再明確設 `true`），preview 的 port `127.0.0.1:<port>:<port>`（沒給 port 就拒絕），以及 `preview` 網路改成非 internal（發布 port 需要）並關掉 IP masquerade。
+3. `account.mjs`：Account server 啟動後，只有開關剛好是 `"true"` 才啟動 relay（`/account-link/http.sock`，0600）；關閉時先關 relay 再關 server。
+4. `account-preview.mjs`：`runPreview`：開關與 port 先檢查（不查 DNS），再查 `account-preview` 別名，位址必須是這個容器自己的網卡，才在那個位址與明確 port 上監聽，ready 後等到收到停止訊號。
+5. `role.mjs`：新角色 `account-preview`，`ready account-preview`。`layout.mjs`：`accountLink`、`PREVIEW`。
+6. `Dockerfile`／`Dockerfile.dockerignore`：COPY `account-preview.mjs`，建立 999、0700 的 `/account-link`。
+7. `ops.mjs`：`account preview start|stop`，只用一般的 compose.json（所以會以 `E_PREVIEW_DISABLED` 失敗、不發布 port，這是預期）；`stop` 與 `account stop` 也會停 account-preview。`ops.mjs` 永遠不套 `compose.account-preview.json`。
+
+核准後的啟動方式（本包沒有執行過）：
+
+```sh
+AI_OFFICE_ACCOUNT_PREVIEW_ENABLED=true AI_OFFICE_ACCOUNT_PREVIEW_PORT=<專用 port> \
+  docker compose -f compose.json -f compose.account-enabled.json -f compose.account-preview.json \
+  -p ai-office-seat-test --profile seat-test --profile account --profile account-preview up -d --wait account-preview
+```
 
 ## Cookie 與同一台電腦上的其他服務
 
@@ -61,9 +70,10 @@
 node --test ops/seat-test-runtime/account-preview.test.mjs
 ```
 
-全部用暫存目錄的 Unix socket：假 Account server、relay、preview handler 與 client 都不開 TCP port。被拒的請求用原始 socket 送出，而且從不送出被拒請求的 body，所以各平台讀到的回應一致（macOS 上的 EPIPE 就是舊測試在 server 已回絕後還在寫 70000 bytes 的 body）。涵蓋上面每一種格式攻擊、 port／位址檢查、預設關閉、Host／Origin／Fetch Metadata／方法／大小的拒絕（被拒的請求都沒到上游）、header 白名單、Host／Origin 改寫、`Set-Cookie` 原樣、`Location` 對應、上游不在、relay 權限，以及 override 的形狀。
+全部用暫存目錄的 Unix socket：假 Account server、relay、preview handler 與 client 都不開 TCP port。被拒的請求用原始 socket 送出，而且從不送出被拒請求的 body，所以各平台讀到的回應一致（macOS 上的 EPIPE 就是舊測試在 server 已回絕後還在寫 70000 bytes 的 body）。涵蓋上面每一種格式攻擊、 port／位址檢查、預設關閉、Host／Origin／Fetch Metadata／方法／大小的拒絕（被拒的請求都沒到上游）、header 白名單、Host／Origin 改寫、`Set-Cookie` 原樣、`Location` 對應、上游不在、relay 權限，以及 override 的形狀。接線後另外涵蓋：relay 到 Account 的 24 個同時請求各拿到自己的回應；關閉時閒置連線立刻斷、socket 檔移除、之後預覽回 502；前一次當掉留下的 stale socket 會被取代，路徑上是一般檔案則拒絕；relay 只撥 127.0.0.1:8090，其他一律只走 Unix socket（測試攔下任何 TCP 連線）；開關與 port 的順序；以及用假 port 18790 離線跑 `docker compose config`（不需要 daemon），確認只有 preview 綁 127.0.0.1、Account 仍只在 db。
+- 「不能往外連」只在離線層面證明：測試中沒有任何 TCP 撥出，compose 裡 preview 只在自己的網路且關掉 masquerade；實際 Docker 網路行為要 Dot 的 Docker QA 確認。
 
 ## 限制
 
-- 沒有接線，沒有在 Docker 裡跑過；`enable_ip_masquerade=false` 的效果、Docker 發布到 127.0.0.1 的行為、瀏覽器的 Secure cookie 都沒在這裡驗證。
+- 沒有在 Docker 裡跑過（Dot 會另外做 Docker QA，主機啟用前要再核准）；`enable_ip_masquerade=false` 的效果、Docker 發布到 127.0.0.1 的行為、瀏覽器的 Secure cookie 都沒在這裡驗證。
 - 一次只服務一個 owner，沒有 TLS；只給本機使用。

@@ -8,7 +8,7 @@
 //     build | init --office office-test-<n> --room room-test-<n> | start | stop | restart | status
 //     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
 //     roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles
-//     account start | account stop
+//     account start | account stop | account preview start | account preview stop
 //     owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
 //     owner claim issue <hours 1-8> --out <new file> | owner session revoke
 //
@@ -16,6 +16,12 @@
 // plain compose file, where AI_OFFICE_ACCOUNT_ENABLED is "false", so the service
 // refuses to run (E_ACCOUNT_DISABLED) until a person approves and applies
 // compose.account-enabled.json themselves; this tool never does.
+//
+// The host-only browser preview (ACCOUNT-PREVIEW.md) is the same: `account
+// preview start` uses the plain compose file, where the preview publishes no
+// port and AI_OFFICE_ACCOUNT_PREVIEW_ENABLED is "false", so it refuses
+// (E_PREVIEW_DISABLED). Only compose.account-preview.json publishes a port, on
+// the host's 127.0.0.1 only, and a person applies it themselves after approval.
 //
 // `seat issue` never prints the bearer: the operator container runs with Docker
 // logging off, its output is read here in memory, and the bearer is written once
@@ -69,8 +75,9 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
   switch (command) {
     case "build": return rest.length ? null : [[...base, "--profile", "seat-test", "build", "postgres"]];
     case "start": return rest.length ? null : [[...base, "--profile", "seat-test", "up", "-d", "--wait", ...SERVICES]];
-    // One stop also stops the optional Account service (compose stops it before postgres); never down or a volume removal.
-    case "stop": return rest.length ? null : [[...base, "--profile", "seat-test", "--profile", "account", "stop", ...SERVICES, "account"]];
+    // One stop also stops the optional Account service and its preview (compose stops them before postgres); never down or a volume removal.
+    case "stop": return rest.length ? null : [[...base, "--profile", "seat-test", "--profile", "account", "--profile", "account-preview", "stop",
+      ...SERVICES, "account", "account-preview"]];
     case "restart": return rest.length ? null : [...composeArgs([ "--project", project, "stop"], { composeFile }),
       ...composeArgs(["--project", project, "start"], { composeFile })];
     case "status": return rest.length ? null : [[...base, "--profile", "seat-test", "ps", "--all"]];
@@ -92,7 +99,11 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
       if (rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
         ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4])) return operator(["account", ...rest]);
       if (rest.length === 1 && rest[0] === "start") return [[...base, "--profile", "account", "up", "-d", "--wait", "account"]];
-      if (rest.length === 1 && rest[0] === "stop") return [[...base, "--profile", "account", "stop", "account"]];
+      if (rest.length === 1 && rest[0] === "stop") return [[...base, "--profile", "account", "--profile", "account-preview", "stop", "account-preview", "account"]];
+      if (rest.length === 2 && rest[0] === "preview" && rest[1] === "start") {
+        return [[...base, "--profile", "account", "--profile", "account-preview", "up", "-d", "--wait", "account-preview"]];
+      }
+      if (rest.length === 2 && rest[0] === "preview" && rest[1] === "stop") return [[...base, "--profile", "account", "--profile", "account-preview", "stop", "account-preview"]];
       return null;
     case "owner":
       if (rest.length === 1 && rest[0] === "migrate") return operator(["owner", "migrate"]);
@@ -321,7 +332,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
       "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
       "reconcile | reset-all | roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-      "account start | account stop | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | " +
+      "account start | account stop | account preview start | account preview stop | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | " +
       "owner claim issue <hours 1-8> --out <new file> | owner session revoke\n");
     process.exitCode = 2;
   } else {

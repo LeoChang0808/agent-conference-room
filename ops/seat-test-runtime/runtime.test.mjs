@@ -121,10 +121,20 @@ test("the host operator maps each command to one fixed docker argv and nothing e
     [[...operatorRun, "account", "bind", "--account-office", "office-acct-a", "--account-room", "room-acct-a"]]);
   // The plain compose file keeps the Account service disabled; this tool never applies the enable override.
   assert.deepEqual(composeArgs(["account", "start"], { composeFile: file }), [[...base, "--profile", "account", "up", "-d", "--wait", "account"]]);
-  assert.deepEqual(composeArgs(["account", "stop"], { composeFile: file }), [[...base, "--profile", "account", "stop", "account"]]);
+  assert.deepEqual(composeArgs(["account", "stop"], { composeFile: file }),
+    [[...base, "--profile", "account", "--profile", "account-preview", "stop", "account-preview", "account"]]);
+  // The preview: the plain compose file only, where it is off and publishes no port.
+  assert.deepEqual(composeArgs(["account", "preview", "start"], { composeFile: file }),
+    [[...base, "--profile", "account", "--profile", "account-preview", "up", "-d", "--wait", "account-preview"]]);
+  assert.deepEqual(composeArgs(["account", "preview", "stop"], { composeFile: file }),
+    [[...base, "--profile", "account", "--profile", "account-preview", "stop", "account-preview"]]);
+  for (const bad of [["account", "preview"], ["account", "preview", "enable"], ["account", "preview", "start", "18790"],
+    ["account", "preview", "start", "--publish"]]) assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
+  assert.equal(JSON.stringify(composeArgs(["account", "preview", "start"], { composeFile: file })).includes("account-preview.json"), false);
   // One stop also stops the optional Account service; restart starts only the runtime again.
   assert.deepEqual(composeArgs(["stop"], { composeFile: file }),
-    [[...base, "--profile", "seat-test", "--profile", "account", "stop", "postgres", "core", "mcp-gateway", "account"]]);
+    [[...base, "--profile", "seat-test", "--profile", "account", "--profile", "account-preview", "stop", "postgres", "core", "mcp-gateway",
+      "account", "account-preview"]]);
   assert.deepEqual(composeArgs(["restart"], { composeFile: file })[1],
     [...base, "--profile", "seat-test", "up", "-d", "--wait", "postgres", "core", "mcp-gateway"]);
   assert.deepEqual(composeArgs(["roles", "migrate"], { composeFile: file }),
@@ -170,7 +180,8 @@ test("the host operator maps each command to one fixed docker argv and nothing e
 });
 
 test("compose: no host ports, internal networks, gateway off by default, explicit starts only", () => {
-  assert.deepEqual(Object.keys(services).sort(), ["account", "core", "mcp-gateway", "operator", "owner-claim", "postgres", "probe"]);
+  assert.deepEqual(Object.keys(services).sort(), ["account", "account-preview", "core", "mcp-gateway", "operator", "owner-claim", "postgres",
+    "probe"]);
   for (const [name, service] of Object.entries(services)) {
     for (const key of ["ports", "expose", "network_mode", "privileged", "devices", "extra_hosts", "env_file", "secrets", "pid", "ipc"]) {
       assert.equal(service[key], undefined, `${name}.${key}`);
@@ -185,11 +196,14 @@ test("compose: no host ports, internal networks, gateway off by default, explici
     assert.ok(Array.isArray(service.profiles) && service.profiles.length === 1, name);
     const env = service.environment ?? {};
     assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED"]
-      : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED", "AI_OFFICE_ACCOUNT_CLAIM"] : [], name);
+      : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED", "AI_OFFICE_ACCOUNT_CLAIM", "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED"]
+      : name === "account-preview" ? ["AI_OFFICE_ACCOUNT_PREVIEW_ENABLED"] : [], name);
   }
   assert.equal(services["mcp-gateway"].environment.AI_OFFICE_GATEWAY_ENABLED, "false");
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_ENABLED, "false");
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_CLAIM, "false", "The owner's local claim route is off by default");
+  assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false", "The preview relay is off by default");
+  assert.equal(services["account-preview"].environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false", "The preview is off by default");
   for (const network of Object.values(compose.networks)) assert.equal(network.internal, true);
   const nets = name => Array.isArray(services[name].networks) ? services[name].networks : Object.keys(services[name].networks);
   assert.deepEqual(nets("postgres"), ["db"]);
@@ -199,6 +213,9 @@ test("compose: no host ports, internal networks, gateway off by default, explici
   assert.deepEqual(nets("probe"), ["edge"]);
   assert.deepEqual(nets("account"), ["db"]);
   assert.deepEqual(nets("owner-claim"), ["db"]);
+  assert.deepEqual(nets("account-preview"), ["preview"]);
+  for (const name of Object.keys(services)) assert.equal(nets(name).includes("preview"), name === "account-preview", name);
+  assert.deepEqual(services["account-preview"].profiles, ["account-preview"]);
   assert.deepEqual(services["owner-claim"].profiles, ["owner-claim"]);
   assert.deepEqual(services["owner-claim"].entrypoint, services.operator.entrypoint);
   assert.deepEqual(services.account.profiles, ["account"]);
@@ -226,7 +243,11 @@ test("compose: each secret boundary is its own volume, mounted read-only where o
     "db-secret": "/secrets/db:rw", "db-core-secret": "/secrets/db-core:rw", "db-account-secret": "/secrets/db-account:rw",
     "link-secret": "/secrets/link:rw", control: "/control:rw" });
   assert.deepEqual(mounts("probe"), {});
-  assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-account-secret": "/secrets/db-account:ro" });
+  assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-account-secret": "/secrets/db-account:ro",
+    "account-link": "/account-link:rw" });
+  // The preview mounts only the relay's memory volume: no state, no secret, no database.
+  assert.deepEqual(mounts("account-preview"), { "account-link": "/account-link:rw" });
+  for (const name of Object.keys(services)) assert.equal("account-link" in mounts(name), ["account", "account-preview"].includes(name), name);
   // The claim container: read-only state and superuser password, and its own anonymous /claims volume (removed with it).
   assert.deepEqual(services["owner-claim"].volumes, ["checkpoint:/state:ro", "db-secret:/secrets/db:ro", "/claims"]);
   assert.equal(compose.volumes.claims, undefined, "No named volume ever holds a claim code");
@@ -235,8 +256,10 @@ test("compose: each secret boundary is its own volume, mounted read-only where o
   for (const name of ["pgdata", "checkpoint", "db-secret", "db-core-secret", "db-account-secret", "link-secret", "control"]) {
     assert.equal(compose.volumes[name].driver_opts, undefined, name);
   }
-  assert.equal(compose.volumes.link.driver_opts.type, "tmpfs");
-  assert.match(compose.volumes.link.driver_opts.o, /uid=999,gid=999,mode=0700/);
+  for (const name of ["link", "account-link"]) {
+    assert.equal(compose.volumes[name].driver_opts.type, "tmpfs", name);
+    assert.match(compose.volumes[name].driver_opts.o, /uid=999,gid=999,mode=0700/, name);
+  }
 });
 
 test("the Dockerfile copies and the dockerignore allows exactly the role import graph", () => {
@@ -261,8 +284,8 @@ test("the Dockerfile copies and the dockerignore allows exactly the role import 
     "tests/portable-pg/package.json"].sort());
   const pinned = readFileSync(join(repo, "tests/portable-pg/Dockerfile"), "utf8");
   for (const image of dockerfile.match(/^FROM \S+/gm)) assert.ok(pinned.includes(image), image);
-  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \\\n/);
-  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims\n/);
+  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \/account-link \\\n/);
+  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/events \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \/account-link\n/);
   assert.match(dockerfile, /^USER 999:999$/m);
 });
 

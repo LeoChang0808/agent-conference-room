@@ -3,14 +3,18 @@
 // nothing reaches the host's network, and no login exists.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
-import { createConnection } from "node:net";
+import { Socket, createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RESERVED_PORTS, createPreviewHandler, createPreviewServer, previewListenAddress, previewPort, startAccountRelay, startPreview } from "./account-preview.mjs";
+import { RESERVED_PORTS, createPreviewHandler, createPreviewServer, ownAddresses, previewListenAddress, previewPort, runPreview,
+  startAccountRelay, startPreview } from "./account-preview.mjs";
+import { startPreviewRelay } from "./account.mjs";
+import { layout } from "./layout.mjs";
 import { listenOnSocket } from "./link.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +35,7 @@ async function fakeAccount(socketPath) {
         "Set-Cookie": ["__Host-office-account-test=abc; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax"] };
       if (req.url === "/redirect") headers.Location = `http://127.0.0.1:${ACCOUNT}/account`;
       if (req.url === "/elsewhere") headers.Location = "https://example.invalid/x";
+      if (req.url.startsWith("/echo/")) headers["X-Echo"] = req.url;
       res.writeHead(req.url.startsWith("/redirect") || req.url === "/elsewhere" ? 303 : 200, headers);
       res.end(JSON.stringify({ ok: true }));
     });
@@ -264,26 +269,216 @@ test("the relay is an owner-only socket piped to the Account server, end to end 
   await assert.rejects(startAccountRelay({ socketPath: relaySocket, targetPort: 80 }), TypeError);
 });
 
-test("the compose override is not applied by default, binds the host loopback only, and keeps Account private", () => {
+/**
+ * Records every outbound connection attempt made while `work` runs. Each must be a Unix socket path; any TCP
+ * host or port is refused before it is dialled, so a failure here never reaches a network.
+ */
+async function noOutbound(work) {
+  const attempts = [];
+  const original = Socket.prototype.connect;
+  Socket.prototype.connect = function (...args) {
+    // net.createConnection passes its normalized arguments as one array: [options, callback].
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const options = typeof first === "object" && first !== null ? first : { port: first, host: args[1] };
+    attempts.push(typeof options.path === "string" ? { path: options.path } : { host: options.host, port: options.port });
+    if (typeof options.path !== "string") {
+      process.nextTick(() => this.destroy(Object.assign(new Error("outbound refused by test"), { code: "E_TEST_OUTBOUND" })));
+      return this;
+    }
+    return original.apply(this, args);
+  };
+  try {
+    await work();
+  } finally {
+    Socket.prototype.connect = original;
+  }
+  return attempts;
+}
+
+/** Fake Account behind the real relay behind the real preview, all on Unix sockets; the relay's dial goes to a socket. */
+async function chain(dir) {
+  const account = await fakeAccount(join(dir, "inner", "account.sock"));
+  const relaySocket = join(dir, "account-link", "http.sock");
+  const relay = await startAccountRelay({ socketPath: relaySocket, targetPort: ACCOUNT,
+    connect: () => createConnection({ path: join(dir, "inner", "account.sock") }) });
+  const front = createPreviewServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: relaySocket, port: ACCOUNT } }));
+  const frontSocket = join(dir, "front", "p.sock");
+  await listenOnSocket(front, frontSocket);
+  return { account, relay, relaySocket, frontSocket,
+    close: async () => { await new Promise(resolve => front.close(resolve)); await relay.close(); await account.close(); } };
+}
+
+test("relay to Account: concurrent requests each get their own answer, and nothing dials anything but a Unix socket", async () => {
+  const dir = scratch();
+  let results;
+  const attempts = await noOutbound(async () => {
+    const c = await chain(dir);
+    try {
+      results = await Promise.all(Array.from({ length: 24 }, (_, n) =>
+        send(c.frontSocket, { path: `/echo/${n}`, headers: { host: HOST, "sec-fetch-site": "none" } })));
+    } finally {
+      await c.close();
+    }
+  });
+  assert.equal(results.length, 24);
+  results.forEach((res, n) => {
+    assert.equal(res.status, 200, String(n));
+    assert.equal(res.headers["x-echo"], `/echo/${n}`, "each answer belongs to its own request");
+  });
+  assert.ok(attempts.length >= 48, "the preview dialled the relay and the relay dialled the Account socket");
+  assert.deepEqual(attempts.filter(attempt => attempt.path === undefined), [], "no TCP connection was attempted");
+});
+
+test("relay to Account: the relay dials only the Account server's own loopback port", async () => {
+  const dir = scratch();
+  const relaySocket = join(dir, "account-link", "http.sock");
+  let relay;
+  const attempts = await noOutbound(async () => {
+    relay = await startAccountRelay({ socketPath: relaySocket, targetPort: ACCOUNT });
+    const client = createConnection({ path: relaySocket });
+    await new Promise(resolve => client.on("close", resolve).on("error", () => {}));
+    await relay.close();
+  });
+  assert.deepEqual(attempts, [{ path: relaySocket }, { host: "127.0.0.1", port: ACCOUNT }]);
+});
+
+test("relay to Account: shutdown ends open connections at once, removes the socket, and the preview then answers 502", async () => {
+  const dir = scratch();
+  const c = await chain(dir);
+  const idle = createConnection({ path: c.relaySocket });
+  await new Promise(resolve => idle.once("connect", resolve));
+  const idleClosed = new Promise(resolve => idle.once("close", resolve));
+  idle.on("error", () => {});
+  const closed = await Promise.race([c.relay.close().then(() => idleClosed).then(() => "closed"), sleep(2000).then(() => "held")]);
+  if (closed !== "closed") idle.destroy();
+  assert.equal(closed, "closed", "an idle connection does not hold shutdown");
+  assert.throws(() => statSync(c.relaySocket), { code: "ENOENT" });
+  assert.equal((await send(c.frontSocket, { headers: { host: HOST } })).status, 502);
+  await c.close();
+});
+
+/** Leaves a dead socket file at `path`, as a crashed earlier run would: a child listens there and is killed. */
+function staleSocket(path) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const script = "const s=require('net').createServer();s.listen(process.argv[1],()=>process.kill(process.pid,'SIGKILL'))";
+  spawnSync(process.execPath, ["-e", script, path], { timeout: 10000 });
+  assert.equal(statSync(path).isSocket(), true, "the dead socket file stays behind");
+}
+
+test("relay to Account: a stale socket from an earlier run is replaced; a file at the path is refused", async () => {
+  const dir = scratch();
+  const relaySocket = join(dir, "account-link", "http.sock");
+  staleSocket(relaySocket);
+  const refused = await new Promise(resolve => createConnection({ path: relaySocket }).on("error", error => resolve(error.code)));
+  assert.equal(refused, "ECONNREFUSED", "nothing answers on the stale socket");
+  const c = await chain(dir); // the relay listens again at the same path
+  assert.equal(statSync(c.relaySocket).mode & 0o777, 0o600);
+  assert.equal((await send(c.frontSocket, { headers: { host: HOST, "sec-fetch-site": "none" } })).status, 200);
+  await c.close();
+  const other = join(dir, "taken", "http.sock");
+  mkdirSync(dirname(other), { mode: 0o700 });
+  writeFileSync(other, "not a socket");
+  await assert.rejects(startAccountRelay({ socketPath: other, targetPort: ACCOUNT }), { code: "E_SOCKET_PATH_TAKEN" });
+  assert.equal(readFileSync(other, "utf8"), "not a socket", "the file is left as it is");
+});
+
+test("the Account role starts the relay only when the preview is enabled exactly", async () => {
+  const paths = layout(scratch());
+  const calls = [];
+  const start = options => { calls.push(options); return { close: async () => {} }; };
+  for (const env of [{}, { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "false" }, { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "TRUE" },
+    { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "1" }]) assert.equal(await startPreviewRelay({ paths, env, start }), null, JSON.stringify(env));
+  assert.deepEqual(calls, []);
+  assert.ok(await startPreviewRelay({ paths, env: { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "true" }, start }));
+  assert.deepEqual(calls, [{ socketPath: paths.accountLink, targetPort: ACCOUNT }]);
+});
+
+test("the preview role: refuses before any lookup unless enabled with an explicit port, listens only on its own interface", async () => {
+  const root = scratch();
+  const paths = layout(root);
+  const lookups = [];
+  const lookup = async name => { lookups.push(name); return { address: "172.30.0.5", family: 4 }; };
+  const ac = new AbortController();
+  const run = (env, extra = {}) => acode(runPreview({ signal: ac.signal, say: () => {}, paths, env, lookup,
+    interfaces: () => ["172.30.0.5"], listen: [join(root, "never", "p.sock")], ...extra }));
+  assert.equal(await run({}), "E_PREVIEW_DISABLED");
+  assert.equal(await run({ AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "true" }), "E_PREVIEW_PORT");
+  assert.equal(await run({ AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "true", AI_OFFICE_ACCOUNT_PREVIEW_PORT: "8765" }), "E_PREVIEW_PORT");
+  assert.deepEqual(lookups, [], "no lookup before the switch and the port are checked");
+  const enabled = { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "true", AI_OFFICE_ACCOUNT_PREVIEW_PORT: "18790" };
+  assert.equal(await run(enabled, { interfaces: () => ["172.30.0.9"] }), "E_PREVIEW_ADDRESS", "an address that is not this container's");
+  assert.equal(await run(enabled, { lookup: async () => ({ address: "0.0.0.0" }), interfaces: () => ["0.0.0.0"] }), "E_PREVIEW_ADDRESS");
+  assert.equal(await run(enabled, { lookup: async () => { throw new Error("no such alias"); } }), "E_PREVIEW_ADDRESS");
+  assert.deepEqual(lookups, ["account-preview"]);
+  // Enabled, on its own interface (through the Unix-socket seam): ready, then stops when signalled.
+  const said = [];
+  mkdirSync(join(root, "ok"), { mode: 0o700 });
+  let failed;
+  const running = runPreview({ signal: ac.signal, say: line => said.push(line), paths, env: enabled, lookup,
+    interfaces: () => ["172.30.0.5"], listen: [join(root, "ok", "p.sock")] }).catch(error => { failed = error; });
+  for (let n = 0; !said.length && failed === undefined && n < 500; n += 1) await sleep(10);
+  assert.equal(failed, undefined);
+  assert.deepEqual(said, ["seat_runtime_account_preview_ready"]);
+  assert.equal(statSync(paths.ready("account-preview")).isFile(), true);
+  ac.abort();
+  await running;
+  assert.deepEqual(ownAddresses({ lo: [{ family: "IPv4", internal: true, address: "127.0.0.1" }],
+    eth0: [{ family: "IPv4", internal: false, address: "172.30.0.5" }, { family: "IPv6", internal: false, address: "fe80::1" }] }), ["172.30.0.5"]);
+});
+
+test("compose: the preview is off and publishes nothing by default; only the override binds the host loopback", () => {
   const base = JSON.parse(readFileSync(join(here, "compose.json"), "utf8"));
-  assert.equal(base.services["account-preview"], undefined, "the base compose has no preview service");
-  assert.equal(JSON.stringify(base).includes("AI_OFFICE_ACCOUNT_PREVIEW"), false);
-  const override = JSON.parse(readFileSync(join(here, "compose.account-preview.json"), "utf8"));
-  const preview = override.services["account-preview"];
-  assert.deepEqual(preview.profiles, ["account-preview"]);
-  assert.deepEqual(preview.ports, ["127.0.0.1:${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}:${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}"]);
-  assert.equal(preview.environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "${AI_OFFICE_ACCOUNT_PREVIEW_ENABLED:-false}");
+  const preview = base.services["account-preview"];
+  assert.equal(preview.ports, undefined, "the base compose publishes no port");
+  assert.equal(JSON.stringify(base).includes("AI_OFFICE_ACCOUNT_PREVIEW_PORT"), false);
+  assert.deepEqual(preview.environment, { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "false" });
+  assert.equal(base.services.account.environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false");
   assert.deepEqual(preview.networks, ["preview"]);
+  assert.equal(base.networks.preview.internal, true, "without the override the preview network has no way out either");
   assert.deepEqual(preview.volumes, ["account-link:/account-link"]);
-  for (const key of ["read_only", "init"]) assert.equal(preview[key], true, key);
-  assert.equal(preview.user, "999:999");
-  assert.deepEqual(preview.cap_drop, ["ALL"]);
-  assert.equal(preview.restart, "no");
-  // Account itself gains only the relay volume: no port, no new network.
-  assert.deepEqual(override.services.account, { volumes: ["account-link:/account-link"] });
-  assert.equal(override.networks.preview.internal, undefined, "a published port needs a non-internal network");
-  assert.match(override.volumes["account-link"].driver_opts.o, /uid=999,gid=999,mode=0700/);
-  assert.equal(override.volumes["account-link"].driver_opts.type, "tmpfs");
+  assert.deepEqual(preview.command, ["account-preview"]);
+  assert.deepEqual(preview.depends_on, { account: { condition: "service_healthy" } });
+  const override = JSON.parse(readFileSync(join(here, "compose.account-preview.json"), "utf8"));
+  const port = "${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}";
+  const enabled = "${AI_OFFICE_ACCOUNT_PREVIEW_ENABLED:-false}";
+  assert.deepEqual(override, {
+    services: {
+      account: { environment: { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: enabled } },
+      "account-preview": { environment: { AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: enabled, AI_OFFICE_ACCOUNT_PREVIEW_PORT: port },
+        ports: [`127.0.0.1:${port}:${port}`] },
+    },
+    networks: { preview: { internal: false, driver_opts: { "com.docker.network.bridge.enable_ip_masquerade": "false" } } },
+  });
   for (const reserved of RESERVED_PORTS) assert.equal(JSON.stringify(override).includes(String(reserved)), false, String(reserved));
   assert.equal(JSON.stringify(override).includes("0.0.0.0"), false);
+});
+
+// `docker compose config` only reads the files: it needs no daemon, builds, pulls or binds nothing.
+const compose = (files, env) => spawnSync("docker", ["compose", ...files.flatMap(file => ["-f", join(here, file)]), "-p", "preview-fixture",
+  "--profile", "seat-test", "--profile", "account", "--profile", "account-preview", "config", "--format", "json"],
+{ encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME ?? "/tmp", ...env }, timeout: 30000 });
+const hasCompose = spawnSync("docker", ["compose", "version"], { encoding: "utf8" }).status === 0;
+
+test("compose config, offline with a fictional port: merged result binds only 127.0.0.1 and keeps Account private", { skip: !hasCompose }, () => {
+  const plain = compose(["compose.json", "compose.account-enabled.json"], {});
+  assert.equal(plain.status, 0, plain.stderr);
+  const off = JSON.parse(plain.stdout);
+  for (const [name, service] of Object.entries(off.services)) assert.equal(service.ports, undefined, name);
+  assert.equal(off.networks.preview.internal, true);
+  assert.notEqual(compose(["compose.json", "compose.account-preview.json"], {}).status, 0, "no port given: refused");
+  const merged = compose(["compose.json", "compose.account-enabled.json", "compose.account-preview.json"],
+    { AI_OFFICE_ACCOUNT_PREVIEW_PORT: "18790" });
+  assert.equal(merged.status, 0, merged.stderr);
+  const on = JSON.parse(merged.stdout);
+  assert.deepEqual(on.services["account-preview"].ports, [{ mode: "ingress", host_ip: "127.0.0.1", target: 18790, published: "18790", protocol: "tcp" }]);
+  for (const [name, service] of Object.entries(on.services)) if (name !== "account-preview") assert.equal(service.ports, undefined, name);
+  assert.equal(on.services["account-preview"].environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "false", "the override alone still leaves it off");
+  assert.deepEqual(Object.keys(on.services.account.networks), ["db"]);
+  assert.deepEqual(Object.keys(on.services["account-preview"].networks), ["preview"]);
+  assert.equal(on.networks.preview.internal, undefined);
+  assert.equal(on.networks.preview.driver_opts["com.docker.network.bridge.enable_ip_masquerade"], "false");
+  const both = JSON.parse(compose(["compose.json", "compose.account-enabled.json", "compose.account-preview.json"],
+    { AI_OFFICE_ACCOUNT_PREVIEW_PORT: "18790", AI_OFFICE_ACCOUNT_PREVIEW_ENABLED: "true" }).stdout);
+  assert.equal(both.services.account.environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "true");
+  assert.equal(both.services["account-preview"].environment.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED, "true");
 });

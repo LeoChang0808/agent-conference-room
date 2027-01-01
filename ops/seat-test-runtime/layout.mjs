@@ -27,6 +27,7 @@ export function layout(root = "/") {
     claim: join(root, "claims/claim"),               // the one owner claim code file (owner claim issue), never printed
     eventsConfig: join(root, "state/events.json"),   // optional MCP Events: tenant and synthetic callback hosts (events enable)
     eventsKey: join(root, "secrets/events/key"),     // volume events-secret (compose.events-enabled.json): core and operator only
+    accountLink: join(root, "account-link/http.sock"), // volume account-link (memory): the Account relay, Account and preview only
   });
 }
 
@@ -39,6 +40,8 @@ export const LINK_HOST = "core.link";       // the Host the gateway sends over t
 export const GATEWAY = Object.freeze({ alias: "mcp-edge", port: 8080 });
 // The opt-in Account service listens on the container's own 127.0.0.1 here; no port is published.
 export const ACCOUNT_PORT = 8090;
+// The default-off host-only browser preview (ACCOUNT-PREVIEW.md): its alias on the preview network only.
+export const PREVIEW = Object.freeze({ alias: "account-preview" });
 
 // Values for this Test runtime, not approved production limits.
 export const TASK_LIMITS = Object.freeze({ maxIdLength: 64, maxTextLength: 400, maxListItems: 8, maxRequestLength: 6000,

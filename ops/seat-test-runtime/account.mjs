@@ -16,6 +16,12 @@
 //                     binds an existing Account office to this runtime's room and
 //                     records the pair in the owner-only account config. It
 //                     creates no account, membership, session or grant.
+//
+// The default-off host-only browser preview (ACCOUNT-PREVIEW.md): only when
+// AI_OFFICE_ACCOUNT_PREVIEW_ENABLED is exactly "true" (compose.json sets "false"),
+// this service also starts the relay, an owner-only Unix socket on the
+// account-link memory volume piped to its own 127.0.0.1 port. It never listens
+// on a network for it; the account-preview container does, under its own checks.
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { createPgAccountLogoutStore } from "../../cloudflare-room/src/office-account-logout-pg.mjs";
 import { createAccountLogout } from "../../cloudflare-room/src/office-account-logout.mjs";
@@ -27,6 +33,7 @@ import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-ac
 import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
 import { checkConsumeFunction, consumeOwnerClaim } from "../../cloudflare-room/src/office-account-owner-bootstrap.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
+import { startAccountRelay } from "./account-preview.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
 import { ACCOUNT_PORT, DATABASE, DB_ACCOUNT_USER, DB_HOST } from "./layout.mjs";
 
@@ -173,18 +180,28 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
   }
 }
 
+/** The preview relay when the preview is enabled exactly, or null; `start` is a test seam. */
+export async function startPreviewRelay({ paths, env = process.env, start = startAccountRelay }) {
+  if (env.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED !== "true") return null;
+  return start({ socketPath: paths.accountLink, targetPort: ACCOUNT_PORT });
+}
+
 const untilAborted = signal => new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true }));
 
 export async function runAccount({ signal, say, paths, env = process.env }) {
   const room = await readConfig(paths.config);
   await ownerDirectory(paths.run);
   const account = await startAccount({ paths, room, env });
+  let relay = null;
   try {
+    relay = await startPreviewRelay({ paths, env });
     await markReady(paths.run, paths.ready("account"));
     say(account.officePage ? "seat_runtime_account_ready" : "seat_runtime_account_ready_no_office_page");
     if (account.claimRoute) say("seat_runtime_account_owner_claim_route_on");
+    if (relay) say("seat_runtime_account_preview_relay_on");
     await untilAborted(signal);
   } finally {
+    await relay?.close();
     await account.close();
   }
 }

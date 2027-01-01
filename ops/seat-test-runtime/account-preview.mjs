@@ -1,7 +1,9 @@
 // A default-off, host-only browser preview for the opt-in Account service, for
-// a future approval. Nothing imports this yet; see ACCOUNT-PREVIEW.md for the
-// exact wiring and the compose override (compose.account-preview.json), which
-// is never applied by default.
+// a future approval. The Account role starts the relay and the account-preview
+// role starts the preview only when AI_OFFICE_ACCOUNT_PREVIEW_ENABLED is exactly
+// "true", which compose.json never sets; only the override
+// compose.account-preview.json publishes a host port, and it is never applied by
+// default. See ACCOUNT-PREVIEW.md.
 //
 // Two pieces, so the Account container itself stays private (db network only,
 // no published port, server on its own 127.0.0.1):
@@ -29,8 +31,12 @@
 // The port is explicit (no default), 1024-65535, and never 8787, 18765 or 8765.
 // The listener address is checked: only a loopback address or the preview
 // container's own interface address, never 0.0.0.0, ::, or any other address.
+import { lookup as dnsLookup } from "node:dns/promises";
 import { createConnection, createServer as createNetServer, isIP } from "node:net";
 import { createServer, request } from "node:http";
+import { networkInterfaces } from "node:os";
+import { markReady, ownerDirectory } from "./files.mjs";
+import { ACCOUNT_PORT, PREVIEW } from "./layout.mjs";
 import { listenOnSocket } from "./link.mjs";
 
 const coded = code => Object.assign(new Error(code), { code });
@@ -66,18 +72,28 @@ export function previewListenAddress(address, { interfaceAddress } = {}) {
 export async function startAccountRelay({ socketPath, targetPort, maxConnections = LIMITS.maxConnections,
   connect = () => createConnection({ host: "127.0.0.1", port: targetPort }) }) {
   if (!Number.isSafeInteger(targetPort) || targetPort < 1024 || targetPort > 65535) throw new TypeError("A target port is required");
+  const open = new Set();
   const server = createNetServer(client => {
     // `connect` is a test seam; in the container it is always 127.0.0.1:<targetPort>.
     const upstream = connect();
-    const end = () => { client.destroy(); upstream.destroy(); };
-    client.on("error", end);
-    upstream.on("error", end);
+    const pair = { client, upstream };
+    open.add(pair);
+    const end = () => { open.delete(pair); client.destroy(); upstream.destroy(); };
+    client.on("error", end).on("close", end);
+    upstream.on("error", end).on("close", end);
     client.setTimeout(LIMITS.timeoutMs, end);
     client.pipe(upstream).pipe(client);
   });
   server.maxConnections = maxConnections;
   await listenOnSocket(server, socketPath);
-  return { close: () => new Promise(resolve => server.close(() => resolve())) };
+  // Shutdown stops listening (Node removes the socket file) and ends every open connection at once.
+  return {
+    close: () => new Promise(resolve => {
+      server.close(() => resolve());
+      for (const { client, upstream } of open) { client.destroy(); upstream.destroy(); }
+      open.clear();
+    }),
+  };
 }
 
 const refuse = (res, status) => {
@@ -181,5 +197,37 @@ export async function startPreview({ env = process.env, listenAddress, interface
   const server = createPreviewServer(createPreviewHandler({ enabled: true, port, upstream }));
   // `listen` is a test seam (a Unix socket); otherwise the checked address and the explicit port.
   await new Promise((resolve, reject) => server.once("error", reject).listen(...(listen ?? [port, address]), resolve));
-  return { port, address, close: () => new Promise(resolve => server.close(() => resolve())) };
+  return { port, address, close: () => new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections(); }) };
+}
+
+/** This container's own non-loopback IPv4 addresses. */
+export const ownAddresses = (interfaces = networkInterfaces()) =>
+  Object.values(interfaces).flat().filter(entry => entry?.family === "IPv4" && !entry.internal).map(entry => entry.address);
+
+const untilAborted = signal => new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true }));
+
+/**
+ * The account-preview role. Refuses before any lookup unless enabled with an explicit port; listens only on its
+ * own alias's address on the preview network, and only when that address is one of this container's interfaces.
+ */
+export async function runPreview({ signal, say, paths, env = process.env, lookup = dnsLookup, interfaces = ownAddresses, listen }) {
+  if (env.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED !== "true") throw coded("E_PREVIEW_DISABLED");
+  previewPort(env.AI_OFFICE_ACCOUNT_PREVIEW_PORT);
+  let address;
+  try {
+    ({ address } = await lookup(PREVIEW.alias, { family: 4 }));
+  } catch {
+    throw coded("E_PREVIEW_ADDRESS");
+  }
+  const own = interfaces().includes(address) ? address : undefined;
+  const preview = await startPreview({ env, listenAddress: address, interfaceAddress: own,
+    upstream: { socketPath: paths.accountLink, port: ACCOUNT_PORT }, listen });
+  try {
+    await ownerDirectory(paths.run);
+    await markReady(paths.run, paths.ready("account-preview"));
+    say("seat_runtime_account_preview_ready");
+    await untilAborted(signal);
+  } finally {
+    await preview.close();
+  }
 }

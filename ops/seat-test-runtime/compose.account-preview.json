@@ -1,70 +1,25 @@
 {
   "services": {
     "account": {
-      "volumes": [
-        "account-link:/account-link"
-      ]
+      "environment": {
+        "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED": "${AI_OFFICE_ACCOUNT_PREVIEW_ENABLED:-false}"
+      }
     },
     "account-preview": {
-      "init": true,
-      "cap_drop": [
-        "ALL"
-      ],
-      "security_opt": [
-        "no-new-privileges:true"
-      ],
-      "read_only": true,
-      "user": "999:999",
-      "image": "ai-office-seat-test-runtime:local",
-      "pull_policy": "never",
-      "profiles": [
-        "account-preview"
-      ],
       "environment": {
         "AI_OFFICE_ACCOUNT_PREVIEW_ENABLED": "${AI_OFFICE_ACCOUNT_PREVIEW_ENABLED:-false}",
         "AI_OFFICE_ACCOUNT_PREVIEW_PORT": "${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}"
       },
-      "networks": [
-        "preview"
-      ],
-      "volumes": [
-        "account-link:/account-link"
-      ],
       "ports": [
         "127.0.0.1:${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}:${AI_OFFICE_ACCOUNT_PREVIEW_PORT:?set an explicit preview port}"
-      ],
-      "tmpfs": [
-        "/tmp:size=8m,mode=1777"
-      ],
-      "cpus": 0.5,
-      "mem_limit": "128m",
-      "pids_limit": 32,
-      "restart": "no",
-      "stop_grace_period": "10s",
-      "command": [
-        "account-preview"
-      ],
-      "depends_on": {
-        "account": {
-          "condition": "service_healthy"
-        }
-      }
+      ]
     }
   },
   "networks": {
     "preview": {
+      "internal": false,
       "driver_opts": {
         "com.docker.network.bridge.enable_ip_masquerade": "false"
-      }
-    }
-  },
-  "volumes": {
-    "account-link": {
-      "driver": "local",
-      "driver_opts": {
-        "type": "tmpfs",
-        "device": "tmpfs",
-        "o": "size=1m,uid=999,gid=999,mode=0700"
       }
     }
   }
