@@ -18,7 +18,7 @@
 //
 // `log` gets only { request, status, reason, operation }: never a header, bearer, signature, nonce, body or answer.
 
-import { MEETING_PHASES, MEETING_SEATS } from "./office-room-meeting-thread.mjs";
+import { MEETING_LIMITS, MEETING_PHASES, MEETING_SEATS, MEETING_STATES } from "./office-room-meeting-thread.mjs";
 
 export const MEETING_LINK_PATH = "/internal/meeting/v1";
 export const MEETING_OPERATIONS = Object.freeze({
@@ -26,6 +26,8 @@ export const MEETING_OPERATIONS = Object.freeze({
   meetingRead: Object.freeze({ method: "read", scope: "office.task:read", dotOnly: false }),
   meetingContribute: Object.freeze({ method: "contribute", scope: "office.task:write", dotOnly: false }),
   meetingDecide: Object.freeze({ method: "decide", scope: "office.task:write", dotOnly: true }),
+  // N7-A3: the decided plan's tasks, through C4/C5's createPgMeetingDispatch only, when core switched it on.
+  meetingDispatch: Object.freeze({ method: "dispatch", scope: "office.task:write", dotOnly: true }),
 });
 export const MEETING_LINK_LIMIT_BOUNDS = Object.freeze({ maxBodyBytes: 65536, maxInFlight: 16, callTimeoutMs: 30000,
   clockSkewMs: 5000, maxNonces: 10000 });
@@ -63,44 +65,76 @@ export function checkMeetingRoom(value) {
 }
 
 export const MEETING_AUTHORITY_STATUSES = Object.freeze(["current", "stale", "unbound"]);
-const VIEW = ["requestId", "agenda", "chair", "phase", "version", "contributions", "submitted", "decision"];
-const RESULT_KEYS = Object.freeze({
-  meetingOpen: [...VIEW, "replayed", "authorityStatus"],
-  meetingRead: [...VIEW, "authorityStatus"],
-  meetingContribute: ["phase", "version", "replayed", "authorityStatus"],
-  meetingDecide: ["decision", "version", "replayed", "authorityStatus"],
+const L = MEETING_LIMITS;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const str = (value, max) => typeof value === "string" && value.length >= 1 && value.length <= max;
+const list = (value, max, each, min = 0) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(each);
+const time = value => Number.isSafeInteger(value) && value >= 0;
+const uuid = value => typeof value === "string" && UUID_RE.test(value);
+const id = value => typeof value === "string" && ID_RE.test(value);
+const seat = value => MEETING_SEATS.includes(value);
+const CONTENT = {
+  proposal: v => exactKeys(v, ["text", "evidence", "uncertainty"]) && str(v.text, L.text) && str(v.evidence, L.evidence) &&
+    str(v.uncertainty, L.uncertainty),
+  review: v => exactKeys(v, ["reviews"]) && list(v.reviews, 2, r => exactKeys(r, ["of", "text"]) && seat(r.of) && str(r.text, L.review), 2),
+  revision: v => exactKeys(v, ["text", "unresolved"]) && str(v.text, L.text) && list(v.unresolved, L.unresolvedItems, u => str(u, L.unresolved)),
+};
+const acceptance = value => list(value, L.acceptanceItems, a => exactKeys(a, ["id", "check", "evidence"]) && id(a.id) &&
+  str(a.check, L.acceptanceText) && str(a.evidence, L.acceptanceText), 1);
+const workstream = w => exactKeys(w, Object.hasOwn(w ?? {}, "delegate") ? ["id", "owner", "title", "acceptance", "verifier", "delegate"]
+  : ["id", "owner", "title", "acceptance", "verifier"]) && id(w.id) && seat(w.owner) && str(w.title, L.title) && acceptance(w.acceptance) &&
+  seat(w.verifier) && (!Object.hasOwn(w, "delegate") || w.delegate === "codex");
+const decision = d => exactKeys(d, ["summary", "evidence", "workstreams", "unresolved", "decidedBy", "decidedAt"]) && str(d.summary, L.summary) &&
+  list(d.evidence, L.evidenceItems, e => exactKeys(e, ["seat", "phase"]) && seat(e.seat) && MEETING_PHASES.includes(e.phase), 1) &&
+  list(d.workstreams, L.workstreams, workstream, 1) &&
+  list(d.unresolved, 3, u => exactKeys(u, ["seat", "items"]) && seat(u.seat) && list(u.items, L.unresolvedItems, i => str(i, L.unresolved))) &&
+  d.decidedBy === "dot" && time(d.decidedAt);
+const contributions = c => object(c) && Object.entries(c).every(([phase, bySeat]) => MEETING_PHASES.includes(phase) && object(bySeat) &&
+  Object.entries(bySeat).every(([who, entry]) => seat(who) && exactKeys(entry, ["seat", "at", "content"]) && entry.seat === who &&
+    time(entry.at) && CONTENT[phase](entry.content)));
+const common = v => Number.isSafeInteger(v.version) && v.version >= 1 && MEETING_AUTHORITY_STATUSES.includes(v.authorityStatus);
+const VIEW = ["requestId", "agenda", "chair", "phase", "version", "contributions", "submitted", "decision", "authorityStatus"];
+const view = v => common(v) && uuid(v.requestId) && str(v.agenda, L.agenda) && v.chair === "dot" && MEETING_STATES.includes(v.phase) &&
+  contributions(v.contributions) && list(v.submitted, 3, seat) && new Set(v.submitted).size === v.submitted.length &&
+  (v.decision === null || decision(v.decision)) && (v.phase === "decided") === (v.decision !== null);
+const SHAPES = Object.freeze({
+  meetingOpen: v => exactKeys(v, [...VIEW, "replayed"]) && typeof v.replayed === "boolean" && view(v),
+  meetingRead: v => exactKeys(v, VIEW) && view(v),
+  meetingContribute: v => exactKeys(v, ["phase", "version", "replayed", "authorityStatus"]) && common(v) && MEETING_STATES.includes(v.phase) &&
+    typeof v.replayed === "boolean",
+  meetingDecide: v => exactKeys(v, ["decision", "version", "replayed", "authorityStatus"]) && common(v) && decision(v.decision) &&
+    typeof v.replayed === "boolean",
+  meetingDispatch: v => exactKeys(v, ["status", "requestId", "tasks", "decidedAt", "replayed"]) && v.status === "dispatched" &&
+    uuid(v.requestId) && Number.isSafeInteger(v.decidedAt) && v.decidedAt > 0 && typeof v.replayed === "boolean" &&
+    list(v.tasks, 3, (t, i) => exactKeys(t, ["taskId", "ordinal", "workstreamId", "assignee", "verifier"]) && t.ordinal === i + 1 &&
+      t.taskId === `tr-${v.requestId}-${i + 1}` && id(t.workstreamId) && seat(t.assignee) && seat(t.verifier) && t.verifier !== t.assignee, 1),
 });
-const STATES = [...MEETING_PHASES, "awaiting_decision", "decided"];
 
 /**
- * The one answer shape of each operation, or null. authorityStatus is required and is one of the three values; the
- * phase, version, replay flag and seat lists are checked; contributions and decision are the N7 core's own view. Any
- * other field (an authority pin, a generation, an epoch, a counter) makes the whole answer invalid.
+ * The one answer shape of each operation, checked all the way down, or null: every object has exactly its keys, every
+ * string is bounded, every seat is one of the three, authorityStatus is one of three values (not on dispatch). Any other
+ * field anywhere (an authority pin, generation, epoch, counter, grant or digest) makes the whole answer invalid.
  */
 export function projectMeetingResult(operation, value) {
-  const keys = RESULT_KEYS[operation];
-  if (!keys || !exactKeys(value, keys) || !MEETING_AUTHORITY_STATUSES.includes(value.authorityStatus) ||
-    !count(value.version, 1) || ("replayed" in value && typeof value.replayed !== "boolean")) return null;
-  if ("phase" in value && !STATES.includes(value.phase)) return null;
-  if ("submitted" in value && !(Array.isArray(value.submitted) && value.submitted.every(seat => MEETING_SEATS.includes(seat)))) return null;
-  if ("contributions" in value && !(object(value.contributions) && Object.keys(value.contributions).every(phase => MEETING_PHASES.includes(phase)))) {
+  const shape = Object.hasOwn(SHAPES, operation) ? SHAPES[operation] : null;
+  try {
+    return shape && shape(value) ? value : null;
+  } catch {
     return null;
   }
-  if ("decision" in value && value.decision !== null && !object(value.decision)) return null;
-  if (operation === "meetingDecide" && !object(value.decision)) return null;
-  if ("chair" in value && value.chair !== "dot") return null;
-  return value;
 }
 
 /**
- * createMeetingLinkHandler({ enabled, killSwitch, identity, allowedHost, limits, room, threads, inspect, now, sleep, log })
+ * createMeetingLinkHandler({ enabled, killSwitch, identity, allowedHost, limits, room, threads, inspect, dispatch, now, sleep, log })
  *   -> { handle({ method, path, headers, body }, { signal }) -> { status, headers, body }, stats() }
  * `room` is core's own real-seat Test room; `threads` its strict N7 meetings (open, read, contribute, decide); `inspect`
  * its real-seat gate's inspect(bearer) -> { seat, scopes }, used only to compare the declared seat before any meeting
- * transaction.
+ * transaction. `dispatch` (optional, N7-A3) is the room's createPgMeetingDispatch (C4/C5); without it meetingDispatch is
+ * refused with E_FEATURE_DISABLED before anything opens.
  */
-export function createMeetingLinkHandler({ enabled = false, killSwitch, identity, allowedHost, limits, room, threads, inspect, now, sleep,
-  log = () => {} } = {}) {
+export function createMeetingLinkHandler({ enabled = false, killSwitch, identity, allowedHost, limits, room, threads, inspect, dispatch,
+  now, sleep, log = () => {} } = {}) {
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" || typeof log !== "function" ||
     typeof identity?.verify !== "function" || typeof identity.keyId !== "string") {
     throw new TypeError("A kill switch, clock, sleep, log and service identity are required");
@@ -109,12 +143,16 @@ export function createMeetingLinkHandler({ enabled = false, killSwitch, identity
     throw new TypeError("The server must fix the expected Host");
   }
   if (!checkMeetingRoom(room) || typeof inspect !== "function" ||
-    !Object.values(MEETING_OPERATIONS).every(({ method }) => typeof threads?.[method] === "function")) {
+    !Object.entries(MEETING_OPERATIONS).every(([name, { method }]) => name === "meetingDispatch" || typeof threads?.[method] === "function")) {
     throw new TypeError("Core's own real-seat Test room, its strict meetings and its seat gate inspection are required");
   }
   if (!exactKeys(limits, Object.keys(MEETING_LINK_LIMIT_BOUNDS)) ||
     !Object.entries(MEETING_LINK_LIMIT_BOUNDS).every(([name, max]) => count(limits[name], 1) && limits[name] <= max)) {
     throw new TypeError("Undecided limit: provide every meeting link limit explicitly, within its bound");
+  }
+  if (dispatch !== undefined && (typeof dispatch?.dispatch !== "function" || dispatch.scope?.environment !== room.environment ||
+    dispatch.scope.officeId !== room.officeId || dispatch.scope.roomId !== room.roomId)) {
+    throw new TypeError("A dispatch for core's own room is required");
   }
   limits = Object.freeze({ ...limits });
   room = Object.freeze({ ...room });
@@ -153,6 +191,7 @@ export function createMeetingLinkHandler({ enabled = false, killSwitch, identity
       return { refused: { code: "E_ROOM_MISMATCH", status: 403 } };
     }
     if (MEETING_OPERATIONS[operation].dotOnly && seat !== "dot") return { refused: { code: "E_FORBIDDEN", status: 403 } };
+    if (operation === "meetingDispatch" && dispatch === undefined) return { refused: { code: "E_FEATURE_DISABLED", status: 403 } };
     if (inFlight >= limits.maxInFlight) refuse(503, "busy");
     inFlight++;
     const work = Promise.resolve().then(async () => {
@@ -160,7 +199,8 @@ export function createMeetingLinkHandler({ enabled = false, killSwitch, identity
       // inside the meeting transaction, with the all-seat authority pin.
       const seen = await inspect(bearer);
       if (seen?.seat !== seat) throw Object.assign(new Error("E_SEAT_MISMATCH"), { code: "E_SEAT_MISMATCH", status: 403 });
-      const value = projectMeetingResult(operation, await threads[MEETING_OPERATIONS[operation].method](bearer, input));
+      const target = operation === "meetingDispatch" ? dispatch : threads;
+      const value = projectMeetingResult(operation, await target[MEETING_OPERATIONS[operation].method](bearer, input));
       if (value === null) throw new Refusal(500, "answer_shape"); // a write may have committed: the caller learns it by resending
       return value;
     });

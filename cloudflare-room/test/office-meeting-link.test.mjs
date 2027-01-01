@@ -25,6 +25,7 @@ const DAY = 86400000;
 const REQUEST = "77777777-7777-4777-8777-777777777777";
 const SECOND = "88888888-8888-4888-8888-888888888888";
 const LEGACY = "99999999-9999-4999-8999-999999999999";
+const DOT_TOKEN = "aot_" + "D".repeat(43), LEAD_TOKEN = "aot_" + "C".repeat(43);
 const LIMITS = { maxBodyBytes: 65536, maxInFlight: 4, callTimeoutMs: 15000, clockSkewMs: 5000, maxNonces: 1000 };
 const CLIENT_LIMITS = { timeoutMs: 15000, maxOutstanding: 4, maxResponseBytes: 262144 };
 const realSleep = (ms, signal) => new Promise(resolve => {
@@ -354,4 +355,82 @@ test("contract: existing scopes only, no seat or room argument, open and decide 
   for (const args of [{ requestId: REQUEST, seat: "dot" }, { requestId: "not-a-uuid" }, {}]) {
     assert.equal(MEETING_TOOLS[1].check(args), false, JSON.stringify(args));
   }
+});
+
+test("N7-A3 dispatch over the link: Dot only, refused unless core switched it on, then core's dispatch alone answers in its exact shape", async () => {
+  const room = await setup(driver);
+  const identity = createEphemeralServiceIdentity();
+  const never = async () => { throw new Error("never"); };
+  const threads = { open: never, read: never, contribute: never, decide: never };
+  const calls = [];
+  const good = { status: "dispatched", requestId: REQUEST, decidedAt: 1767225600000, replayed: false,
+    tasks: [{ taskId: `tr-${REQUEST}-1`, ordinal: 1, workstreamId: "ws-1", assignee: "claude", verifier: "grok" },
+      { taskId: `tr-${REQUEST}-2`, ordinal: 2, workstreamId: "ws-2", assignee: "dot", verifier: "claude" }] };
+  let answer = good;
+  const dispatch = { scope: ROOM, dispatch: async (bearer, input) => { calls.push(input); return structuredClone(answer); } };
+  const seats = { [DOT_TOKEN]: "dot", [LEAD_TOKEN]: "claude" };
+  const inspect = async bearer => ({ seat: seats[bearer], scopes: [...SEAT_SCOPES] });
+  const build = extra => createMeetingLinkHandler({ enabled: true, killSwitch: () => false, identity, allowedHost: LINK, limits: LIMITS, room: ROOM,
+    threads, inspect, now: () => room.clock.value, sleep: realSleep, ...extra });
+  const off = await serve(build({}));
+  const on = await serve(build({ dispatch }));
+  try {
+    const clientOf = server => createMeetingLinkClient({ enabled: true, baseUrl: "http://" + LINK, identity, limits: CLIENT_LIMITS, room: ROOM,
+      now: () => room.clock.value, transport: socketTransport(server.socketPath) });
+    const input = { requestId: REQUEST, tasks: [{ workstreamId: "ws-1", assignee: "claude", verifier: "grok", title: "T",
+      acceptance: [{ id: "c1", check: "C", evidence: "E" }] }] };
+    assert.equal(await code(clientOf(off).call("meetingDispatch", { bearer: DOT_TOKEN, seat: "dot", input })), "E_FEATURE_DISABLED");
+    const client = clientOf(on);
+    assert.equal(await code(client.call("meetingDispatch", { bearer: LEAD_TOKEN, seat: "claude", input })), "E_FORBIDDEN");
+    assert.equal(await code(client.call("meetingDispatch", { bearer: LEAD_TOKEN, seat: "dot", input })), "E_SEAT_MISMATCH");
+    assert.equal(calls.length, 0, "nothing reached the dispatch");
+    assert.deepEqual(await client.call("meetingDispatch", { bearer: DOT_TOKEN, seat: "dot", input }), good);
+    assert.deepEqual(calls, [input], "the input reaches the dispatch unchanged");
+    for (const leak of [{ ...good, authorityStatus: "current" }, { ...good, tasks: [{ ...good.tasks[0], grantRef: "grant-seat-x" }] },
+      { ...good, tasks: [{ ...good.tasks[0], taskId: "tr-other-1" }] }, { ...good, tasks: [{ ...good.tasks[0], verifier: "claude" }] },
+      { ...good, tasks: [good.tasks[1], good.tasks[0]] }, { ...good, decidedAt: "2027-01-01" }, { ...good, status: "accepted" }]) {
+      answer = leak;
+      assert.equal(await code(client.call("meetingDispatch", { bearer: DOT_TOKEN, seat: "dot", input })), "E_OUTCOME_UNKNOWN", JSON.stringify(leak));
+    }
+    assert.throws(() => build({ dispatch: { scope: { ...ROOM, roomId: "room-test-b" }, dispatch: never } }), TypeError, "another room's dispatch");
+  } finally {
+    await off.close();
+    await on.close();
+    await room.cleanup();
+  }
+});
+
+test("N7-A3 deep allowlist: a pin, epoch or extra field anywhere in a meeting answer is refused, not passed on", () => {
+  const entry = (seat, content) => ({ seat, at: 5, content });
+  const decision = { summary: "S", evidence: [{ seat: "dot", phase: "revision" }], unresolved: [{ seat: "grok", items: ["Q"] }],
+    decidedBy: "dot", decidedAt: 9, workstreams: [{ id: "ws-1", owner: "claude", title: "T", verifier: "grok",
+      acceptance: [{ id: "c1", check: "C", evidence: "E" }] }, { id: "ws-2", owner: "dot", title: "B", verifier: "claude", delegate: "codex",
+      acceptance: [{ id: "c1", check: "C", evidence: "E" }] }] };
+  const view = { requestId: REQUEST, agenda: "A", chair: "dot", phase: "decided", version: 11, submitted: [], decision, authorityStatus: "stale",
+    contributions: { proposal: { dot: entry("dot", { text: "t", evidence: "e", uncertainty: "u" }) },
+      review: { claude: entry("claude", { reviews: [{ of: "dot", text: "r" }, { of: "grok", text: "r" }] }) },
+      revision: { grok: entry("grok", { text: "t", unresolved: ["Q"] }) } } };
+  assert.ok(projectMeetingResult("meetingRead", view));
+  const variants = [
+    v => { v.authority = { generation: 2, epochs: { dot: 1, claude: 1, grok: 1 } }; },
+    v => { v.decision.authority = { generation: 2 }; },
+    v => { v.decision.workstreams[0].epoch = 3; },
+    v => { v.decision.workstreams[0].acceptance[0].grantRef = "grant-seat-x"; },
+    v => { v.contributions.proposal.dot.content.epochs = {}; },
+    v => { v.contributions.proposal.dot.digest = "x"; },
+    v => { v.contributions.review.claude.content.reviews.push({ of: "claude", text: "r" }); },
+    v => { v.decision.workstreams[1].delegate = "grok"; },
+    v => { v.decision.decidedBy = "grok"; },
+    v => { v.submitted = ["dot", "dot"]; },
+    v => { v.decision = null; },
+    v => { v.contributions.proposal.codex = entry("codex", { text: "t", evidence: "e", uncertainty: "u" }); },
+    v => { v.agenda = "x".repeat(2001); },
+  ];
+  for (const change of variants) {
+    const copy = structuredClone(view);
+    change(copy);
+    assert.equal(projectMeetingResult("meetingRead", copy), null, change.toString());
+  }
+  assert.ok(projectMeetingResult("meetingDecide", { decision, version: 11, replayed: true, authorityStatus: "current" }));
+  assert.equal(projectMeetingResult("meetingDecide", { decision: { ...decision, pin: 1 }, version: 11, replayed: true, authorityStatus: "current" }), null);
 });

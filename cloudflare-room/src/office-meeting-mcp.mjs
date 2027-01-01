@@ -55,3 +55,20 @@ export const MEETING_TOOLS = Object.freeze([
     check: value => exactKeys(value, ["requestId", "summary", "evidence", "workstreams"]) && uuid(value.requestId) &&
       typeof value.summary === "string" && Array.isArray(value.evidence) && Array.isArray(value.workstreams) },
 ].map(tool => Object.freeze(tool)));
+
+// N7-A3, default off: Dot's dispatch of a decided meeting's plan (office-room-meeting-dispatch.mjs, C4/C5). Listed only
+// with meetingDispatchTool: true on the gateway. tasks must equal the plan core derives from the decision; no task ID,
+// ordinal, seat, room or delegate is an argument.
+const dispatchTask = { type: "object", required: ["workstreamId", "assignee", "verifier", "title", "acceptance"], additionalProperties: false,
+  properties: { workstreamId: { type: "string", pattern: ID_PATTERN }, assignee: { enum: [...MEETING_SEATS] },
+    verifier: { enum: [...MEETING_SEATS] }, title: str(L.title), acceptance } };
+export const MEETING_DISPATCH_TOOL = Object.freeze({ name: "office_meeting_dispatch", operation: "meetingDispatch", scope: "office.task:write",
+  dotOnly: true,
+  description: "Create the owner request's tasks from its decided meeting (Dot only): one per workstream, in the decision's order, exactly as decided.",
+  schema: { type: "object", required: ["requestId", "tasks"], additionalProperties: false, properties: {
+    requestId: { type: "string", pattern: UUID_PATTERN }, tasks: { type: "array", minItems: 1, maxItems: 3, items: dispatchTask } } },
+  check: value => exactKeys(value, ["requestId", "tasks"]) && uuid(value.requestId) && Array.isArray(value.tasks) && value.tasks.length >= 1 &&
+    value.tasks.length <= 3 && value.tasks.every(task => exactKeys(task, ["workstreamId", "assignee", "verifier", "title", "acceptance"]) &&
+      typeof task.workstreamId === "string" && MEETING_SEATS.includes(task.assignee) && MEETING_SEATS.includes(task.verifier) &&
+      typeof task.title === "string" && Array.isArray(task.acceptance) &&
+      task.acceptance.every(item => exactKeys(item, ["id", "check", "evidence"]))) });
