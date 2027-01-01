@@ -165,7 +165,29 @@ export function seatAuthorityCases(driver) {
         await assert.rejects(room.gate.write(seats.claude.bearer, created("u")), codes("E_FORBIDDEN", 403));
         await room.gate.write(seats.claude.bearer, write("t", "task.acknowledged", 1, "e1", {}));
         assert.deepEqual(await room.gate.inspect(seats.claude.bearer), { seat: "claude", scopes: ["office.task:read",
-          "office.task:write", "office.inbox:read", "office.inbox:ack"] });
+          "office.task:write", "office.inbox:read", "office.inbox:ack"], expiresAt: seats.claude.expiresAt });
+        // expiresAt is the earlier of the credential's and its own grant's expiry, and nothing else is added.
+        {
+          // The live grant of Claude's seat, read through the room port (grant-seat-claude-g<n>).
+          const grantKey = await room.openStore({ ...ROOM, enabled: true }).transaction(async tx => {
+            for (let n = 1; n <= 32; n++) {
+              const value = await tx.get(`grant:grant-seat-claude-g${n}`);
+              if (value && value.revoked === false && value.seat === "claude") return `grant:grant-seat-claude-g${n}`;
+            }
+            return null;
+          });
+          assert.ok(grantKey);
+          const setGrantExpiry = expiresAt => room.openStore({ ...ROOM, enabled: true }).transaction(async tx =>
+            tx.put(grantKey, { ...(await tx.get(grantKey)), expiresAt }));
+          await setGrantExpiry(seats.claude.expiresAt - 60000);
+          const shorter = await room.gate.inspect(seats.claude.bearer);
+          assert.deepEqual(Object.keys(shorter).sort(), ["expiresAt", "scopes", "seat"]);
+          assert.equal(shorter.expiresAt, seats.claude.expiresAt - 60000, "A shorter grant decides");
+          await setGrantExpiry(seats.claude.expiresAt + 60000);
+          assert.equal((await room.gate.inspect(seats.claude.bearer)).expiresAt, seats.claude.expiresAt, "A shorter credential decides");
+          assert.doesNotMatch(JSON.stringify(shorter), /aot_|grant-seat|[0-9a-f]{64}/);
+          await setGrantExpiry(seats.claude.expiresAt);
+        }
         // Credential material of either class is refused as content.
         for (const text of ["grant-seat-claude-g3", "aot_" + "x".repeat(43), "syn-seat_abc", seats.grok.bearer.slice(4)]) {
           await assert.rejects(room.gate.write(seats.dot.bearer, write("t", "progress.posted", 2, "p-" + text.length,

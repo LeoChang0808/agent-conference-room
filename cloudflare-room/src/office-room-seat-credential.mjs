@@ -464,8 +464,10 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     return projections[name](result);
   };
   /**
-   * For a transport deciding whether to open or keep a session: the seat and scopes of a credential
-   * that is valid now, with a valid grant. It authorises nothing; every operation decides again.
+   * For a transport deciding whether to open or keep a session: the seat, scopes and expiry of a
+   * credential that is valid now, with a valid grant. expiresAt (ms since the epoch) is the earlier of
+   * the credential's and its own grant's expiry: the last moment either could still be accepted. It
+   * authorises nothing; every operation decides again. No bearer, digest, grant reference or secret.
    */
   async function inspect(bearer) {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
@@ -483,7 +485,8 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       if (!grant || grant.revoked || !(at < grant.expiresAt) || grant.kind !== "agent" || grant.seat !== value.seat) {
         unauthenticated();
       }
-      return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))) });
+      return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))),
+        expiresAt: Math.min(value.expiresAt, grant.expiresAt) });
     });
   }
   return Object.freeze({ ...Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])), inspect });
