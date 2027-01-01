@@ -12,6 +12,7 @@ COPY --from=dependencies /runner/node_modules ./node_modules
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
 COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
 COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
+COPY cloudflare-room/src/office-meeting-mcp.mjs cloudflare-room/src/office-meeting-mcp.mjs
 COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs
 COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
 COPY cloudflare-room/src/office-room-meeting-thread.mjs cloudflare-room/src/office-room-meeting-thread.mjs

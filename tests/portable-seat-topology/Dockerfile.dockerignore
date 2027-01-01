@@ -5,6 +5,7 @@
 !cloudflare-room/schema/office-room-storage-postgres.sql
 !cloudflare-room/src/office-auth-fixture.mjs
 !cloudflare-room/src/office-mcp-gateway.mjs
+!cloudflare-room/src/office-meeting-mcp.mjs
 !cloudflare-room/src/office-room-seat-authority.mjs
 !cloudflare-room/src/office-room-seat-credential.mjs
 !cloudflare-room/src/office-room-meeting-thread.mjs

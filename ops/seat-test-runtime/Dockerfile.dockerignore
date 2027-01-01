@@ -43,6 +43,13 @@
 !cloudflare-room/src/office-mcp-events-synthetic-callback.mjs
 !cloudflare-room/src/office-mcp-events.mjs
 !cloudflare-room/src/office-mcp-gateway.mjs
+!cloudflare-room/src/office-meeting-link-client.mjs
+!cloudflare-room/src/office-meeting-link.mjs
+!cloudflare-room/src/office-meeting-mcp.mjs
+!cloudflare-room/src/office-room-meeting-thread-pg.mjs
+!cloudflare-room/src/office-room-meeting-dispatch-pg.mjs
+!cloudflare-room/src/office-room-meeting-dispatch.mjs
+!ops/seat-test-runtime/meeting.mjs
 !cloudflare-room/src/office-meeting-status.mjs
 !cloudflare-room/src/office-meeting-view.mjs
 !cloudflare-room/src/office-quota-model.mjs
