@@ -300,6 +300,11 @@ Each step stops traffic by itself; do them in order and confirm after each:
 
 ## 11. Minimal next step
 
+**Done in C-ext2 (source only):** `ops/connector-ingress-worker/worker.mjs` with `worker.test.mjs` implements section 3.1
+(without the optional rate shield and source-range checks, which stay out until a live need is shown), default off,
+no imports, no deployment file; offline tests include the real edge and gateway behind a fake VPC binding. What follows
+is what remains.
+
 Source only, no account: write the Worker module and its offline tests (section 9, first block) against the edge's
 route table and a fake VPC binding, default off, in its own folder, with no Cloudflare dependency and no deployment
 config containing real IDs. In parallel, session A's adapter contract (section 4) gets the Host choice settled.
