@@ -267,9 +267,10 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   }
   // N7 (B2, B3), default off: one request's meeting status, read-only, beside Dot's decisions, for the same scope.
   // The reader is asked about one request only after this owner's own list (N1's reviewed function, with its session,
-  // owner, office and room checks) has shown that request; it gets the request ID and nothing else, never a cookie,
-  // session digest or bearer. What it returns is shown, never used to decide anything here (authorityStatus is a
-  // label, not a permission).
+  // owner, office and room checks) has shown that request. It gets the request ID and the session digest (B5: its
+  // own database function checks the owner again in the same call), never a cookie or bearer; it must be this
+  // service's own database source, never another service. What it returns is shown, never used to decide anything
+  // here (authorityStatus is a label, not a permission).
   const meetingStatusOn = decisionsOn && meetingStatus !== undefined;
   if (meetingStatus !== undefined && (!decisionsOn || typeof meetingStatus?.read !== "function" ||
       ["environment", "accountOfficeId", "officeId", "roomId"].some(key => meetingStatus.scope?.[key] !== taskRequests.scope[key]))) {
@@ -758,7 +759,8 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
   /**
    * GET one request's meeting status for the signed-in owner: { available: true, meeting: status | null, checkedAt }.
    * The owner's own list decides first whether the request is theirs (a request another owner made, one outside the
-   * list's newest 20, a missing or ended session: all the same opaque answer); then the reader gets that request ID only.
+   * list's newest 20, a missing or ended session: all the same opaque answer); then the reader gets the request ID and the
+   * session digest, for its own owner check in this service's database (B5), never a cookie or bearer.
    */
   async function handleMeetingStatus(req, res, headers, requestId) {
     if (req.method !== "GET") return refuse(res, 405, "method_not_allowed", { Allow: "GET" });
@@ -772,10 +774,12 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       result = await withinDeadline(requestTimeoutMs, async signal => {
         active++;
         try {
-          const mine = await taskRequests.list({ tokenHash: digest(token) });
+          const tokenHash = digest(token);
+          const mine = await taskRequests.list({ tokenHash });
           if (mine?.available !== true || !Array.isArray(mine.requests)) return { status: 401 };
           if (!mine.requests.some(request => request?.requestId === requestId)) return { status: 404 };
-          const found = await meetingStatus.read({ requestId });
+          // The session digest goes to this service's own database source, which checks the owner again (B5).
+          const found = await meetingStatus.read({ tokenHash, requestId });
           if (signal.aborted) return null;
           // Exactly this request's status in the owner shape, or null for no thread; anything else reads as unknown.
           if (found?.available !== true || !Object.hasOwn(found, "meeting") ||

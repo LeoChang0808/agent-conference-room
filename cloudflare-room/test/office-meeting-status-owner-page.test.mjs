@@ -76,7 +76,7 @@ async function server(options = {}) {
 const reader = (answer, asked = []) => ({ scope: TR_SCOPE, read: async input => { asked.push(input); return answer(input); } });
 const meeting = (origin, id, as = "one", extra = {}) => call(origin, `/api/task-requests/${id}/meeting`, { as, headers: FETCH, ...extra });
 
-test("the owner gets one own request's status; the reader hears only that request ID, after the owner's own list", async () => {
+test("the owner gets one own request's status; the reader is asked only after the owner's own list", async () => {
   const asked = [];
   const w = await server({ meetingStatus: reader(({ requestId }) => ({ available: true, meeting: requestId === R1 ? decidedStatus(R1) : null }), asked) });
   try {
@@ -86,7 +86,8 @@ test("the owner gets one own request's status; the reader hears only that reques
     assert.deepEqual(shown.body.meeting, JSON.parse(JSON.stringify(decidedStatus(R1))));
     assert.equal(shown.headers["cache-control"], "no-store");
     assert.deepEqual((await meeting(w.origin, R2)).body.meeting, null, "no thread recorded");
-    assert.deepEqual(asked, [{ requestId: R1 }, { requestId: R2 }], "the request ID alone: no cookie, session digest or bearer");
+    assert.deepEqual(asked, [{ tokenHash: tokenHash("one"), requestId: R1 }, { tokenHash: tokenHash("one"), requestId: R2 }],
+      "the request ID and the session digest for the Account database's own owner check: never the cookie or a bearer");
     assert.doesNotMatch(shown.text, new RegExp([tokenHash("one"), "generation", "epochs", "contributions", "grant"].join("|")));
     // Another owner's request, a missing or ended session: refused before the reader is asked.
     for (const [id, as, status] of [[R3, "one", 404], [R1, "other", 404], [R1, "two", 401], [R1, null, 401]]) {

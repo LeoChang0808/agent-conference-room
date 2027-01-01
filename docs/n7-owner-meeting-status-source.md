@@ -1,6 +1,8 @@
 # N7 owner meeting status: the status source (B3) — plan for review, not activated
 
-Status: plan only. Nothing here is migrated, granted, wired into the runtime or turned on. The Account page and its
+Status: plan only, superseded in part by B5 (`docs/n7-owner-meeting-status-sql.md`): the function now checks the session and
+owner itself, and the reader gets `{ tokenHash, requestId }`. Nothing here is migrated, granted, wired into the runtime or
+turned on. The Account page and its
 reader contract (B3) are in source and default off; with no source mounted they never show a meeting.
 
 ## What the owner page needs
