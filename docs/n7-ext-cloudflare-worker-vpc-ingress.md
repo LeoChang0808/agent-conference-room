@@ -212,31 +212,31 @@ rule holds: do not assume it; each route below is a separate gate after Leo's ap
 | Reaches a public remote MCP server from its cloud | Yes (developer mode; SSE and streaming HTTP) [openai-dev] | Yes (custom connector by URL) [claude-auth] | Yes (Streamable HTTP, legacy SSE) [grok-bot-mcp] |
 | Auth that fits the edge today | OAuth with the edge's pre-registered client (static credentials) [openai-dev] | OAuth with a customer-registered public client ID entered in the dialog [claude-auth]; Duet availability **unverified** | Static bearer (stage 1) or pre-registered OAuth + PKCE [grok-bot-mcp] |
 | Published egress ranges | Yes, changes over time [openai-ip] | Yes, `160.79.104.0/21` [claude-auth] | Yes, published static egress IPs (the docs point to `https://cursor.com/docs/ips.json`) [grok-bot-mcp] |
-| Push from the server | MCP Events: ChatGPT subscribes with a callback URL and secret, the server POSTs Standard Webhooks; available in eligible chats "with dots", processed asynchronously in the subscribed chat; draft spec [openai-events] | **None documented.** Cloud routines / check-ins are scheduled or interval based; no documented direct external webhook (per Claude Duet help, as Leo reports; not fetched here). Claude Code cloud automation is a different product and is not Duet | MCP Events **not yet supported** [grok-bot-mcp]. **Separate route:** a native **Webhook routine trigger**: POST to the routine's URL with `Authorization: Bearer <key>` and an optional JSON body; `200` means a run started (or the routine's filter did not match), not that it finished; 200 runs/hour per routine, 300/hour overall, over-limit runs are not retried; bearer key only, no HMAC signing [grok-bot-triggers] |
+| Push from the server | MCP Events: ChatGPT subscribes with a callback URL and secret, the server POSTs Standard Webhooks; available in eligible chats "with dots", processed asynchronously in the subscribed chat; draft spec [openai-events] | **None documented.** Cloud routines / check-ins are scheduled or interval based; no documented direct external webhook (per Claude Duet help, as Leo reports; not fetched here). Claude Code cloud automation is a different product and is not Duet | MCP Events **not yet supported** [grok-bot-mcp]. **Separate route:** a native **Webhook routine trigger**: POST to the routine's URL with `Authorization: Bearer <key>` and an optional JSON body; `200` means only that the webhook request was accepted: a configured filter may not match, and then no run starts; a run is shown only by a run ID in routine history, and never means finished; 200 runs/hour per routine, 300/hour overall, over-limit runs are not retried; bearer key only, no HMAC signing [grok-bot-triggers] |
 | Idle wake status | **Unverified**: documented for eligible dots; workspace/account eligibility and an actual run with nobody present not yet seen | **Not available** as documented (only scheduled polling, which is not wake) | **Viable but unverified** through the webhook routine; not through MCP |
 | What it needs beyond this ingress | Outbound delivery from home to OpenAI's callback (egress; C7's events transport), own review | n/a | Outbound POST from home to Grok's routine URL with a routine key (egress), own review |
 
-### 7.1 Grok Bot webhook wake route (design only; nothing created)
+### 7.1 Grok Bot webhook wake route (canonical: `docs/n8-grok-bot-routine-wake-proposal.md`)
 
-No routine is created, no key obtained and no webhook called by this design. If Leo approves, one bounded route:
+The N8 proposal on `5c23295` is the canonical design for this route; this section only records how it meets the ingress
+and replaces v2's own sketch, which wrongly put an event ID, event type and task ID in the body and allowed bounded
+automatic retries. What this design relies on, from N8:
 
-- **Trigger:** one committed AI Office event addressed to the Grok seat (for example a task assigned to Grok), read from
-  core's committed outbox, never from a request.
-- **Call:** one outbound HTTPS POST from home to the routine URL Leo supplies, `Authorization: Bearer` with the routine
-  key from an owner-only file; JSON body with only an event ID, the event type and the task ID (no task text, no
-  bearer, no room secret). The routine's instruction tells Grok to call AI Office over the connector (this ingress) to
-  read the task; the webhook carries no authority.
-- **Dedup:** one delivery record per event ID in core (or the events runtime's existing delivery ledger); a resend uses the
-  same event ID and Grok's run must treat a repeated event ID as already handled by reading task state from AI Office.
-- **ACK:** `200` is only "run started". Completion is known only from AI Office itself (Grok's committed write). Any
-  other status or timeout is recorded as not started or unknown, with bounded retries and backoff, never a new event ID.
-- **Quota gate:** a local cap well under Grok's limits (for example a few runs per hour, one in flight), a daily ceiling,
-  and a kill switch; over the cap, events wait and are not dropped.
-- **Privacy and key custody:** the key is a secret of Leo's routine; rotation/revocation is not documented, so revoking
-  means deleting or changing the routine on Grok's side. Egress is a new outbound path from home and needs the same
-  target-only controls as section 3.3.
-- **Test:** offline first (fake routine endpoint: 200, 4xx, 429-like limit text, timeout, duplicate), then one live
-  run with one Test event only after approval.
+- **Outbound nudge only:** one fixed POST to the owner-approved routine URL with the routine's bearer key from an
+  owner-only file. The body is at most the canonical opaque hint (`{"schema":"ai-office.grok-wake.v1","hintId":"<opaque
+  64-hex digest>"}`) or empty if the routine takes no body: no task ID, room name, event fields, URL, bearer, grant or
+  other secret. No invented HMAC or provider idempotency header.
+- **HTTP 200 = request accepted only.** A configured filter may not match, and then no run starts. A run is proven only by
+  a distinct run ID in routine history (which keeps 20 records), and work only by the actual Office task read, attempt,
+  report and ACK seen in core through this ingress.
+- **No automated retries.** Timeouts and unclear answers are recorded as unknown and left for reconciliation or ordinary
+  polling; only a proven pre-send failure may be retried once, as N8 states.
+- **Live proof,** only after separate authorization: one matched and one non-matched harmless control, each correlated by
+  routine history ID; the matched case must show exactly one authorized Office read, attempt, report and ACK; the
+  control must show no run and no Office action.
+- **Ingress impact:** none inbound. Grok's routine calls AI Office through this ingress with its own MCP credential like any
+  other call. The wake itself is a new **egress** path from home, with N8's fixed-destination transport rules and the same
+  target-only controls as section 3.3. It is not created, keyed or called by this design.
 
 ## 8. Threat review
 
@@ -255,7 +255,7 @@ No routine is created, no key obtained and no webhook called by this design. If 
 | Hostname takeover / wrong issuer | One approved host; issuer equals it; no wildcard | Losing a custom domain; workers.dev name tied to the account |
 | Cost overrun | Free plan only for Test; no Logpush, no paid add-ons; daily cap is a hard stop | Post-beta pricing unknown |
 | Home exposure | No host port, no public hostname on the tunnel, edge has no network | Reachability of core/PG/LAN from the tunnel host is unproven until section 3.3's negative tests |
-| Wake webhooks as a new egress (Grok routine, OpenAI events) | Separate gates; fixed destination from config; minimal body; local quota and kill switch | Routine key custody; no documented key rotation |
+| Wake webhooks as a new egress (Grok routine, OpenAI events) | Separate gates; fixed destination from config; only the opaque hint or an empty body; no automated retries; local quota and kill switch (N8) | Routine key custody; no documented key rotation; a holder of the key can start the routine |
 | Outbound event callbacks as SSRF | Out of this ingress; separate review of the events transport (HTTPS only, no private targets, no redirects, as OpenAI requires) | Not designed here |
 
 ## 9. Tests
@@ -325,7 +325,8 @@ registration each one needs (above all whether Claude accepts a pre-registered c
 7. **OAuth client registration / connector setup** per provider, one at a time, with Test-only short-lived seats.
 8. **Spend**: staying on Free; any paid plan, add-on or overage needs Leo's yes and a ceiling.
 9. **Outbound wake paths**, each separate: Dot's MCP Events delivery (C7 events transport) and Grok's webhook routine
-   (routine creation and key by Leo, one bounded Test event), only if idle wake is pursued.
+   (per `docs/n8-grok-bot-routine-wake-proposal.md`: routine and key by Leo, matched and non-matched controls), only if
+   idle wake is pursued.
 10. **Tunnel containment evidence**: target-only egress controls or narrow relay, with negative tests, before any live
     tunnel traffic.
 11. **Production**: not part of this design; separate acceptance after Test.
