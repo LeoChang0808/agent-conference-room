@@ -173,7 +173,8 @@ export function dotAvatar(bytes) {
 export const OFFICE_PREVIEW_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /** Static files only. Scene and avatar inputs come from the server build. */
-export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = false, accountSnapshot = false } = {}) {
+export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = false, accountSnapshot = false, boardSource } = {}) {
+  if (boardSource !== undefined && boardSource !== "test-seat") throw new TypeError("Unknown board source");
   const assets = new Map();
   const [html, script, motion, scene] = await Promise.all([
     readFile(new URL("index.html", ASSETS), "utf8"), readFile(new URL("preview.js", ASSETS), "utf8"),
@@ -192,7 +193,9 @@ export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = fa
   // the refresh control when no owner snapshot is wired.
   const shell = html
     .replace("<!--ACCOUNT_LINK-->", accountLink ? '<a id="account-link" href="/account">帳號與登出</a>' : "")
-    .replace("__REFRESH_HIDDEN__", accountLink && !accountSnapshot ? " hidden" : "");
+    .replace("__REFRESH_HIDDEN__", accountLink && !accountSnapshot ? " hidden" : "")
+    // The real-seat Test page (Account server only) reads /test-seat/board; otherwise the markup is unchanged.
+    .replace("<body__BOARD_SOURCE__>", boardSource === "test-seat" && accountLink ? '<body data-board-source="test-seat">' : "<body>");
   assets.set("/", ["text/html; charset=utf-8", shell.replace("__OFFICE_SCENE__", () => art)]);
   if (dot) assets.set(DOT_PNG, ["image/png", dot]);
   assets.set("/preview.js", ["text/javascript; charset=utf-8", script]);

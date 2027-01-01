@@ -126,6 +126,7 @@ const copy = {
     syntheticLogin:"合成 Test 登入", syntheticEmailLogin:"合成 Test Email 登入（不寄出真實郵件）", officeLink:"前往辦公室", localLoginIntro:"本機 Docker Test · 合成資料。可使用合成 Test 登入；Email 驗證和帳號連結目前無法使用。",
     localEmailLoginIntro:"本機 Docker Test · 合成資料。可使用合成 Test Google 登入和合成 Test Email 登入；驗證碼只會出現在假信箱，不會寄出真實郵件。帳號連結和真實登入服務目前無法使用。",
     localTestOnly:"本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。",
+    testSeatIntro:"本機 Test。這裡不提供任何登入；只有已核准 owner 的既有登入能唯讀查看辦公室的 Test 真實座席任務區。帳號工作區仍是合成資料。",
     googleTestOnly:"請使用獲准的 Google 測試帳號。工作區僅顯示合成資料。", google:"使用 Google 登入", or:"或使用 Email", email:"合成 Email 地址", send:"發送驗證碼", resend:"重新發送",
     otp:"八位數驗證碼", verify:"驗證並登入", sent:"若地址符合條件，將收到驗證碼。", working:"正在處理…",
     oauthFailed:"Google 登入未完成，請重試。", failed:"操作未完成，請重試。", otpFailed:"驗證碼無法使用，請重試。",
@@ -142,6 +143,7 @@ const copy = {
     syntheticLogin:"Synthetic Test sign-in", syntheticEmailLogin:"Synthetic Test Email sign-in (no real email is sent)", officeLink:"Open Office", localLoginIntro:"Local Docker Test · Synthetic data. Synthetic Test sign-in is available. Email verification and account linking are unavailable.",
     localEmailLoginIntro:"Local Docker Test · Synthetic data. Synthetic Test Google sign-in and synthetic Test Email sign-in are available. Codes appear only in a fake mailbox; no real email is sent. Account linking and real sign-in providers are unavailable.",
     localTestOnly:"Local Docker Test · Synthetic data. Google sign-in, Email verification and account linking are currently unavailable.",
+    testSeatIntro:"Local Test. No sign-in is offered here; only an approved owner's existing session can read the Office's Test real-seat task board, read-only. The account workspace is still synthetic data.",
     googleTestOnly:"Use an approved Google Test account. The workspace contains synthetic data only.", google:"Continue with Google", or:"or use Email", email:"Synthetic email address", send:"Send verification code", resend:"Resend code",
     otp:"Eight-digit verification code", verify:"Verify and sign in", sent:"If the address is eligible, a code will be sent.", working:"Working…",
     oauthFailed:"Google sign-in did not complete. Try again.", failed:"The request did not complete. Try again.", otpFailed:"The code could not be verified. Try again.",
@@ -172,7 +174,7 @@ function render() {
   document.querySelectorAll("[data-copy]").forEach(el => { el.textContent = copy[language][el.dataset.copy]; });
   document.querySelectorAll("[data-lang]").forEach(el => el.setAttribute("aria-pressed", String(el.dataset.lang === language)));
   const titles = { loading:"loadingTitle", signedOut:"signIn", pending:"pending", workspace:"room", error:"loadingTitle" };
-  const messages = { loading:"loading", signedOut:localPreview ? ($("synthetic-email-login-entry") ? "localEmailLoginIntro" : $("synthetic-login-entry") ? "localLoginIntro" : "localTestOnly") : document.body.dataset.profile === "configured-test" ? "googleTestOnly" : "signInText", pending:"pendingText", workspace:"readOnly", error:"failed" };
+  const messages = { loading:"loading", signedOut:localPreview ? (document.body.dataset.testSeat === "true" ? "testSeatIntro" : $("synthetic-email-login-entry") ? "localEmailLoginIntro" : $("synthetic-login-entry") ? "localLoginIntro" : "localTestOnly") : document.body.dataset.profile === "configured-test" ? "googleTestOnly" : "signInText", pending:"pendingText", workspace:"readOnly", error:"failed" };
   $("panel-title").textContent = copy[language][titles[state]];
   $("status").textContent = copy[language][busy ? "working" : (notice || messages[state])];
   $("signed-out").hidden = localPreview || state !== "signedOut";
@@ -408,7 +410,8 @@ document.querySelectorAll("[data-lang]").forEach(button => button.addEventListen
 void refresh();
 `;
 
-export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false } = {}) {
+export function accountUi(path, fixture = true, { localPreview = false, syntheticLogin = false, syntheticEmailLogin = false, officeLink = false,
+  testSeat = false } = {}) {
   const asset = {
     "/account": [html, "text/html"],
     "/account/style.css": [css, "text/css"],
@@ -433,6 +436,12 @@ export function accountUi(path, fixture = true, { localPreview = false, syntheti
     body = body.replace('data-copy="localLoginIntro">本機 Docker Test · 合成資料。可使用合成 Test 登入；Email 驗證和帳號連結目前無法使用。',
       'data-copy="localEmailLoginIntro">本機 Docker Test · 合成資料。可使用合成 Test Google 登入和合成 Test Email 登入；驗證碼只會出現在假信箱，不會寄出真實郵件。帳號連結和真實登入服務目前無法使用。')
       .replace('<div id="signed-out" hidden>', '<a id="synthetic-email-login-entry" href="/auth/email/test-login" data-copy="syntheticEmailLogin" hidden>合成 Test Email 登入（不寄出真實郵件）</a><div id="signed-out" hidden>');
+  }
+  // The real-seat Test page offers no sign-in at all (the server refuses the synthetic ones with it).
+  if (path === "/account" && localPreview === true && testSeat === true && syntheticLogin !== true && syntheticEmailLogin !== true) {
+    body = body.replace('<body data-profile="local-preview">', '<body data-profile="local-preview" data-test-seat="true">')
+      .replace('data-copy="localTestOnly">本機 Docker Test · 合成資料。Google 登入、Email 驗證和帳號連結目前無法使用。',
+        'data-copy="testSeatIntro">本機 Test。這裡不提供任何登入；只有已核准 owner 的既有登入能唯讀查看辦公室的 Test 真實座席任務區。帳號工作區仍是合成資料。');
   }
   if (path === "/account" && localPreview === true && officeLink === true) {
     body = body.replace('<div class="actions">', '<div class="actions"><a id="office-entry" href="/" data-copy="officeLink" hidden>前往辦公室</a>');

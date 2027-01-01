@@ -3,6 +3,11 @@
 // Docker preview controller for the legacy approved Office scene (baseline
 // d87eb0e). It reads only this origin's /snapshot. Agent discussion content is
 // never shown or translated; the page labels everything as synthetic.
+// On the Account server's real-seat Test page (body data-board-source="test-seat",
+// set only by the server) it reads only /test-seat/board instead: the meeting and
+// the synthetic task and quota cards stay unknown or hidden, and the "preview.testSeat.*"
+// labels replace every synthetic label, so real-seat data is never called synthetic
+// and synthetic data is never called real.
 const byId = id => document.getElementById(id);
 const agents = [["GPT", "dot"], ["Claude", "claude"], ["Grok", "grok"]];
 const quotaSeats = [["dot", "Dot"], ["claude", "Claude Duet"], ["grok", "Grok Bot"]];
@@ -12,6 +17,11 @@ const LOCALE_KEY = "tri-agent-room.locale", LITE_KEY = "tri-agent-room.office-li
 // Keys shared with the legacy UI copy their legacy values verbatim from
 // locales/messages.json (checked by test/portable-office-legacy-scene.test.mjs).
 // "preview.*" keys exist only here, so synthetic data is never called real.
+const testSeat = document.body?.dataset?.boardSource === "test-seat";
+const TEST_SEAT_KEYS = { "preview.badge": "preview.testSeat.badge", "preview.description": "preview.testSeat.description",
+  "preview.chipKnown": "preview.testSeat.chip", "preview.chipUnknown": "preview.testSeat.chip", "preview.topic": "preview.testSeat.topic",
+  "preview.refreshHint": "preview.testSeat.refreshHint", "preview.boundary": "preview.testSeat.boundary", "board.subtitle": "preview.testSeat.boardSubtitle",
+  "board.empty": "preview.testSeat.empty", "board.ready": "preview.testSeat.ready" };
 const catalog = {
   "zh-TW": {
     "nav.title": "AI 辦公室", "nav.subtitle": "Dot × Claude Duet × Grok Bot　會議室：獨立提案 → 交叉審查 → 修訂 → 人類決策",
@@ -31,6 +41,12 @@ const catalog = {
     "preview.topic": "合成會議：不顯示議題或討論內容", "preview.refreshHint": "重新讀取這個合成預覽的快照",
     "preview.task": "任務與通知", "preview.quota": "合成額度讀數", "preview.accountLink": "帳號與登出",
     "preview.boundary": "真實 Agent 連線與額度未知。動畫只示意合成會議階段。",
+    "preview.testSeat.badge": "Test · 真實座席 · 只讀", "preview.testSeat.description": "會議狀態未接入這個 Test · 只讀任務區",
+    "preview.testSeat.chip": "TEST · 會議未接入", "preview.testSeat.topic": "不顯示會議議題或討論內容",
+    "preview.testSeat.refreshHint": "重新讀取這間 Test 房間的任務區",
+    "preview.testSeat.boundary": "Agent 是否在線與額度未知。任務區只讀取這間 Test 房間目前的紀錄。",
+    "preview.testSeat.boardSubtitle": "Test 真實座席 · 只讀 · 不是正式環境", "preview.testSeat.empty": "這間 Test 房間目前沒有任務。",
+    "preview.testSeat.ready": "任務 {count} 項，事件 {events} 筆。",
     "board.title": "任務區", "board.subtitle": "合成展示 · 尚未啟用 · 只讀", "board.list": "任務列", "board.detail": "任務詳情",
     "board.timeline": "事件時間線", "board.loading": "正在讀取任務資料",
     "board.unknown": "無法確認任務資料。未登入、沒有權限或讀取失敗都會顯示這個訊息，不代表沒有任務。",
@@ -80,6 +96,12 @@ const catalog = {
     "preview.topic": "Synthetic meeting: topic and discussion are not shown", "preview.refreshHint": "Read this synthetic preview's snapshot again",
     "preview.task": "Task and notification", "preview.quota": "Synthetic quota readings", "preview.accountLink": "Account and sign-out",
     "preview.boundary": "Real agent connections and quotas are unknown. Animation illustrates the synthetic meeting phase.",
+    "preview.testSeat.badge": "Test · Real seats · Read-only", "preview.testSeat.description": "Meeting status isn't connected to this Test · Read-only task board",
+    "preview.testSeat.chip": "TEST · MEETING NOT CONNECTED", "preview.testSeat.topic": "Meeting topic and discussion are not shown",
+    "preview.testSeat.refreshHint": "Read this Test room's task board again",
+    "preview.testSeat.boundary": "Agent presence and quotas are unknown. The task board reads this Test room's current records only.",
+    "preview.testSeat.boardSubtitle": "Test real seats · Read-only · Not production", "preview.testSeat.empty": "This Test room has no tasks.",
+    "preview.testSeat.ready": "{count} tasks, {events} events.",
     "board.title": "Task board", "board.subtitle": "Synthetic demo · Not enabled · Read-only", "board.list": "Tasks", "board.detail": "Task details",
     "board.timeline": "Event timeline", "board.loading": "Reading task data",
     "board.unknown": "Task data can't be confirmed. Signed out, no access and a failed read all show this message; it doesn't mean there are no tasks.",
@@ -132,6 +154,7 @@ let motionPhase = null;
 let lastReadAt = null, expired = false, selectedTask = null;
 const seatNames = { dot: "Dot", claude: "Claude Duet", grok: "Grok Bot" };
 const tr = (key, args = {}) => {
+  if (testSeat && Object.hasOwn(TEST_SEAT_KEYS, key)) key = TEST_SEAT_KEYS[key];
   const value = Object.hasOwn(catalog[locale], key) ? catalog[locale][key] : catalog[locale].unknown;
   return value.replace(/\{([a-zA-Z]\w*)\}/g, (match, name) => Object.hasOwn(args, name) ? String(args[name]) : match);
 };
@@ -399,11 +422,16 @@ async function refresh() {
   clearTimeout(expiry);
   render();
   try {
-    const response = await fetch("/snapshot", { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(2500) });
+    const response = await fetch(testSeat ? "/test-seat/board" : "/snapshot", { cache: "no-store", credentials: "same-origin",
+      signal: AbortSignal.timeout(2500) });
     if (response.ok) {
       const data = await response.json();
       if (requestGeneration === generation && data.available === true) {
-        current = data;
+        // The real-seat board carries no meeting, task card or quota; those stay unknown.
+        current = testSeat ? { available: true, meeting: null, task: null, quota: [], instance: "test-seat", checkedAt: data.checkedAt,
+          board: data.board?.namespace === "test-seat" && Array.isArray(data.board.tasks) && Array.isArray(data.board.events)
+            ? { available: true, tasks: data.board.tasks, events: data.board.events, truncated: data.board.truncated }
+            : { available: false } } : data;
         lastReadAt = data.checkedAt;
         expiry = setTimeout(() => { current = null; expired = true; render(); }, 15000);
       }
@@ -447,6 +475,8 @@ window.addEventListener("pageshow", event => {
   startMotion();
   void refresh();
 });
+// The synthetic task, notification and quota cards have no real-seat source.
+if (testSeat) document.querySelector(".preview-details")?.setAttribute("hidden", "");
 seatAvatars();
 startMotion();
 void refresh();

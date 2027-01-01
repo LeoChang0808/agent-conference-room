@@ -222,6 +222,13 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       testSeatBoard.scope.accountOfficeId !== scope?.officeId)) {
     throw new TypeError("A real-seat Test board reader for this server's Account office is required");
   }
+  // Real-seat data is never reachable through a synthetic sign-in, and never mixed
+  // with the synthetic meeting snapshot or its portrait on the same page.
+  if (testSeatOn && (loginOn || emailOn || snapshotOn || dotPng !== undefined)) {
+    throw new TypeError("The real-seat Test board runs without synthetic sign-in, the synthetic snapshot or a portrait");
+  }
+  // The Office page reads the board instead of the synthetic snapshot only in this mode.
+  const testSeatPage = officeOn && testSeatOn;
   if (on && (scopeId(scope?.officeId) === null || scopeId(scope?.roomId) === null ||
       typeof reader?.readSession !== "function" || typeof refresher?.readWorkspaceAndRefresh !== "function" ||
       typeof logouter?.logout !== "function")) {
@@ -363,7 +370,8 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
       if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
         return refuse(res, 400, "invalid_request");
       }
-      const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn, officeLink: snapshotOn });
+      const response = accountUi(req.url, true, { localPreview: true, syntheticLogin: loginOn, syntheticEmailLogin: emailOn,
+        officeLink: snapshotOn || testSeatPage, testSeat: testSeatPage });
       const body = await response.text();
       res.writeHead(200, { ...Object.fromEntries(response.headers), "Content-Length": Buffer.byteLength(body), Connection: "close" });
       return res.end(body);
@@ -685,7 +693,8 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         if (officeOn) {
           const { loadPortableOfficeAssets, OFFICE_PREVIEW_CSP, dotAvatar } = await import("./portable-office-preview.mjs");
           const dot = dotAvatar(dotPng);
-          officeAssets = await loadPortableOfficeAssets({ sceneSvg, dot, accountLink: true, accountSnapshot: snapshotOn });
+          officeAssets = await loadPortableOfficeAssets({ sceneSvg, dot, accountLink: true, accountSnapshot: snapshotOn || testSeatPage,
+            boardSource: testSeatPage ? "test-seat" : undefined });
           if (dot) officeRoutes = new Map([...OFFICE_ASSETS, [DOT_PNG, "image"]]);
           officeCsp = OFFICE_PREVIEW_CSP;
         }

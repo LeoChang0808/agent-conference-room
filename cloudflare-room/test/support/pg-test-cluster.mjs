@@ -40,6 +40,8 @@ export async function startCluster() {
     host: directory,
     pool: (max = 4) => pool("office_synthetic_test", max),
     admin: () => pool("postgres", 1),
+    // Another database on the same private cluster, created by the caller.
+    database: (name, max = 4) => pool(name, max),
     restart() { stop(); start(); },
     // Separate halves, for tests that need the database to be away for a while.
     stop,

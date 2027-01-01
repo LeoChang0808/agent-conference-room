@@ -20,8 +20,9 @@ import { withinDeadline } from "./office-account-refresh.mjs";
 import { projectTaskBoard, TASK_BOARD_LIMITS } from "./office-account-task-board.mjs";
 
 const UNKNOWN = Object.freeze({ available: false });
-const OFFICE = /^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$/;
-const ROOM = /^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$/;
+export const TEST_SEAT_OFFICE = /^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$/;
+export const TEST_SEAT_ROOM = /^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$/;
+const OFFICE = TEST_SEAT_OFFICE, ROOM = TEST_SEAT_ROOM;
 const records = (kind, order, limit) => `CASE WHEN t.room_id IS NULL THEN NULL ELSE (
     SELECT coalesce(json_agg(json_build_object('record', b.record, 'envelope', b.value) ORDER BY ${order}), '[]'::json)::text
     FROM (SELECT x.record, x.value FROM office_synthetic.room_records AS x

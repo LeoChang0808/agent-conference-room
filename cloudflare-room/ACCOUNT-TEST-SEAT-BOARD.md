@@ -25,9 +25,49 @@
 - `test/portable-account-server-test-seat-board.test.mjs`：路由預設不存在、owner 只拿到白名單欄位、其他情況 401/403/405/400/503、逾時。
 - `test/office-account-test-seat-board-pg.integration.mjs`（需 `ROOM_PG_BIN`）：真實 PostgreSQL，Account 表與 room storage 在同一個 database，假的本機帳號列，task 由真實 P1 operator 與 real-seat gate 寫入。驗證 owner 只看到綁定房間、新寫入立即可見、無機密外洩、其他身分一律 unknown、synthetic room 不能綁定或設定、讀取不寫入。
 
+## 接入既有 Account／Office 頁面（預設關閉）
+
+### 明確的 migration 與綁定（`src/office-account-test-seat-setup.mjs`）
+
+三個都是 operator 手動呼叫的單一交易，沒有任何 server、runtime 或 Worker 匯入這個模組，也都不建立、修改或授予帳號、membership、session、座席憑證或房間 grant。
+
+1. `migrateTestSeatBoard({ pool })`：在**已經有** `account_synthetic` Account 表與 `office_synthetic.room_records` 的同一個 database 裡，套用 `schema/office-account-test-seat-board-postgres.sql`。缺任一者回 `E_PREREQUISITE`，什麼都不建。表已存在時只檢查欄位、collation 與五條約束是否是審過的樣子（`present`），不一致回 `E_UNEXPECTED_SHAPE`。用 advisory lock 與 5 秒 statement/lock timeout。不下 GRANT：runtime 的 DB 角色對新表只需要 `SELECT`，由 operator 依既有權限慣例另外設定。
+2. `bindTestSeatRoom({ pool, environment: "test", accountOfficeId, officeId, roomId })`：Account office 必須已存在（否則 `E_NO_ACCOUNT_OFFICE`）；房間必須是 P1 operator 已 `init` 過的 real-seat Test 房（`seat-generation` 紀錄存在，否則 `E_NO_REAL_SEAT_ROOM`）；只看存在與否，不讀任何座席值。已綁同一間回 `present`；已綁別間回 `E_BOUND_ELSEWHERE`，不會改綁，改綁需要人工處理。synthetic 名稱在參數驗證就被拒。
+3. `checkTestSeatBinding(...)`：唯讀、不需 session，回 `{ bound }`。給啟動時的健康檢查：server 設定的 office 與 room 必須正好是綁定的那一對，否則不要啟動。
+
+### Server 與頁面
+
+- `createPortableAccountServer({ uiPreview: true, officeShell: true, testSeatBoard })` 時，Office 頁 `/` 的 `<body>` 會帶 `data-board-source="test-seat"`，頁面改讀 `/test-seat/board`，不讀 `/snapshot`。沒有 `testSeatBoard` 時頁面與之前逐字相同（模板只多一個 body 佔位，關閉時還原成 `<body>`）。
+- **不與合成資料混用：** 提供 `testSeatBoard` 時若同時有合成 Google／Email 登入、合成 `ownerSnapshot` 或頭像，建構直接丟 TypeError。所以 real-seat 資料不可能透過假登入取得，也不會和合成會議放在同一頁。
+- **`/account`：** 顯示「本機 Test。這裡不提供任何登入……帳號工作區仍是合成資料。」，有「前往辦公室」連結，沒有任何登入入口；`/auth/google/*`、`/auth/email/*` 都是 404。
+- **畫面：** 沿用同一個場景、動畫、精簡模式、重新整理與 `EN / 中`。會議區顯示「會議狀態未接入這個 Test」並維持未知（頭像只做 idle）；合成任務卡與額度卡隱藏。任務區標示「Test 真實座席 · 只讀 · 不是正式環境」，所有原本的「合成」標籤在這個模式下改用 `preview.testSeat.*` 文案，不會出現「合成」也不會出現「真實進度」。未登入、非 owner、讀取失敗、namespace 不符或資料毀損都顯示「無法確認，不代表沒有任務」；15 秒過期規則不變。
+
+### 給 Package A 的接縫（A 只需要接線，不需要改這些檔案）
+
+在 A 的 runtime（`ops/seat-test-runtime/`，本 package 不碰）掛載時：
+
+1. 同一個 PostgreSQL database 要同時有 room storage、`office-account-read-postgres.sql` 與綁定表（A 目前用 `office_seat_test`，就在那裡套 Account schema 後跑 `migrateTestSeatBoard`）。
+2. operator 依序：`operator.init()`（P1）→ 建 Account office 與 owner（另外核准的步驟，本 package 不做）→ `bindTestSeatRoom`。
+3. 啟動時 `checkTestSeatBinding` 必須回 `bound: true`，否則不啟動。
+4. `createPgTestSeatBoardReader({ pool, environment: "test", accountOfficeId, officeId, roomId, now, enabled: true })`。
+5. `createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: true, scope: { officeId: accountOfficeId, roomId: <Account 工作區 room> }, testSeatBoard: reader, reader, refresher, logouter, sceneSvg })`，**不要**傳 `googleLogin`、`emailLogin`、`ownerSnapshot`、`dotPng`。listener 只綁 127.0.0.1，不發布 host port。
+6. 在正式的登入方式核准前，沒有任何瀏覽器能取得 session；所以這一步之後頁面只會顯示「無法確認」，這是預期行為。
+
+### Localhost 測試 harness
+
+`test/support/test-seat-board-harness.mjs` 只給測試用，沒有指令入口，不會自行啟動：依序跑 migration、種假的本機帳號列、用真實 P1 operator 建房、綁定、在 127.0.0.1 暫時 port 啟動 server。cookie 是由名稱衍生的固定測試值，只交還給呼叫的測試，不印出。
+
+```sh
+node --test test/portable-account-test-seat-page.test.mjs                      # 5，頁面與 server
+ROOM_PG_BIN=<含 initdb 的目錄> \
+  node --test test/office-account-test-seat-ui-pg.integration.mjs              # 5（含父測試），真 PostgreSQL
+```
+
 ## 限制
 
-- reader 用一句 SQL 同時讀 Account 表、綁定表與 `room_records`，三者必須在同一個 database。Package A 的 runtime 使用 `office_seat_test`，掛載時要把 Account schema 與綁定表放進同一個 database（或另做拆分），屬於之後的小步驟。
-- 綁定列由 operator 另行寫入，本 package 不提供寫入工具。
-- 目前只有 JSON 路由，既有 UI 不顯示這塊看板。
+- reader 用一句 SQL 同時讀 Account 表、綁定表與 `room_records`，三者必須在同一個 database；migration 會檢查並拒絕。
+- 沒有登入方式：在正式登入核准前，瀏覽器拿不到 session，頁面只會顯示「無法確認」。測試以假的 session 列與固定 cookie 驗證。
+- 真實瀏覽器（Chrome）沒有在這裡跑過；頁面邏輯以假 DOM 測試，HTTP 以真 loopback 與真 PostgreSQL 測試。
+- 不提供改綁或解除綁定的工具；不下 DB GRANT。
+- 會議狀態沒有 real-seat 來源，維持未知；合成任務與額度卡在這個模式下隱藏。
 - schema 名稱 `account_synthetic` 沿用既有命名，表內資料仍為 Test。
