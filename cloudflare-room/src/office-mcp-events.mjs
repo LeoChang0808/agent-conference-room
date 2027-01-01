@@ -101,6 +101,42 @@ export function createSecretBox(key) {
   });
 }
 
+/**
+ * Callback URL storage (sealed callback URL mode, default the existing test-only plaintext mode):
+ * - "test_plaintext": the URL is stored as `url`, as before; for the synthetic Test fixtures only.
+ * - "sealed": the URL is stored only as `sealedUrl`, AES-256-GCM in the same secret box as the signing secrets, with its
+ *   own domain-separated AAD bound to the owner and the subscription ID, and the record says `urlMode: "sealed"`.
+ * A record of the other mode, a tampered or foreign ciphertext, or a URL whose subscription ID doesn't recompute, opens
+ * to null: the caller refuses it and sends nothing. There is no migration between the modes.
+ */
+export const CALLBACK_URL_MODES = Object.freeze(["test_plaintext", "sealed"]);
+const callbackUrlAad = (owner, id) => ["office-mcp-events.callback-url.v1", owner, id].join("\u0000");
+export function checkCallbackUrlMode(mode) {
+  if (!CALLBACK_URL_MODES.includes(mode)) throw new TypeError("callbackUrlMode must be test_plaintext or sealed");
+  return mode;
+}
+/** The stored fields for a callback URL in this mode. */
+export function storedCallbackUrl(secretBox, mode, { owner, id, url }) {
+  return mode === "sealed" ? { urlMode: "sealed", sealedUrl: secretBox.seal(url, callbackUrlAad(owner, id)) } : { url };
+}
+/** The callback URL of a stored subscription record in this mode, or null if it can't be trusted. */
+export function openCallbackUrl(secretBox, mode, record) {
+  if (!object(record) || typeof record.owner !== "string" || typeof record.id !== "string") return null;
+  let url;
+  if (mode === "sealed") {
+    if (record.urlMode !== "sealed" || typeof record.sealedUrl !== "string" || Object.hasOwn(record, "url")) return null;
+    try { url = secretBox.open(record.sealedUrl, callbackUrlAad(record.owner, record.id)); } catch { return null; }
+  } else if (mode === "test_plaintext") {
+    if (Object.hasOwn(record, "urlMode") || Object.hasOwn(record, "sealedUrl")) return null;
+    url = record.url;
+  } else {
+    return null;
+  }
+  if (typeof url !== "string" || callbackUrl(url) !== url) return null;
+  // The URL must be the one this subscription's deterministic ID was made from.
+  try { return subscriptionId(record.owner, url, record.name, record.arguments) === record.id ? url : null; } catch { return null; }
+}
+
 // Names that are never public. The address itself is checked again at every connection (G2).
 const PRIVATE_NAME = /(^|\.)(localhost|local|internal|intranet|lan|home|corp|localdomain|home\.arpa|in-addr\.arpa|ip6\.arpa|test|invalid|example|onion)$/;
 /**
@@ -196,7 +232,8 @@ class Withdrawn extends Error {}
  * a subscription never outlives the live expiry or the principal's.
  */
 export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, secretBox, verifier, authority, replay, tenant,
-  environment, officeId, roomId, limits, now } = {}) {
+  environment, officeId, roomId, limits, now, callbackUrlMode = "test_plaintext" } = {}) {
+  checkCallbackUrlMode(callbackUrlMode);
   if (typeof killSwitch !== "function" || typeof now !== "function") throw new TypeError("A kill switch and clock are required");
   if (typeof backend?.transaction !== "function") throw new TypeError("An events backend is required");
   if (typeof secretBox?.seal !== "function" || typeof secretBox?.open !== "function") throw new TypeError("A secret box is required");
@@ -296,16 +333,26 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
     const id = subscriptionId(owner, url, params.name, args);
 
     await live(); // Before anything is sent to the callback.
-    // The cache key holds the exact secret: a new or rotated secret is always verified before it is stored.
+    // The cache key is a one-way hash that holds the exact secret (so the URL is never stored in it, in either mode):
+    // a new or rotated secret is always verified before it is stored.
     const cacheKey = verificationKey(owner, url, delivery.secret);
     const cached = await backend.transaction(tx => tx.get(cacheKey));
     if (!(cached && count(cached.until, 0) && clock() < cached.until)) {
+      // The exact request credential and the kill switch, immediately before the challenge, and again after the DNS
+      // pin just before it is sent (the verifier's beforeSend): a revocation in between sends nothing.
+      await exactCredential(revalidate, principal);
+      if (!on()) return unavailable();
+      const beforeSend = async () => {
+        await exactCredential(revalidate, principal);
+        if (!on()) throw new Withdrawn("off");
+      };
       let outcome;
       try {
-        outcome = await verifier.verify({ subscriptionId: id, url, secret: delivery.secret });
+        outcome = await verifier.verify({ subscriptionId: id, url, secret: delivery.secret, beforeSend });
       } catch {
         outcome = { ok: false, reason: "unreachable" };
       }
+      if (outcome?.withdrawn === true) throw new Withdrawn("revoked");
       if (outcome?.ok !== true) {
         stats.verificationFailed++;
         const reason = VERIFY_REASONS.has(outcome?.reason) ? outcome.reason : "challenge_failed";
@@ -323,6 +370,8 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       const stamp = clock();
       const existing = await tx.get(subscriptionKey(id));
       if (existing && existing.owner !== owner) throw new Error("E_EVENTS_OWNER"); // Never reuse another owner's record.
+      // A record of the other URL mode, or one that doesn't open, is refused as it is: no migration, no overwrite.
+      if (existing && openCallbackUrl(secretBox, callbackUrlMode, existing) !== url) throw new Error("E_EVENTS_CALLBACK_URL");
       let index = (await tx.get(ownerIndexKey(owner))) ?? { ids: [] };
       if (!existing && index.ids.length >= limits.maxSubscriptionsPerOwner) {
         index = await prune(tx, index, stamp);
@@ -351,7 +400,8 @@ export function createOfficeMcpEvents({ enabled = false, killSwitch, backend, se
       }
       const expiresAt = Math.min(stamp + grantTtl(params.ttlMs), grant.expiresAt, principal.expiresAt);
       const record = {
-        id, owner, name: params.name, arguments: JSON.parse(canonicalJson(args)), url, secrets, state: "active",
+        id, owner, name: params.name, arguments: JSON.parse(canonicalJson(args)), ...storedCallbackUrl(secretBox, callbackUrlMode, { owner, id, url }),
+        secrets, state: "active",
         generation, epoch, seatBinding: grant.binding, createdAt: continues ? current.createdAt : stamp, refreshedAt: stamp, expiresAt,
         ackSeq: continues ? current.ackSeq : head,
       };

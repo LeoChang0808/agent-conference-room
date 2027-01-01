@@ -156,7 +156,9 @@ export function startCoreEvents({ pool, paths, room, checkpoint, identity, seatG
   try {
     runtime = createOfficeMcpEventsRuntime({ enabled: true, killSwitch, tenant: config.tenant, ...room, openStore: openEventsStore, checkpoint,
       eventsBackend: createPgEventsBackend({ pool }), sealingKey, transport: callback.transport, resolve: callback.resolve,
-      limits: EVENTS_RUNTIME_LIMITS, now, sleep });
+      // Explicitly the test-only plaintext callback URL mode: this runtime reaches only the synthetic callback, and its
+      // existing records are plaintext (no migration). A real callback needs "sealed".
+      limits: EVENTS_RUNTIME_LIMITS, now, sleep, callbackUrlMode: "test_plaintext" });
   } finally {
     sealingKey.fill(0);
   }

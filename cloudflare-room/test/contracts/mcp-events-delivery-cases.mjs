@@ -9,7 +9,7 @@ import {
   createCallbackVerifier, createCompletionEmitter, createDeliveryWorker, createDestinationGuard, createReplay, ownerDigest,
 } from "../../src/office-mcp-events-delivery.mjs";
 import {
-  COMPLETION_EVENT, createOfficeMcpEvents, createSecretBox, decodeCursor, encodeCursor, parseSigningSecret, subscriptionKey,
+  COMPLETION_EVENT, createOfficeMcpEvents, createSecretBox, decodeCursor, encodeCursor, parseSigningSecret, storedCallbackUrl, subscriptionKey,
 } from "../../src/office-mcp-events.mjs";
 
 export const TENANT_A = Object.freeze({ tenant: "tenant-company-a", environment: "test", officeId: "office-test-g2", roomId: "room-test-g2" });
@@ -61,7 +61,9 @@ export function mockTransport() {
  * `authorityActive(n)` answers the worker's n-th live authority check (true, false, or a promise of either);
  * G1's own checks always find the seat active here (G1's cases test them). `resolveHook(host)` may delay a lookup.
  */
-export function harness(backend, { tenant = TENANT_A, transport = mockTransport(), authorityActive = () => true, clock, resolveHook } = {}) {
+export function harness(backend, { tenant = TENANT_A, transport = mockTransport(), authorityActive = () => true, clock, resolveHook,
+  callbackUrlMode } = {}) {
+  const urlMode = callbackUrlMode === undefined ? {} : { callbackUrlMode };
   const time = clock ?? { now: START };
   let kill = false;
   const sealKey = randomBytes(32);
@@ -82,11 +84,14 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
   const dot = principalFor(tenant);
   const live = active => ({ active: active === true, expiresAt: time.now + 20 * 86400000, binding: time.binding ?? SEAT_BINDING });
   // The gateway's per-request recheck of the exact credential that authenticated the call.
-  const revalidate = async () => ({ seat: "dot", scopes: ["office.task:read", "office.inbox:read"], expiresAt: time.now + 25 * 86400000 });
+  const revalidate = async () => {
+    if (time.revoked) throw Object.assign(new Error("E_UNAUTHENTICATED"), { code: "E_UNAUTHENTICATED" });
+    return { seat: "dot", scopes: ["office.task:read", "office.inbox:read"], expiresAt: time.now + 25 * 86400000 };
+  };
   const verifier = createCallbackVerifier({ transport, guard, limits: { timeoutMs: DELIVERY_LIMITS.timeoutMs, maxResponseBytes: DELIVERY_LIMITS.maxResponseBytes }, now, sleep });
   const killSwitch = () => kill;
   const events = createOfficeMcpEvents({ enabled: true, killSwitch, backend, secretBox, verifier, replay: createReplay({ now }), ...tenant,
-    authority: { current: async () => live(true) }, limits: EVENT_LIMITS, now });
+    authority: { current: async () => live(true) }, limits: EVENT_LIMITS, now, ...urlMode });
   // Office commits: source -> the commit time the room stored. emit() may run later than the commit.
   const committed = new Map();
   const emitter = createCompletionEmitter({ enabled: true, killSwitch, backend, ...tenant, now,
@@ -97,7 +102,7 @@ export function harness(backend, { tenant = TENANT_A, transport = mockTransport(
   const authorityCalls = [];
   const worker = (extra = {}) => createDeliveryWorker({ enabled: true, killSwitch, backend, secretBox, transport, guard, ...tenant,
     authority: { current: async input => { authorityCalls.push(input); return live(await authorityActive(authorityCalls.length)); } },
-    limits: DELIVERY_LIMITS, now, sleep, ...extra });
+    limits: DELIVERY_LIMITS, now, sleep, ...urlMode, ...extra });
   const secret = newSecret();
   const subscribe = (extra = {}) => events.handle({ principal: dot, method: "events/subscribe", revalidate, params: {
     name: COMPLETION_EVENT, arguments: extra.arguments ?? {}, delivery: { mode: "webhook", url: extra.url ?? CALLBACK, secret: extra.secret ?? secret },
@@ -742,3 +747,138 @@ export const CASES = [
     }
   }],
 ];
+
+// Sealed callback URL mode: the URL is stored only sealed, opened just before the network, and refused when it doesn't open.
+const everything = h => Promise.all(["sub:", "own:", "vfy:", "gen:", "seq:", "evt:", "eix:", "src:", "dlv:"].map(h.list))
+  .then(groups => JSON.stringify(groups.flat()));
+const eventsTo = (h, taskId) => posts(h.transport).filter(entry => JSON.parse(entry.body.toString()).data.taskId === taskId);
+CASES.push(
+  ["sealed URL mode: no plaintext URL in any record, and a same-URL refresh keeps its deterministic identity", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed" });
+    const first = (await h.subscribe()).result;
+    const stored = await h.get(subscriptionKey(first.id));
+    assert.equal(stored.urlMode, "sealed");
+    assert.equal(Object.hasOwn(stored, "url"), false);
+    assert.match(stored.sealedUrl, /^v1\./);
+    const text = await everything(h);
+    for (const piece of ["receiver.example.net", "/mcp-events/cbG2", CALLBACK]) assert.equal(text.includes(piece), false, piece);
+    const again = (await h.subscribe()).result;
+    assert.equal(again.id, first.id, "the same URL is the same subscription");
+    assert.equal(decodeCursor(again.cursor).epoch, decodeCursor(first.cursor).epoch);
+    const refreshed = await h.get(subscriptionKey(first.id));
+    assert.notEqual(refreshed.sealedUrl, stored.sealedUrl, "sealed again with a fresh nonce");
+    assert.equal((await everything(h)).includes("receiver.example.net"), false);
+    await h.commit("task-s1", "evt-office-s1");
+    await h.worker().runOnce();
+    const [sent] = eventsTo(h, "task-s1");
+    assert.deepEqual([sent.servername, sent.path], ["receiver.example.net", "/mcp-events/cbG2"], "opened just before the network");
+    assert.equal((await h.deliveries())[0].state, "acknowledged");
+  }],
+  ["sealed URL mode: a forged or swapped ciphertext sends nothing", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed" });
+    const { id } = (await h.subscribe()).result;
+    const good = await h.get(subscriptionKey(id));
+    const [v, iv, body, tag] = good.sealedUrl.split(".");
+    const flip = text => (text[0] === "A" ? "B" : "A") + text.slice(1);
+    const other = "https://receiver.example.net/mcp-events/other";
+    for (const [name, sealedUrl] of [["flipped ciphertext", [v, iv, flip(body), tag].join(".")], ["flipped tag", [v, iv, body, flip(tag)].join(".")],
+      ["a signing secret in the URL slot", good.secrets[0].sealed], ["not sealed", "https://receiver.example.net/x"],
+      ["another URL sealed for this owner and ID", storedCallbackUrl(h.secretBox, "sealed", { owner: good.owner, id, url: other }).sealedUrl],
+      ["sealed, but a plaintext url beside it", { sealedUrl: good.sealedUrl, url: CALLBACK }], ["sealed, without the mode", { sealedUrl: good.sealedUrl, urlMode: undefined }]]) {
+      const change = typeof sealedUrl === "string" ? { sealedUrl } : sealedUrl;
+      const forged = { ...good, ...change };
+      if (Object.hasOwn(change, "urlMode") && change.urlMode === undefined) delete forged.urlMode;
+      await h.put(subscriptionKey(id), forged);
+      const before = { lookups: h.lookups.length, posts: posts(h.transport).length };
+      const task = "task-" + name.replace(/[^a-z]/g, "").slice(0, 20);
+      await h.commit(task, "evt-" + task);
+      await h.worker().runOnce();
+      assert.deepEqual({ lookups: h.lookups.length, posts: posts(h.transport).length }, before, name + ": no lookup, no POST");
+      const mine = (await h.deliveries()).filter(d => d.state === "dropped" && d.lastReason === "url_unavailable");
+      assert.ok(mine.length >= 1, name);
+      await h.put(subscriptionKey(id), good);
+    }
+  }],
+  ["sealed URL mode refuses a legacy plaintext record, and the plaintext mode refuses a sealed one; no migration", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed" });
+    const { id } = (await h.subscribe()).result;
+    const sealed = await h.get(subscriptionKey(id));
+    const { urlMode: _m, sealedUrl: _s, ...rest } = sealed;
+    const legacy = { ...rest, url: CALLBACK };
+    await h.put(subscriptionKey(id), legacy);
+    assert.equal((await h.subscribe()).error.code, -32603, "a refresh over a legacy record fails closed");
+    assert.deepEqual(await h.get(subscriptionKey(id)), legacy, "and leaves it as it was");
+    await h.commit("task-l1", "evt-office-l1");
+    await h.worker().runOnce();
+    assert.equal(eventsTo(h, "task-l1").length, 0);
+    assert.equal((await h.deliveries()).find(d => d.seq === 1).lastReason, "url_unavailable");
+    // The other way round: a sealed record under the test-only plaintext mode.
+    await h.put(subscriptionKey(id), sealed);
+    await h.commit("task-l2", "evt-office-l2");
+    await h.worker({ callbackUrlMode: "test_plaintext" }).runOnce();
+    assert.equal(eventsTo(h, "task-l2").length, 0);
+    assert.equal((await h.deliveries()).find(d => d.seq === 2).lastReason, "url_unavailable");
+    // Even with a plaintext url beside the sealed fields, the plaintext mode refuses a record of the sealed mode.
+    await h.put(subscriptionKey(id), { ...sealed, url: CALLBACK });
+    await h.commit("task-l3", "evt-office-l3");
+    await h.worker({ callbackUrlMode: "test_plaintext" }).runOnce();
+    assert.equal(eventsTo(h, "task-l3").length, 0);
+    assert.throws(() => h.worker({ callbackUrlMode: "real" }), TypeError);
+  }],
+  ["sealed URL mode: a URL sealed for another owner or another subscription never opens", async ({ backend, transport }) => {
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed" });
+    const a = (await h.subscribe()).result;
+    const b = (await h.subscribe({ url: "https://receiver.example.net/mcp-events/cbG2b" })).result;
+    const recordA = await h.get(subscriptionKey(a.id)), recordB = await h.get(subscriptionKey(b.id));
+    const otherOwner = "owner.tenant-personal-b.test.office-test-g2.room-test-g2.dot";
+    for (const [name, sealedUrl] of [["another owner", storedCallbackUrl(h.secretBox, "sealed", { owner: otherOwner, id: a.id, url: CALLBACK }).sealedUrl],
+      ["another subscription's URL", recordB.sealedUrl]]) {
+      await h.put(subscriptionKey(a.id), { ...recordA, sealedUrl });
+      await h.unsubscribe({ url: "https://receiver.example.net/mcp-events/cbG2b" });
+      const before = posts(h.transport).length;
+      const task = "task-" + name.replace(/[^a-z]/g, "").slice(0, 20);
+      await h.commit(task, "evt-" + task);
+      await h.worker().runOnce();
+      assert.equal(posts(h.transport).length, before, name);
+      await h.put(subscriptionKey(a.id), recordA);
+    }
+  }],
+  ["sealed URL mode: a record whose sealed URL changes during the DNS lookup sends nothing", async ({ backend, transport }) => {
+    let swap = null;
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed", resolveHook: async () => { if (swap) await swap(); } });
+    const { id } = (await h.subscribe()).result;
+    const good = await h.get(subscriptionKey(id));
+    await h.commit("task-m1", "evt-office-m1");
+    swap = async () => {
+      swap = null;
+      await h.put(subscriptionKey(id), { ...good, sealedUrl: storedCallbackUrl(h.secretBox, "sealed", { owner: good.owner, id,
+        url: "https://receiver.example.net/mcp-events/elsewhere" }).sealedUrl });
+    };
+    await h.worker().runOnce();
+    assert.equal(eventsTo(h, "task-m1").length, 0, "re-opened after the pin, it no longer matches: nothing sent");
+    assert.equal((await h.deliveries())[0].lastReason, "url_unavailable");
+  }],
+  ["sealed URL mode: a revocation during the DNS lookup stops the challenge and the delivery", async ({ backend, transport }) => {
+    const time = { now: 1_800_000_000_000 };
+    let revokeAt = 0, authorityRevoked = false;
+    const h = harness(backend(), { transport: transport?.(), callbackUrlMode: "sealed", clock: time,
+      authorityActive: () => !authorityRevoked,
+      resolveHook: async (_host, n) => { if (n === revokeAt) time.revoked = true; if (n === revokeAt + 100) authorityRevoked = true; } });
+    // The challenge: the exact credential is revoked while its name resolves, so the signed challenge never goes out.
+    revokeAt = 1;
+    assert.equal((await h.subscribe()).error.code, -32601);
+    assert.equal(posts(h.transport, "verify").length, 0, "no challenge was sent");
+    assert.equal((await h.list("sub:")).length, 0, "nothing stored");
+    time.revoked = false;
+    revokeAt = -1;
+    const { id } = (await h.subscribe()).result;
+    assert.equal(posts(h.transport, "verify").length, 1);
+    // The delivery: the seat is revoked during its lookup, so the POST never goes out.
+    await h.commit("task-d1", "evt-office-d1");
+    revokeAt = h.lookups.length + 1 - 100;
+    await h.worker().runOnce();
+    assert.equal(eventsTo(h, "task-d1").length, 0, "no delivery was sent");
+    assert.equal((await h.deliveries())[0].lastReason, "revoked");
+    assert.ok(await h.get(subscriptionKey(id)));
+  }],
+);

@@ -24,10 +24,13 @@ const count = (value, min) => Number.isSafeInteger(value) && value >= min;
 
 /**
  * createOfficeMcpEventsRuntime({ enabled, killSwitch, tenant, environment, officeId, roomId, openStore, checkpoint,
- *   eventsBackend, sealingKey, transport, resolve, limits: { events, delivery, batchSize, intervalMs }, now, sleep, random })
+ *   eventsBackend, sealingKey, transport, resolve, limits: { events, delivery, batchSize, intervalMs }, now, sleep, random,
+ *   callbackUrlMode })
+ * callbackUrlMode: "test_plaintext" (default, the synthetic Test fixtures) or "sealed" (the callback URL is stored only
+ * sealed; required before any real callback). See office-mcp-events.mjs.
  */
 export function createOfficeMcpEventsRuntime({ enabled = false, killSwitch, tenant, environment, officeId, roomId, openStore, checkpoint,
-  eventsBackend, sealingKey, transport, resolve, limits, now, sleep, random } = {}) {
+  eventsBackend, sealingKey, transport, resolve, limits, now, sleep, random, callbackUrlMode = "test_plaintext" } = {}) {
   if (typeof transport?.post !== "function" || typeof resolve !== "function") {
     throw new TypeError("An injected transport and resolver are required; none is chosen here");
   }
@@ -45,13 +48,13 @@ export function createOfficeMcpEventsRuntime({ enabled = false, killSwitch, tena
     limits: { timeoutMs: limits.delivery.timeoutMs, maxResponseBytes: limits.delivery.maxResponseBytes } });
   const authority = createEventsSeatAuthority({ enabled, openStore, checkpoint, ...room, now });
   const events = createOfficeMcpEvents({ enabled, killSwitch, backend: eventsBackend, secretBox, verifier, authority,
-    replay: createReplay({ now }), ...room, limits: limits.events, now });
+    replay: createReplay({ now }), ...room, limits: limits.events, now, callbackUrlMode });
   const route = createOfficeMcpEventsRoute({ events, binding: room });
   const confirmCommitted = createCommittedReportCheck({ enabled, openStore, ...room });
   const emitter = createCompletionEmitter({ enabled, killSwitch, backend: eventsBackend, confirmCommitted, ...room, now, ...extra });
   const source = createCompletionSource({ enabled, openStore, backend: eventsBackend, emitter, ...room, batchSize: limits.batchSize });
   const worker = createDeliveryWorker({ enabled, killSwitch, backend: eventsBackend, secretBox, transport, guard, authority, ...room,
-    limits: limits.delivery, now, sleep, ...extra });
+    limits: limits.delivery, now, sleep, ...extra, callbackUrlMode });
 
   let chain = Promise.resolve();
   /** One sweep, then one delivery pass; ticks never overlap. A failed sweep still lets delivery run. */

@@ -34,6 +34,15 @@ createPgEventsBackend({ pool })        // src/office-mcp-events-store-pg.mjs + s
 - **`events/unsubscribe`：** 用原本的 `name`、`arguments`、`delivery.url` 算出 ID 刪除，回 `{}`；不存在也回 `{}`（冪等，文件規定）。
 - 儲存層壞掉或記錄損毀只回 `-32603`，不帶細節。
 
+## 封存的 callback URL（sealed URL mode，選用、預設不用）
+
+真的 Dot callback 上線前必須改用這個模式；預設仍是原本只給合成 Test fixture 用的 `test_plaintext`（ops 的 events runtime 明確設定它，既有記錄不遷移）。
+
+- `createOfficeMcpEvents`、`createDeliveryWorker`、`createOfficeMcpEventsRuntime` 多一個 `callbackUrlMode`：`"test_plaintext"` 或 `"sealed"`，其他值拒絕建構。
+- **sealed：** 訂閱記錄不存 `url`，只存 `urlMode: "sealed"` 與 `sealedUrl`（同一個 secret box 的 AES-256-GCM，AAD 與簽章 secret 分開：`office-mcp-events.callback-url.v1`、owner、訂閱 ID）。資料庫、日誌、`stats()` 都沒有明文 URL；驗證快取的 key 是含 secret 的單向雜湊，值只有 `{ until }`。訂閱 ID 仍是 principal、URL、事件名、arguments 的確定性雜湊，所以同一 URL 的 refresh 是同一個訂閱（每次重新封存，nonce 不同）。
+- **打開的時機：** 投遞時在第一次 authority 與 kill switch 檢查之後、DNS 查詢之前才解開，並且必須是合格的 callback URL、重算的訂閱 ID 必須等於記錄的 ID；DNS 釘住之後、POST 之前的那個交易裡，從重讀的記錄再解開一次，必須是同一個 URL。打不開（竄改、換成別的密文、別的 owner 或訂閱的密文、另一個模式的記錄、sealed 旁邊還有明文 `url`）就 `dropped`（`url_unavailable`），不查 DNS、不送。refresh 遇到打不開或另一個模式的既有記錄回 `-32603`，記錄原封不動（不遷移、不覆寫）。
+- **驗證 challenge（兩種模式都適用）：** challenge 前先確認這次請求的確切憑證與 kill switch；DNS 釘住之後、送出 challenge 之前再確認一次（verifier 的 `beforeSend`），途中被撤銷就什麼都不送、回 `-32601`、不存任何東西。
+
 ## 與 G2 的約定（同一個 backend）
 
 | key | 擁有者 | 內容 |

@@ -20,7 +20,8 @@
 import { BlockList, isIP } from "node:net";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  COMPLETION_EVENT, TENANT, argumentsMatch, encodeCursor, liveAuthority, ownerIndexKey, ownerKey, parseSigningSecret,
+  COMPLETION_EVENT, TENANT, argumentsMatch, checkCallbackUrlMode, encodeCursor, liveAuthority, openCallbackUrl, ownerIndexKey, ownerKey,
+  parseSigningSecret,
   sequenceKey, subscriptionKey,
 } from "./office-mcp-events.mjs";
 
@@ -159,16 +160,23 @@ export function createCallbackVerifier({ transport, guard, limits, now, random =
   needs(typeof now === "function" && typeof random === "function" && typeof sleep === "function", "A clock, randomness and sleep are required");
   limits = checkLimits(limits, ["timeoutMs", "maxResponseBytes"]);
   return Object.freeze({
-    async verify({ subscriptionId, url, secret }) {
+    async verify({ subscriptionId, url, secret, beforeSend }) {
       const key = parseSigningSecret(secret);
       if (key === null) return { ok: false, reason: "challenge_failed" };
+      if (beforeSend !== undefined && typeof beforeSend !== "function") return { ok: false, reason: "challenge_failed" };
       const challenge = random(32).toString("base64url");
       const id = "vrf_" + random(16).toString("base64url");
       const body = Buffer.from(JSON.stringify({ type: "verification", challenge }));
-      const timestamp = Math.floor(now() / 1000);
-      const headers = { "content-type": "application/json", "webhook-id": id, "webhook-timestamp": String(timestamp),
-        "webhook-signature": signWebhook({ keys: [key], id, timestamp, body }), "x-mcp-subscription-id": subscriptionId };
-      const answer = await postSigned({ transport, guard, url, headers, body, limits, sleep });
+      // After the DNS pin and immediately before the POST: the caller's beforeSend (the exact credential and kill switch),
+      // then the signature; nothing is awaited between it and the transport.
+      const prepare = async () => {
+        if (beforeSend) { try { await beforeSend(); } catch { return { withdraw: "withdrawn" }; } }
+        const timestamp = Math.floor(now() / 1000);
+        return { body, headers: { "content-type": "application/json", "webhook-id": id, "webhook-timestamp": String(timestamp),
+          "webhook-signature": signWebhook({ keys: [key], id, timestamp, body }), "x-mcp-subscription-id": subscriptionId } };
+      };
+      const answer = await postSigned({ transport, guard, url, prepare, limits, sleep });
+      if (answer.withdrawn) return { ok: false, withdrawn: true, reason: "challenge_failed" };
       if (answer.reason) return { ok: false, reason: answer.reason };
       if (answer.status < 200 || answer.status > 299) return { ok: false, reason: "http_status" };
       let echoed;
@@ -349,7 +357,8 @@ function frontierOf(rows, base, settled) {
  * timeout and network errors retry with exponential backoff up to maxAttempts, then dead.
  */
 export function createDeliveryWorker({ enabled = false, killSwitch, backend, secretBox, transport, guard, authority, tenant,
-  environment, officeId, roomId, limits, now, sleep, random = size => randomBytes(size) } = {}) {
+  environment, officeId, roomId, limits, now, sleep, random = size => randomBytes(size), callbackUrlMode = "test_plaintext" } = {}) {
+  checkCallbackUrlMode(callbackUrlMode);
   needs(typeof killSwitch === "function" && typeof now === "function" && typeof sleep === "function" && typeof random === "function",
     "A kill switch, clock, sleep and randomness are required");
   needs(typeof backend?.transaction === "function" && typeof secretBox?.open === "function", "A backend and a secret box are required");
@@ -417,6 +426,10 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
       return finish(claim, drop("seat_changed"), { invalidate: true, generation: subscription.generation });
     }
     if (!on()) return finish(claim, release(claim));
+    // The callback URL is opened (sealed mode: decrypted and checked against the subscription ID) only now, just before
+    // the DNS lookup, and opened again from the re-read record after the DNS pin. A record that doesn't open sends nothing.
+    const url = openCallbackUrl(secretBox, callbackUrlMode, subscription);
+    if (url === null) return finish(claim, drop("url_unavailable"));
 
     // The envelope's cursor is where ChatGPT resumes after a refresh or restart, so it must never pass an event still
     // awaiting delivery: it is the committed frontier read just before signing (below), never simply this event's seq.
@@ -438,6 +451,7 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
         const reason = unfit(value, current, event, at, live.binding);
         if (reason === "seat_changed") changedGeneration = current.generation;
         if (reason) return { withdraw: reason };
+        if (openCallbackUrl(secretBox, callbackUrlMode, current) !== url) return { withdraw: "url_unavailable" };
         let keys;
         try {
           keys = current.secrets.filter(s => s.until === null || s.until > at).map(s => parseSigningSecret(secretBox.open(s.sealed, current.id)));
@@ -459,7 +473,7 @@ export function createDeliveryWorker({ enabled = false, killSwitch, backend, sec
         "webhook-signature": signWebhook({ keys: checked.keys, id: event.eventId, timestamp, body }),
         "x-mcp-subscription-id": value.subscriptionId } };
     };
-    const answer = await postSigned({ transport, guard, url: subscription.url, prepare, limits, sleep });
+    const answer = await postSigned({ transport, guard, url, prepare, limits, sleep });
     if (answer.withdrawn) {
       stats.withdrawn++;
       if (answer.withdrawn === "off") return finish(claim, release(claim));

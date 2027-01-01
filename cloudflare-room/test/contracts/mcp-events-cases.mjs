@@ -87,7 +87,9 @@ export const CASES = [
     assert.equal(decodeCursor(first.result.cursor).seq, 0);
     assert.equal(first.result.truncated, false);
     assert.equal(h.calls.length, 1);
-    assert.deepEqual(h.calls[0], { subscriptionId: first.result.id, url: URL_A, secret: SECRET });
+    const { beforeSend, ...call } = h.calls[0];
+    assert.equal(typeof beforeSend, "function", "the verifier gets the pre-send recheck");
+    assert.deepEqual(call, { subscriptionId: first.result.id, url: URL_A, secret: SECRET });
     const stored = JSON.stringify(await h.records("sub:"));
     assert.ok(!stored.includes(SECRET.slice(6)) && !stored.includes(SECRET.slice(6, 20)), "secret stored in clear");
     h.advance(1000);
@@ -268,9 +270,10 @@ export const CASES = [
     assert.equal(h.authorityCalls.length, 0);
   }],
   ["the live grant is checked before the challenge, after it and under the owner lock", async ({ backend }) => {
-    // Calls: 1 before the challenge; 2 and 3 around the exact-credential recheck after it; 4 and 5 around it again
-    // under the owner lock.
-    for (const failAt of [1, 2, 3, 4, 5]) {
+    // Calls: 1 before the verification cache; 2 and 3 around the exact-credential recheck immediately before the
+    // challenge; 4 and 5 around it after the challenge; 6 and 7 around it again under the owner lock. (This mock verifier
+    // doesn't call beforeSend; the real verifier's post-DNS recheck is tested with G2's verifier.)
+    for (const failAt of [1, 2, 3, 4, 5, 6, 7]) {
       for (const answer of [{ active: false, expiresAt: START + 86400000 }, { active: true, expiresAt: START }, "throw", { active: "yes", expiresAt: START + 86400000 }]) {
         const h = harness(backend());
         h.setAuthority(n => {
@@ -280,7 +283,7 @@ export const CASES = [
         });
         // A fresh secret each time, so a shared database's verification cache never skips the challenge.
         assert.equal((await h.sub(h.params({ secret: secret() }))).error.code, -32601, `call ${failAt}`);
-        assert.equal(h.calls.length, failAt === 1 ? 0 : 1, "no challenge is sent for a revoked seat");
+        assert.equal(h.calls.length, failAt <= 3 ? 0 : 1, "no challenge is sent for a revoked seat");
         assert.equal((await h.records("sub:")).length, 0);
         assert.equal(h.authorityCalls.length, failAt);
         assert.deepEqual(h.authorityCalls[0], { owner: h.events.owner });
@@ -355,7 +358,7 @@ export const CASES = [
     // but the seat gate refuses this request's own bearer.
     h.setRevalidate(() => { throw Object.assign(new Error("E_UNAUTHENTICATED"), { code: "E_UNAUTHENTICATED" }); });
     assert.equal((await h.sub(h.params())).error.code, -32601);
-    assert.equal(h.calls.length, 1, "the challenge went out before the recheck, but nothing was stored");
+    assert.equal(h.calls.length, 0, "the exact credential is rechecked before the challenge, so none went out");
     assert.equal((await h.records("sub:")).length, 0);
     h.setRevalidate(() => ({ seat: "dot", scopes: ["office.task:read"], expiresAt: START + 86400000 }));
     assert.equal((await h.sub(h.params())).error.code, -32601, "scopes are rechecked too");
