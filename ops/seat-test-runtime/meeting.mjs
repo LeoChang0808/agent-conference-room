@@ -15,7 +15,9 @@
 import { randomBytes } from "node:crypto";
 import { createMeetingLinkClient, meetingGateOperations } from "../../cloudflare-room/src/office-meeting-link-client.mjs";
 import { checkMeetingRoom, createMeetingLinkHandler, MEETING_LINK_PATH } from "../../cloudflare-room/src/office-meeting-link.mjs";
+import { createPgMeetingDispatch } from "../../cloudflare-room/src/office-room-meeting-dispatch-pg.mjs";
 import { createPgRoomMeetingThreads, meetingRequestFunctionState } from "../../cloudflare-room/src/office-room-meeting-thread-pg.mjs";
+import { TRIAGE_SIGNATURES, triageDecideFunctionState } from "../../cloudflare-room/src/office-room-task-request-triage.mjs";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
 import { GATE_LIMITS, LINK_HOST } from "./layout.mjs";
@@ -30,16 +32,22 @@ const coded = code => Object.assign(new Error(code), { code });
 export const meetingEnabled = env => env.AI_OFFICE_MEETING === "true";
 
 /**
+ * N7-A3: Dot's dispatch of a decided meeting (office_meeting_dispatch), only when AI_OFFICE_MEETING_DISPATCH is exactly
+ * "true" together with AI_OFFICE_MEETING and AI_OFFICE_TASK_TRIAGE; the dispatch flag without both refuses the start
+ * (E_MEETING_DISPATCH_PREREQ), on core and on the gateway alike.
+ */
+export function meetingDispatchEnabled(env) {
+  if (env.AI_OFFICE_MEETING_DISPATCH !== "true") return false;
+  if (env.AI_OFFICE_MEETING !== "true" || env.AI_OFFICE_TASK_TRIAGE !== "true") throw coded("E_MEETING_DISPATCH_PREREQ");
+  return true;
+}
+
+/**
  * The server-only gate options while meetings are on (docs/n7-meeting-work-execution.md). The lifecycle gate, behind
  * every seat's task operations on the link socket, gets the linked lifecycle and Dot's strict meeting-only creation (no
  * fresh ordinary task.created with any ID; exact historical replays keep working), and no new operation.
  */
 export const MEETING_LIFECYCLE_GATE = Object.freeze({ meetingTasks: true, meetingOnlyCreation: true });
-/**
- * For the server-side decision-linked dispatcher only (C4), inside its joined N3 room transaction: never for the
- * lifecycle gate, the gateway, the edge link or any transport. This runtime does not build it yet.
- */
-export const MEETING_DISPATCH_GATE = Object.freeze({ meetingTasks: true, internalMeetingTaskCreate: true, meetingOnlyCreation: true });
 
 /** Dot's reviewed predicate, in its exact shape, and seat_core's EXECUTE on it; checked READ ONLY on the core pool. */
 export async function meetingFunctionReady(pool) {
@@ -60,16 +68,43 @@ export async function meetingFunctionReady(pool) {
   }
 }
 
-/** Core: the meeting link handler for core's own room, or E_MEETING_UNAVAILABLE. */
-export async function startCoreMeeting({ pool, room, checkpoint, identity, killSwitch, now, sleep, log = () => {} }) {
+/** N3's reviewed decide function, in its exact shape, and seat_core's EXECUTE on it; checked READ ONLY on the core pool. */
+export async function dispatchFunctionReady(pool) {
+  const client = await pool.connect();
+  let broken = false;
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+    const state = await triageDecideFunctionState(client);
+    const allowed = state === "current" ? (await client.query(
+      "SELECT pg_catalog.has_function_privilege(current_user, $1, 'EXECUTE')::text AS allowed", [TRIAGE_SIGNATURES.decide])).rows[0]?.allowed : "false";
+    await client.query("ROLLBACK");
+    return state === "current" && allowed === "true";
+  } catch {
+    broken = true;
+    return false;
+  } finally {
+    client.release(broken);
+  }
+}
+
+/**
+ * Core: the meeting link handler for core's own room, or E_MEETING_UNAVAILABLE. With `dispatch`, also Dot's dispatch
+ * (C4/C5's createPgMeetingDispatch, unchanged: one joined N3 room transaction, the gate's internal creation on the
+ * original room handle), or E_MEETING_DISPATCH_UNAVAILABLE when N3's decide function cannot be confirmed.
+ */
+export async function startCoreMeeting({ pool, room, checkpoint, identity, killSwitch, now, sleep, log = () => {}, dispatch = false }) {
+  if (typeof dispatch !== "boolean") throw new TypeError("dispatch must be true or false");
   if (!(await meetingFunctionReady(pool))) throw coded("E_MEETING_UNAVAILABLE");
+  if (dispatch && !(await dispatchFunctionReady(pool))) throw coded("E_MEETING_DISPATCH_UNAVAILABLE");
   const gate = { limits: GATE_LIMITS.limits, requestsPerMinute: GATE_LIMITS.requestsPerMinute, cursorTtlMs: GATE_LIMITS.cursorTtlMs, checkpoint };
   const threads = createPgRoomMeetingThreads({ pool, ...room, now, gate, enabled: true });
   // The same room's real-seat gate, for the declared-seat comparison before any meeting transaction.
   const seats = createSeatCredentialTaskGate({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...room, now, enabled: true,
     profile: "test-seat", ...gate });
+  const scope = { environment: room.environment, officeId: room.officeId, roomId: room.roomId };
   return createMeetingLinkHandler({ enabled: true, killSwitch, identity, allowedHost: LINK_HOST, limits: MEETING_LINK_LIMITS,
-    room: { environment: room.environment, officeId: room.officeId, roomId: room.roomId }, threads, inspect: bearer => seats.inspect(bearer),
+    room: scope, threads, inspect: bearer => seats.inspect(bearer),
+    ...(dispatch ? { dispatch: createPgMeetingDispatch({ pool, ...scope, now, gate, enabled: true }) } : {}),
     now, sleep, log: entry => log({ path: "meeting", ...entry }) });
 }
 

@@ -16,8 +16,8 @@ import { listenOnSocket, socketTransport } from "./link.mjs";
 import { buildEventsClient, eventsEnabled, startCoreEvents } from "./events.mjs";
 import { edgeLinkPaths, edgeLinkSettings, startEdgeLink } from "./edge-link.mjs";
 import { startCluster } from "./pg-cluster.mjs";
-import { buildMeetingGate, gatewayMeetingRoom, MEETING_LIFECYCLE_GATE, meetingEnabled, meetingTriage, startCoreMeeting, withMeetingPath }
-  from "./meeting.mjs";
+import { buildMeetingGate, gatewayMeetingRoom, MEETING_LIFECYCLE_GATE, meetingDispatchEnabled, meetingEnabled, meetingTriage, startCoreMeeting,
+  withMeetingPath } from "./meeting.mjs";
 import { CLIENT_LIMITS, CORE_LIMITS, DATABASE, DB_CORE_USER, DB_HOST, GATE_LIMITS, GATEWAY, GATEWAY_LIMITS, LINK_HOST } from "./layout.mjs";
 
 /** Resolves after ms, or at once when the signal aborts; never rejects. */
@@ -60,6 +60,7 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
   if (edgeSettings?.triage === true && env.AI_OFFICE_TASK_TRIAGE !== "true") {
     throw Object.assign(new Error("E_EDGE_LINK_TRIAGE"), { code: "E_EDGE_LINK_TRIAGE" });
   }
+  const dispatchOn = meetingDispatchEnabled(env); // N7-A3: refused here when asked for without meetings and triage
   Pool ??= (await import("pg")).default.Pool;
   // Core logs in as seat_core, never the bootstrap superuser; without its password file it refuses.
   let password;
@@ -85,7 +86,8 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
       now, sleep, ...room, gateLimits: GATE_LIMITS, identity, allowedHost: LINK_HOST, limits: CORE_LIMITS, log, ...(triage ? { triage } : {}),
       ...(meetingOn ? MEETING_LIFECYCLE_GATE : {}) });
     const events = eventsEnabled(env) ? startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now, sleep, log, meetingOn }) : null;
-    const meeting = meetingOn ? await startCoreMeeting({ pool, room, checkpoint, identity, killSwitch: killSwitchAt(paths.control), now, sleep, log })
+    const meeting = meetingOn ? await startCoreMeeting({ pool, room, checkpoint, identity, killSwitch: killSwitchAt(paths.control), now, sleep, log,
+      dispatch: dispatchOn })
       : null;
     const handler = meeting ? withMeetingPath(events ? events.handler : seatGate, meeting) : events ? events.handler : seatGate;
     const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
@@ -112,7 +114,8 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
 }
 
 /** Gateway: the MCP gateway, asking core over the link socket. Off unless enabled is exactly true. */
-export function buildGateway({ paths, enabled, events = false, triage = false, meeting = null, now = Date.now, log = () => {} }) {
+export function buildGateway({ paths, enabled, events = false, triage = false, meeting = null, meetingDispatch = false, now = Date.now,
+  log = () => {} }) {
   const identity = identityFrom(paths), transport = socketTransport(paths.socket);
   const gate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + LINK_HOST, identity,
     limits: CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
@@ -122,7 +125,7 @@ export function buildGateway({ paths, enabled, events = false, triage = false, m
   const meetingGate = meeting === null ? {} : buildMeetingGate({ identity, transport, room: meeting, inspect: (bearer, options) => gate.inspect(bearer, options), now });
   return createOfficeMcpGateway({ enabled, killSwitch: killSwitchAt(paths.control), gate: { ...gate, ...meetingGate },
     allowedHost: `${GATEWAY.alias}:${GATEWAY.port}`, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/, limits: GATEWAY_LIMITS, now,
-    sleep, log, ...extra, triageTools: triage === true, meetingTools: meeting !== null });
+    sleep, log, ...extra, triageTools: triage === true, meetingTools: meeting !== null, meetingDispatchTool: meetingDispatch === true });
 }
 
 export async function runCore({ signal, say, paths, env = process.env }) {
@@ -139,7 +142,7 @@ export async function runCore({ signal, say, paths, env = process.env }) {
 export async function runGateway({ signal, say, paths, env = process.env }) {
   const enabled = env.AI_OFFICE_GATEWAY_ENABLED === "true";
   const gateway = buildGateway({ paths, enabled, events: eventsEnabled(env), triage: env.AI_OFFICE_TASK_TRIAGE === "true",
-    meeting: meetingEnabled(env) ? gatewayMeetingRoom(env) : null });
+    meeting: meetingEnabled(env) ? gatewayMeetingRoom(env) : null, meetingDispatch: meetingDispatchEnabled(env) });
   const server = createServer({ requestTimeout: 20000, headersTimeout: 5000, maxHeaderSize: 8192 },
     createGatewayNodeListener(gateway, { maxBodyBytes: GATEWAY_LIMITS.maxBodyBytes, bodyTimeoutMs: 5000, maxHeaderCount: 32 }));
   // The alias exists on the edge network only; the gateway listens nowhere else.

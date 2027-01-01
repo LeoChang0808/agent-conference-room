@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { MEETING_LINK_PATH } from "../../cloudflare-room/src/office-meeting-link.mjs";
-import { gatewayMeetingRoom, MEETING_DISPATCH_GATE, MEETING_LIFECYCLE_GATE, meetingEnabled, meetingFunctionReady, meetingTriage, startCoreMeeting, withMeetingPath } from "./meeting.mjs";
+import { dispatchFunctionReady, gatewayMeetingRoom, MEETING_LIFECYCLE_GATE, meetingDispatchEnabled, meetingEnabled, meetingFunctionReady, meetingTriage, startCoreMeeting, withMeetingPath } from "./meeting.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const code = promise => promise.then(() => "ok", error => error.code);
@@ -88,7 +88,34 @@ test("compose: meetings only through compose.meeting.json; the gateway's room mu
 test("gate options: the lifecycle gate gets the linked lifecycle and strict creation, never internal create", () => {
   assert.deepEqual(MEETING_LIFECYCLE_GATE, { meetingTasks: true, meetingOnlyCreation: true });
   assert.equal(Object.hasOwn(MEETING_LIFECYCLE_GATE, "internalMeetingTaskCreate"), false);
-  assert.deepEqual(MEETING_DISPATCH_GATE, { meetingTasks: true, internalMeetingTaskCreate: true, meetingOnlyCreation: true });
   const roles = readFileSync(join(here, "roles.mjs"), "utf8");
-  assert.doesNotMatch(roles, /MEETING_DISPATCH_GATE|internalMeetingTaskCreate|createMeetingTask/, "the runtime builds no internal creation");
+  assert.doesNotMatch(roles, /internalMeetingTaskCreate|createMeetingTask/, "the runtime builds no internal creation itself");
+  const meeting = readFileSync(join(here, "meeting.mjs"), "utf8");
+  assert.doesNotMatch(meeting, /internalMeetingTaskCreate|createMeetingTask/, "only C4/C5's createPgMeetingDispatch builds it");
+});
+
+test("dispatch: exactly \"true\" together with meetings and triage; the flag alone refuses the start", () => {
+  assert.equal(meetingDispatchEnabled({}), false);
+  assert.equal(meetingDispatchEnabled({ AI_OFFICE_MEETING_DISPATCH: "TRUE", AI_OFFICE_MEETING: "true", AI_OFFICE_TASK_TRIAGE: "true" }), false);
+  assert.equal(meetingDispatchEnabled({ AI_OFFICE_MEETING_DISPATCH: "true", AI_OFFICE_MEETING: "true", AI_OFFICE_TASK_TRIAGE: "true" }), true);
+  for (const env of [{ AI_OFFICE_MEETING_DISPATCH: "true" }, { AI_OFFICE_MEETING_DISPATCH: "true", AI_OFFICE_MEETING: "true" },
+    { AI_OFFICE_MEETING_DISPATCH: "true", AI_OFFICE_TASK_TRIAGE: "true" }]) {
+    assert.throws(() => meetingDispatchEnabled(env), { code: "E_MEETING_DISPATCH_PREREQ" }, JSON.stringify(env));
+  }
+  const override = JSON.parse(readFileSync(join(here, "compose.meeting-dispatch.json"), "utf8"));
+  assert.deepEqual(override, { services: { core: { environment: { AI_OFFICE_MEETING_DISPATCH: "true" } },
+    "mcp-gateway": { environment: { AI_OFFICE_MEETING_DISPATCH: "true" } } } });
+  assert.doesNotMatch(readFileSync(join(here, "compose.json"), "utf8"), /AI_OFFICE_MEETING_DISPATCH/);
+});
+
+test("dispatch: N3's decide function must be confirmed READ ONLY; anything unclear refuses", async () => {
+  const queries = [];
+  const pool = fails => ({ connect: async () => ({ query: async text => {
+    queries.push(text);
+    if (fails) throw new Error("connection lost");
+    return { rows: [] };
+  }, release: () => {} }) });
+  assert.equal(await dispatchFunctionReady(pool(false)), false);
+  assert.equal(await dispatchFunctionReady(pool(true)), false);
+  assert.ok(queries.every(text => !/\b(INSERT|UPDATE|DELETE|CREATE|GRANT|ALTER|DROP)\b/i.test(text)));
 });

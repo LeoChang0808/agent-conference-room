@@ -1,0 +1,14 @@
+{
+  "services": {
+    "core": {
+      "environment": {
+        "AI_OFFICE_MEETING_DISPATCH": "true"
+      }
+    },
+    "mcp-gateway": {
+      "environment": {
+        "AI_OFFICE_MEETING_DISPATCH": "true"
+      }
+    }
+  }
+}

@@ -1,4 +1,4 @@
-// N7-A2 end to end on a local PostgreSQL (ROOM_PG_BIN, non-root), without Docker: the runtime's own core with
+// N7-A2/A3 end to end on a local PostgreSQL (ROOM_PG_BIN, non-root), without Docker: the runtime's own core with
 // AI_OFFICE_MEETING (and N3 triage) on, Dot's strict PostgreSQL meetings, and the gateway handler in process asking core
 // over the existing link socket. The reviewed meeting function and seat_core's EXECUTE are applied here by the
 // superuser fixture, standing in for the operator's separately reviewed migration and grant. Fictional owner requests
@@ -9,16 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { readMeetingThread } from "../../cloudflare-room/src/office-room-meeting-thread.mjs";
+import { dispatchPlanFor, dispatchTasksOf } from "../../cloudflare-room/src/office-room-meeting-dispatch.mjs";
 import { migrateMeetingRequests } from "../../cloudflare-room/src/office-room-meeting-thread-pg.mjs";
-import { createSeatCheckpoint } from "../../cloudflare-room/src/office-room-seat-authority.mjs";
-import { createSeatCredentialTaskGate } from "../../cloudflare-room/src/office-room-seat-credential.mjs";
-import { inRoomTransaction } from "../../cloudflare-room/src/office-room-task-request-triage.mjs";
+import { TRIAGE_SIGNATURES } from "../../cloudflare-room/src/office-room-task-request-triage.mjs";
 import { Pool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 import { CORE_ROLE, migrateRole } from "./db-roles.mjs";
 import { readConfig, readOwnerFile } from "./files.mjs";
-import { GATE_LIMITS, GATEWAY, layout } from "./layout.mjs";
-import { MEETING_DISPATCH_GATE } from "./meeting.mjs";
+import { GATEWAY, layout } from "./layout.mjs";
 import { createdFor } from "./probe.mjs";
 import { runOperator } from "./operator.mjs";
 import { buildGateway, runPostgres, startCore } from "./roles.mjs";
@@ -69,7 +66,7 @@ function gatewayFor(paths, options) {
   };
 }
 
-test("N7-A2: meetings on the real roles, over core's existing link socket, default off", async t => {
+test("N7-A2/A3: meetings and dispatch on the real roles, over core's existing link socket, default off", async t => {
   const bin = process.env.ROOM_PG_BIN;
   assert.ok(bin, "ROOM_PG_BIN must name a PostgreSQL bin directory");
   assert.notEqual(process.getuid(), 0, "PostgreSQL does not run as root");
@@ -122,7 +119,7 @@ test("N7-A2: meetings on the real roles, over core's existing link socket, defau
       request_key, title, description, status, created_at) VALUES ('test', $1, 'office-acct-n7', $2, $3, 'owner-local', $4, $5, '', 'pending', $6)`,
     [id, room.officeId, room.roomId, String(index).repeat(32), "Fictional request " + index, Date.now()]);
   }
-  const ON = { AI_OFFICE_MEETING: "true", AI_OFFICE_TASK_TRIAGE: "true" };
+  const ON = { AI_OFFICE_MEETING: "true", AI_OFFICE_TASK_TRIAGE: "true", AI_OFFICE_MEETING_DISPATCH: "true" };
   const bearer = seat => /^bearer (aot_[A-Za-z0-9_-]{43})$/m.exec(seat.out)[1];
   const bearers = {};
   for (const seat of SEATS) bearers[seat] = bearer(await operator("seat", "issue", seat, "2"));
@@ -132,10 +129,18 @@ test("N7-A2: meetings on the real roles, over core's existing link socket, defau
     assert.deepEqual(await migrateMeetingRequests({ pool: superuser }), { status: "created" });
     await assert.rejects(startCore({ paths, Pool, db, env: ON }), { code: "E_MEETING_UNAVAILABLE" }, "no EXECUTE for seat_core yet");
     await sql(`GRANT EXECUTE ON FUNCTION ${FN} TO seat_core`);
+    // Dispatch also needs N3's reviewed decide function and seat_core's existing EXECUTE on it (checked, never granted).
+    await sql(`REVOKE EXECUTE ON FUNCTION ${TRIAGE_SIGNATURES.decide} FROM seat_core`);
+    await assert.rejects(startCore({ paths, Pool, db, env: { ...ON, AI_OFFICE_TASK_TRIAGE: "false" } }), { code: "E_MEETING_DISPATCH_PREREQ" });
+    await assert.rejects(startCore({ paths, Pool, db, env: ON }), { code: "E_MEETING_DISPATCH_UNAVAILABLE" });
+    const alone = await startCore({ paths, Pool, db, env: { AI_OFFICE_MEETING: "true" } });
+    await alone.close(); // meetings without dispatch do not need the decide function
+    await sql(`GRANT EXECUTE ON FUNCTION ${TRIAGE_SIGNATURES.decide} TO seat_core`);
     core = await startCore({ paths, Pool, db, env: ON });
   });
 
-  const open = gatewayFor(paths, { triage: true, meeting: { environment: "test", officeId: room.officeId, roomId: room.roomId } });
+  const open = gatewayFor(paths, { triage: true, meeting: { environment: "test", officeId: room.officeId, roomId: room.roomId },
+    meetingDispatch: true });
   // One session per seat on this gateway (the gateway bounds sessions per credential).
   let dot, claude, grok;
 
@@ -162,22 +167,38 @@ test("N7-A2: meetings on the real roles, over core's existing link socket, defau
     assert.equal(await count("task:%"), tasks, "a decision creates no task");
     assert.equal(Number((await sql("SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions")).rows[0].n), 0);
     assert.equal((await dot.call("office_meeting_decide", PLAN(requestId))).replayed, true);
-    // Standing in for C4's dispatcher: Dot's internal creation, in one joined room transaction, with the dispatch options.
-    const created = await inRoomTransaction(superuser, room, async ({ openStore }) => {
-      const gate = createSeatCredentialTaskGate({ openStore, ...room, now: Date.now, limits: GATE_LIMITS.limits,
-        requestsPerMinute: GATE_LIMITS.requestsPerMinute, cursorTtlMs: GATE_LIMITS.cursorTtlMs, enabled: true, profile: "test-seat",
-        checkpoint: createSeatCheckpoint({ path: paths.checkpoint, ...room }), ...MEETING_DISPATCH_GATE });
-      const port = openStore({ ...room, enabled: true, meetingTaskRecords: true,
-        meetingRecordCheck: (value, scope, id) => readMeetingThread(value, scope, id) === value });
-      return port.transaction(tx => gate.createMeetingTask(bearers.dot, { requestId, ordinal: 1 }, tx));
-    });
-    assert.ok(created);
-    assert.equal(await count("task:%"), tasks + 1);
+  });
+
+  await t.test("Dot dispatches the decided plan over the same link: three tasks and N3's decision commit together, replay writes nothing", async () => {
+    const requestId = IDS[0];
+    assert.ok((await dot.tools()).includes("office_meeting_dispatch"));
+    assert.ok(!(await claude.tools()).includes("office_meeting_dispatch"), "Dot only");
+    const read = await dot.call("office_meeting_read", { requestId });
+    const tasks = dispatchTasksOf(dispatchPlanFor(requestId, read.decision));
+    const before = await count("task:%");
+    const changed = await dot.call("office_meeting_dispatch", { requestId, tasks: [{ ...tasks[0], title: "Not the decided title" }, ...tasks.slice(1)] });
+    assert.deepEqual([changed.isError, changed.code], [true, "E_PLAN_MISMATCH"]);
+    assert.equal(await count("task:%"), before, "a refused dispatch writes nothing");
+    const result = await dot.call("office_meeting_dispatch", { requestId, tasks });
+    assert.deepEqual(Object.keys(result).sort(), ["decidedAt", "replayed", "requestId", "status", "tasks"]);
+    assert.deepEqual(result.tasks.map(item => [item.taskId, item.assignee, item.verifier]),
+      [[`tr-${requestId}-1`, "claude", "grok"], [`tr-${requestId}-2`, "dot", "claude"], [`tr-${requestId}-3`, "dot", "grok"]]);
+    assert.equal(result.replayed, false);
+    assert.equal(await count("task:%"), before + 3);
+    const { rows } = await sql("SELECT decision, task_ids::text AS tasks FROM account_synthetic.account_task_request_decisions WHERE request_id = $1",
+      [requestId]);
+    assert.deepEqual(rows, [{ decision: "accepted", tasks: `{tr-${requestId}-1,tr-${requestId}-2,tr-${requestId}-3}` }]);
+    const again = await dot.call("office_meeting_dispatch", { requestId, tasks });
+    assert.deepEqual([again.replayed, again.tasks], [true, result.tasks]);
+    assert.equal(await count("task:%"), before + 3, "an exact replay writes nothing");
+    assert.doesNotMatch(JSON.stringify([result, again]), /"(authority|generation|epochs?|grantRef|digest)"/);
   });
 
   await t.test("the lifecycle gate behind the link reads a meeting-linked task while meetings are on; internal creation is not a tool", async () => {
     const task = await claude.call("office_task_read", { taskId: `tr-${IDS[0]}-1` });
     assert.deepEqual([task.isError, task.assignee], [undefined, "claude"], JSON.stringify(task));
+    const own = await dot.call("office_task_read", { taskId: `tr-${IDS[0]}-2` });
+    assert.equal(own.assignee, "dot", "Dot's own workstream is a task of Dot's");
     assert.ok(!(await dot.tools()).some(name => /create/i.test(name) && name !== "office_task_write"), "no creation tool");
     const ordinary = await dot.call("office_task_write", createdFor("task-ordinary-1", "claude"));
     assert.deepEqual([ordinary.isError, ordinary.code], [true, "E_MEETING_ONLY_CREATION"], "strict: no fresh ordinary task while meetings are on");
@@ -189,7 +210,8 @@ test("N7-A2: meetings on the real roles, over core's existing link socket, defau
     const accept = await dot.call("office_task_request_decide", { requestId: IDS[1], decision: "accept", tasks: [{ assignee: "claude",
       title: "Fictional bypass", acceptance: [{ id: "c1", check: "A fictional check", evidence: "A fictional evidence" }] }] });
     assert.deepEqual([accept.isError, accept.code], [true, "E_MEETING_REQUIRED"]);
-    assert.equal(Number((await sql("SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions")).rows[0].n), 0);
+    assert.equal(Number((await sql("SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions WHERE request_id = $1",
+      [IDS[1]])).rows[0].n), 0);
     const declined = await dot.call("office_task_request_decide", { requestId: IDS[1], decision: "decline", reason: "Fictional decline" });
     assert.equal(declined.status, "declined");
     const late = await dot.call("office_meeting_open", { requestId: IDS[1], agenda: "Too late" });
