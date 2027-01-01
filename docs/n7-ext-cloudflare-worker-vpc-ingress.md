@@ -1,6 +1,8 @@
-# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only)
+# N7-EXT-C: Cloudflare Worker + Workers VPC single-service ingress (design only, v2 corrected)
 
-Status: proposed, design only. Base `e790a36`. Nothing here was provisioned, installed, registered, deployed or
+Status: proposed, design only. v1 on `e790a36`; v2 (this text) on `abf39a1` corrects the provider facts from official
+documentation Leo pointed to, drops the containment claim until negative tests exist, adds Grok Bot's webhook routine as
+a separate wake route, and aligns limits with session A's relay (`n7-ext-a-https-edge-transport-e790a36.patch`). Nothing here was provisioned, installed, registered, deployed or
 tested live: no Cloudflare account was opened, no Worker, VPC Service, tunnel, token, route, DNS record, certificate or
 OAuth registration exists, and no money was spent. Zero secrets. This refines option A of
 `docs/n7-external-connector-ingress-adr.md`; the edge-side private HTTPS-to-Unix transport is session A's design, and
@@ -19,7 +21,7 @@ Worker "ai-office-ingress"  ── the only public surface; fixed route table, h
 VPC Service "ai-office-edge-ingress"  (type http, https_port only, verify_full, private CA, client certificate)
    │ Cloudflare network → dedicated remotely-managed tunnel (outbound from home, QUIC/7844)
    ▼
-cloudflared (home) ── only on tunnel-egress + one internal network shared with the adapter alone
+cloudflared (home) ── outbound limited to Cloudflare by tested egress controls (section 3.3; not proven yet)
    │ HTTPS, mTLS, internal name only, no host port
    ▼
 session A's private HTTPS adapter ──(Unix socket 0600)──► existing connector edge (gateway, OAuth front, default off, kill file)
@@ -78,21 +80,27 @@ whether a VPC Service can be restricted from targets other than its configured o
   Anything else: 404 (unknown path) or 405 (known path, other method) from the Worker itself, without a subrequest.
   A query string is refused except on `GET /authorize`, as the edge does. GET `/mcp` answers 405 at the Worker (the
   gateway refuses SSE GET today: `sse_unresolved`).
-- **Headers in:** forward only the gateway's `ALLOWED_HEADERS` (`authorization`, `content-type`, `content-length`,
-  `accept`, `accept-encoding`, `accept-language`, `user-agent`, `sec-fetch-mode`, `mcp-session-id`,
-  `mcp-protocol-version`). Drop every other header, including `cookie`, all `x-forwarded-*`, `forwarded`, `via`,
+- **Headers in:** forward only the headers session A's relay forwards (`content-type`, `content-length`, `accept`,
+  `authorization`, `mcp-session-id`, `mcp-protocol-version`; Host is set by the Worker's fixed URL), a subset of the
+  gateway's `ALLOWED_HEADERS`. Refuse `transfer-encoding` and a comma-joined (duplicated) `authorization`, `content-length`,
+  `mcp-session-id` or `mcp-protocol-version`. Drop every other header, including `cookie`, all `x-forwarded-*`, `forwarded`, `via`,
   `x-real-ip`, `true-client-ip` and every `cf-*` header the client sent. The Worker adds none of the forwarded headers:
   the adapter sets `x-forwarded-proto` itself after its own TLS (section 4), so no value from the internet can become it.
-- **Body:** refuse over 65,536 bytes (the gateway's `maxBodyBytes`) with 413, counting while streaming, not trusting
-  `content-length`. Request deadline for non-streaming calls: shorter than the edge's own (proposed 15 s).
-- **Headers out:** pass the edge's status and body unchanged; pass only `content-type`, `cache-control`,
-  `x-content-type-options`, `content-security-policy`, `location` (authorize redirect only), `www-authenticate`,
-  `mcp-session-id`, `retry-after`, `allow`; add `cache-control: no-store` if missing. No `server`, no timing detail.
+- **Body:** `content-length` required on POST and at most 16,384 bytes (the edge listener's own limit, as A's relay
+  uses; v1 said 64 KiB, the gateway's inner limit, which the edge would refuse first); the Worker reads the body itself
+  and refuses a body longer or shorter than declared. No body on GET/DELETE. Deadline 15 s per request.
+- **Response:** buffered and bounded at 262,144 bytes (as A's relay). The gateway answers JSON and refuses `GET /mcp`
+  streams today, so nothing is streamed through; an over-long answer is never cut and forwarded (section 3.1 errors).
+- **Headers out:** pass the edge's status and body unchanged; pass only the relay's list (`content-type`,
+  `cache-control`, `pragma`, `mcp-session-id`, `www-authenticate`, `allow`, `location`, `content-security-policy`,
+  `x-content-type-options`, `x-frame-options`, `referrer-policy`), `location` only on `/authorize`; add
+  `cache-control: no-store` if missing. No `server`, no timing detail.
   Never rewrite `location` or the authorize page: the edge already fixes redirects to the registered callback.
 - **Kill switch:** unless `INGRESS_ENABLED` is exactly `"true"`, every request gets 503 with no subrequest.
-- **Errors:** if `EDGE.fetch` throws (tunnel down, TLS failure) the answer is 502 with a fixed body; for a POST to
-  `/mcp` or `/token` that may already have reached home, the body says the outcome is unknown (ADR invariant), never
-  "failed", and the Worker never retries.
+- **Errors:** if `EDGE.fetch` throws, times out, answers a redirect other than the authorize one or an over-long body,
+  the answer is 502 with a fixed body. For a request that may change state (POST or DELETE `/mcp`, POST `/token`,
+  POST `/authorize`) the body says the outcome is unknown (ADR invariant), never "failed"; the Worker never retries and
+  never follows a redirect (`redirect: "manual"`).
 - **Rate shield (optional):** key = route + first 16 hex of SHA-256(Authorization) for `/mcp`, route alone for OAuth
   paths; coarse, per location. The hash input is never logged or stored; the edge's per-seat limits remain the real ones.
 - **Logging:** Workers observability off or limited to route, method, status, duration bucket and a random request ID.
@@ -100,8 +108,8 @@ whether a VPC Service can be restricted from targets other than its configured o
 - **Caching:** none. Cache API unused; responses `no-store`.
 - **Optional defense in depth, not authority:** source-range checks. Anthropic documents `160.79.104.0/21` [claude-auth];
   OpenAI publishes `chatgpt-connectors.json` and says ranges change and an allowlist is not authentication [openai-ip];
-  no range is documented for Grok Bot. A range check could only be per provider and would need automatic refresh; the
-  first Test does not use one.
+  Grok Bot publishes static egress IPs [grok-bot-mcp]. A range check could only be per provider and would need automatic
+  refresh; the first Test does not use one.
 
 ### 3.2 VPC Service `ai-office-edge-ingress`
 
@@ -115,28 +123,36 @@ whether a VPC Service can be restricted from targets other than its configured o
 
 - A new, dedicated, remotely-managed tunnel used for nothing else (no Zero Trust app, no public hostname, no ingress
   rule, no private network/CIDR route, no WARP routing). cloudflared pinned by digest, 2025.7.0 or later, QUIC.
-- Containment comes from the Docker layout, not from Cloudflare settings: cloudflared joins only `tunnel-egress`
-  (its outbound network) and one new `internal: true` network shared with the adapter and nothing else. It does not
-  mount the edge socket any more (the adapter does), and it is not on `core`, `db` or the host network. So even a VPC
-  Service pointed somewhere else by mistake can only reach the adapter.
+- **Containment is not claimed.** v1 said the Docker layout contains cloudflared. It does not prove that: a Docker
+  egress bridge normally routes to the home LAN and to the host, so a VPC Service pointed elsewhere (by mistake or by a
+  compromised Cloudflare account) could reach whatever that bridge reaches. Before any live step, one of these is
+  required and independently tested:
+  1. **Target-only outbound controls** on the tunnel's network: allow only Cloudflare's tunnel endpoints (UDP/TCP 7844
+     and the documented hostnames) and the relay; deny RFC 1918, link-local, the host's addresses and everything else,
+     enforced outside the container (host firewall or a dedicated egress proxy), or
+  2. **A dedicated narrow relay**: cloudflared runs where the only reachable destination is A's relay (for example in
+     the relay's own network namespace, as A proposes: `network_mode: service:<tunnel>` with the relay on loopback).
+  Either way: no host port, no WARP routing, no private network or CIDR route, no VPC Network binding. Negative tests
+  (from inside the tunnel container: LAN address, host address, core, db, a public non-Cloudflare address, all refused)
+  come before any claim that the tunnel can reach only the relay.
 - Tunnel token in an owner-only file, never in an environment variable, compose file, image, log or repository.
 
 ## 4. Interface expected from session A's transport (the boundary)
 
 The ingress needs exactly this from the adapter; anything beyond it is A's design.
 
-1. **Listener:** TCP on the internal network only (no `ports:`, no `expose` to the host, not on `core`/`db`), fixed name
-   and port (for example `edge-ingress.ai-office.internal:8443`).
+1. **Listener:** reachable only by the tunnel: A proposes loopback in the tunnel's network namespace or a 0600 Unix
+   socket for cloudflared; whether a VPC Service can target loopback there is a feasibility question (A's section 6).
+   No `ports:`, no `expose` to the host, not on `core`/`db`.
 2. **TLS:** server certificate from a private CA; **mutual TLS required**, accepting only the tunnel's client
    certificate; TLS 1.2+; no plaintext listener.
-3. **Host and name:** either (preferred) the server certificate carries the public hostname as SAN so `verify_full`
-   passes with the Worker's fetch URL `https://<public host>/...`, and Host reaches the edge unchanged; or (fallback)
-   the Worker fetches `https://edge-ingress.ai-office.internal/...` and the adapter replaces Host with its configured
-   public host. Open question for A; the preferred option keeps a single value of Host end to end.
+3. **Host and name:** the server certificate carries the public hostname as SAN so `verify_full` passes with the
+   Worker's fetch URL `https://<public host>/...`, and Host reaches the edge unchanged (agreed with A: Host is never
+   rewritten, 421 otherwise).
 4. **Forwarded proto:** strips any inbound `x-forwarded-*`/`forwarded` and sets `x-forwarded-proto: https` itself only
    after a completed mTLS handshake (the edge requires it).
-5. **Routes and limits:** accepts only the section 3.1 route table and header allowlist, body 64 KiB, bounded
-   concurrency and deadline; everything else refused before the edge socket is opened.
+5. **Routes and limits:** accepts only the section 3.1 route table and header allowlist, body 16 KiB, response 256 KiB,
+   bounded concurrency and deadline; everything else refused before the edge socket is opened.
 6. **Pass-through:** forwards to `/run/connector-edge/edge.sock` and returns status, headers and body unchanged,
    streamed; no buffering beyond the body limit; no retry.
 7. **Fail closed:** default off, honors the edge's control directory (`run`/`kill`), answers a fixed 503 when the edge
@@ -168,33 +184,59 @@ Worker and VPC Service never turn a Cloudflare-level fact (source IP, a header, 
   Dot client ID and its exact callback on `chatgpt.com`/`openai.com` stay as configured (package L); the callback URL
   ChatGPT uses is not stated on that page and must be read from the connector setup screen at registration time.
 - **Claude Duet:** hosted Claude apps call back to `https://claude.ai/api/mcp/auth_callback` and require S256 PKCE and
-  RFC 9728 metadata whose `resource` equals the MCP URL [claude-auth]; the edge already serves both. Claude documents DCR
-  and CIMD as the default ways to get a client; whether a user-added custom connector can use the edge's pre-registered
-  client ID (no DCR) is **unconfirmed** and is the first thing to check. A static-header option exists but is a limited
-  beta [claude-auth].
-- **Grok Bot:** a remote server is added by URL with an API key sent as a header, or through OAuth with a connect card
-  [composio-grok]; the server must be publicly reachable [grok-connectors]. This matches the edge's stage 1 (static
-  bearer for the Grok seat). OAuth details for Grok are **unknown**.
+  RFC 9728 metadata whose `resource` equals the MCP URL [claude-auth]; the edge already serves both. **Corrected:** for a
+  custom connector added by URL, Claude documents three ways to identify itself, one being "an OAuth client ID the
+  customer registered with you and enters in the dialog", with the secret optional ("Require a client secret only for
+  confidential clients") [claude-auth, "Custom connectors"]. That matches the edge's pre-registered public client
+  (`token_endpoint_auth_methods_supported: ["none"]`). Whether Claude Duet exposes that dialog for this account is
+  **unverified**. Static request headers (`static_headers`) are a beta; Leo reports the current docs list them for Pro
+  (the copy fetched here, stored 2026-10-27, says "a limited set of organizations"). The docs say to treat such a key
+  "as the organization's credential, not a person's", so a shared static token must never stand for a seat's identity
+  here; Claude stays on OAuth with its own seat.
+- **Grok Bot (corrected from official docs):** Streamable HTTP (default for remote servers, legacy SSE fallback);
+  OAuth 2.1 + PKCE + refresh tokens with pre-registered clients (client ID / secret) or DCR, CIMD, and static bearer
+  tokens or custom headers; requests come from published static egress IPs; MCP Events / `resources/subscribe` are "not
+  yet supported" [grok-bot-mcp]. So Grok can use either the edge's stage 1 static bearer for the Grok seat (one seat,
+  one bearer, not shared) or a pre-registered OAuth client like Dot's; the Grok callback URL is **not stated** and must
+  be read at registration. The third-party article (v1's [composio-grok]) is no longer relied on.
 - The Worker must not cache `/.well-known/*`, must not follow or rewrite redirects, and must keep the authorize page's
   CSP (`frame-ancestors 'none'`, `form-action` limited to the registered callback's origin).
 
-## 7. Provider capability and idle-wake matrix
+## 7. Provider capability and idle-wake matrix (v2, official sources)
 
 "Wake" means: with nobody in the provider's chat, a new committed AI Office event makes that seat start work. The ADR
-rule holds: do not assume any provider supports it.
+rule holds: do not assume it; each route below is a separate gate after Leo's approval.
 
 | | Dot (ChatGPT) | Claude Duet | Grok Bot |
 |---|---|---|---|
-| Reaches a public remote MCP server from its cloud | Yes (developer mode; SSE and streaming HTTP) [openai-dev] | Yes (custom connectors) [claude-custom] | Yes, by URL; must be public [grok-connectors], [composio-grok] |
-| Auth that fits the edge today | OAuth with the edge's pre-registered client (static credentials) | OAuth via `claude.ai` callback; pre-registered client use **unconfirmed** | Static bearer header (stage 1) |
-| Published egress ranges | Yes, changes over time [openai-ip] | Yes, `160.79.104.0/21` [claude-auth] | **Unknown** |
-| Server-to-provider push | MCP Events: ChatGPT subscribes with a callback URL and secret, server POSTs Standard Webhooks; based on a draft spec [openai-events] | **None documented** for a connector to start a conversation; MCP notifications only inside an open session | **None documented** |
-| Idle wake | **Unconfirmed.** Docs say ChatGPT "processes the event asynchronously" and follows the user's instructions; that a run starts with nobody present is an inference | **Not supported as far as documented.** A scheduled task that polls would be polling, not wake | **Unknown** |
-| What wake would add to this ingress | Nothing inbound: `events/subscribe` already arrives on `/mcp`. Delivery is **outbound** from home to an OpenAI callback (egress, not ingress), a separate gate | n/a | n/a |
+| Reaches a public remote MCP server from its cloud | Yes (developer mode; SSE and streaming HTTP) [openai-dev] | Yes (custom connector by URL) [claude-auth] | Yes (Streamable HTTP, legacy SSE) [grok-bot-mcp] |
+| Auth that fits the edge today | OAuth with the edge's pre-registered client (static credentials) [openai-dev] | OAuth with a customer-registered public client ID entered in the dialog [claude-auth]; Duet availability **unverified** | Static bearer (stage 1) or pre-registered OAuth + PKCE [grok-bot-mcp] |
+| Published egress ranges | Yes, changes over time [openai-ip] | Yes, `160.79.104.0/21` [claude-auth] | Yes, published static egress IPs (the docs point to `https://cursor.com/docs/ips.json`) [grok-bot-mcp] |
+| Push from the server | MCP Events: ChatGPT subscribes with a callback URL and secret, the server POSTs Standard Webhooks; available in eligible chats "with dots", processed asynchronously in the subscribed chat; draft spec [openai-events] | **None documented.** Cloud routines / check-ins are scheduled or interval based; no documented direct external webhook (per Claude Duet help, as Leo reports; not fetched here). Claude Code cloud automation is a different product and is not Duet | MCP Events **not yet supported** [grok-bot-mcp]. **Separate route:** a native **Webhook routine trigger**: POST to the routine's URL with `Authorization: Bearer <key>` and an optional JSON body; `200` means a run started (or the routine's filter did not match), not that it finished; 200 runs/hour per routine, 300/hour overall, over-limit runs are not retried; bearer key only, no HMAC signing [grok-bot-triggers] |
+| Idle wake status | **Unverified**: documented for eligible dots; workspace/account eligibility and an actual run with nobody present not yet seen | **Not available** as documented (only scheduled polling, which is not wake) | **Viable but unverified** through the webhook routine; not through MCP |
+| What it needs beyond this ingress | Outbound delivery from home to OpenAI's callback (egress; C7's events transport), own review | n/a | Outbound POST from home to Grok's routine URL with a routine key (egress), own review |
 
-So the ingress is enough for seats that are in a conversation to call AI Office. It does not give idle wake to any seat.
-Dot's event delivery needs an outbound HTTPS path from home (the events runtime's callback transport) with its own
-review; it does not go through this Worker.
+### 7.1 Grok Bot webhook wake route (design only; nothing created)
+
+No routine is created, no key obtained and no webhook called by this design. If Leo approves, one bounded route:
+
+- **Trigger:** one committed AI Office event addressed to the Grok seat (for example a task assigned to Grok), read from
+  core's committed outbox, never from a request.
+- **Call:** one outbound HTTPS POST from home to the routine URL Leo supplies, `Authorization: Bearer` with the routine
+  key from an owner-only file; JSON body with only an event ID, the event type and the task ID (no task text, no
+  bearer, no room secret). The routine's instruction tells Grok to call AI Office over the connector (this ingress) to
+  read the task; the webhook carries no authority.
+- **Dedup:** one delivery record per event ID in core (or the events runtime's existing delivery ledger); a resend uses the
+  same event ID and Grok's run must treat a repeated event ID as already handled by reading task state from AI Office.
+- **ACK:** `200` is only "run started". Completion is known only from AI Office itself (Grok's committed write). Any
+  other status or timeout is recorded as not started or unknown, with bounded retries and backoff, never a new event ID.
+- **Quota gate:** a local cap well under Grok's limits (for example a few runs per hour, one in flight), a daily ceiling,
+  and a kill switch; over the cap, events wait and are not dropped.
+- **Privacy and key custody:** the key is a secret of Leo's routine; rotation/revocation is not documented, so revoking
+  means deleting or changing the routine on Grok's side. Egress is a new outbound path from home and needs the same
+  target-only controls as section 3.3.
+- **Test:** offline first (fake routine endpoint: 200, 4xx, 429-like limit text, timeout, duplicate), then one live
+  run with one Test event only after approval.
 
 ## 8. Threat review
 
@@ -202,7 +244,7 @@ review; it does not go through this Worker.
 |---|---|---|
 | Internet noise and abuse on a public hostname | Worker answers unknown paths/methods itself; body cap; optional coarse rate key; edge and core rate limits | Free-plan daily cap (100k) can be exhausted by anyone: the ingress then stops (availability). Accept for Test; a paid plan is a cost gate |
 | Worker used as an open proxy / SSRF | Single VPC Service binding; fetch host and port do not route [vpc-services]; fixed path table | Misconfiguration of the VPC Service target by an Admin |
-| Over-broad tunnel reach (VPC Network, CIDR routes, wrong target) | No VPC Network binding; no private routes; cloudflared only on egress + adapter network | Cloudflare account compromise could add routes, but the tunnel host reaches only the adapter |
+| Over-broad tunnel reach (VPC Network, CIDR routes, wrong target) | No VPC Network binding; no private routes or WARP; target-only outbound controls or a dedicated narrow relay (section 3.3) | **Open until negative tests pass**: a Docker bridge alone can reach the LAN and host |
 | Header spoofing (forwarded proto, client IP, Host) | Worker drops all forwarded/cf headers; adapter sets proto only after mTLS; Host fixed by the Worker's URL | None known |
 | Origin impersonation or a second caller on the internal network | `verify_full` with private CA; mTLS client cert; internal network has only cloudflared and the adapter | Private CA key custody is an operator task |
 | Token theft from logs, caches or storage | No logging of headers/bodies/queries; no cache; no storage bindings; tokens never in URLs | Tokens visible to Cloudflare in memory (accepted, section 5) |
@@ -212,7 +254,8 @@ review; it does not go through this Worker.
 | Beta API change | Feasibility re-check at each gate; tests pin path, header and stream behavior | Cloudflare may change behavior before GA |
 | Hostname takeover / wrong issuer | One approved host; issuer equals it; no wildcard | Losing a custom domain; workers.dev name tied to the account |
 | Cost overrun | Free plan only for Test; no Logpush, no paid add-ons; daily cap is a hard stop | Post-beta pricing unknown |
-| Home exposure | No host port, no public hostname on the tunnel, edge has no network, core/PG unreachable from the tunnel host | None known |
+| Home exposure | No host port, no public hostname on the tunnel, edge has no network | Reachability of core/PG/LAN from the tunnel host is unproven until section 3.3's negative tests |
+| Wake webhooks as a new egress (Grok routine, OpenAI events) | Separate gates; fixed destination from config; minimal body; local quota and kill switch | Routine key custody; no documented key rotation |
 | Outbound event callbacks as SSRF | Out of this ingress; separate review of the events transport (HTTPS only, no private targets, no redirects, as OpenAI requires) | Not designed here |
 
 ## 9. Tests
@@ -276,8 +319,11 @@ registration each one needs (above all whether Claude accepts a pre-registered c
 6. **Public exposure**: turning on the Worker route (`INGRESS_ENABLED`) makes a public endpoint.
 7. **OAuth client registration / connector setup** per provider, one at a time, with Test-only short-lived seats.
 8. **Spend**: staying on Free; any paid plan, add-on or overage needs Leo's yes and a ceiling.
-9. **Outbound event delivery** for Dot's MCP Events (egress from home), separate review, only if idle wake is pursued.
-10. **Production**: not part of this design; separate acceptance after Test.
+9. **Outbound wake paths**, each separate: Dot's MCP Events delivery (C7 events transport) and Grok's webhook routine
+   (routine creation and key by Leo, one bounded Test event), only if idle wake is pursued.
+10. **Tunnel containment evidence**: target-only egress controls or narrow relay, with negative tests, before any live
+    tunnel traffic.
+11. **Production**: not part of this design; separate acceptance after Test.
 
 ## Sources (public documentation; retrieval dates are the fetch tool's stored copies)
 
@@ -294,4 +340,7 @@ registration each one needs (above all whether Claude accepts a pre-registered c
 - [openai-events] ChatGPT MCP Events, https://developers.openai.com/plugins/build/mcp-events.md (2026-12-31)
 - [openai-ip] OpenAI IP egress ranges, https://developers.openai.com/api/docs/guides/ip-addresses.md (2026-12-16)
 - [grok-connectors] Grok connectors, https://docs.grok.com/grok/connectors.md (2026-12-31)
-- [composio-grok] Composio, How to add MCP servers to Grok Bot (third-party article, not xAI documentation), https://composio.dev/content/how-to-add-mcp-servers-to-grok-bot (2026-12-31)
+- [grok-bot-mcp] Grok Bot MCP, https://docs.grok.com/grok-bot/mcp (retrieved 2027-01-01)
+- [grok-bot-triggers] Grok Bot routine triggers, https://docs.grok.com/grok-bot/routine-triggers (2026-12-31)
+- Claude Duet help on routines and check-ins: cited from Leo's message, not fetched in this session.
+- v1 cited a third-party Composio article about Grok Bot; it is superseded by the official pages above and not relied on.
