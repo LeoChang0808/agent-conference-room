@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { OfficeAuthError } from "../src/office-auth-fixture.mjs";
-import { createRoomMeetingThreads, MEETING_LIMITS, MeetingError, readMeetingThread } from "../src/office-room-meeting-thread.mjs";
+import { createRoomMeetingThreads, MEETING_LIMITS, MeetingError, readCurrentMeetingDecisionForDispatch, readMeetingThread } from "../src/office-room-meeting-thread.mjs";
 import { driver } from "./contracts/mcp-events-integration-world.mjs";
 import { ROOM as AUTHORITY_ROOM, setup } from "./contracts/room-seat-authority-cases.mjs";
 
@@ -262,4 +262,75 @@ test("strict core defaults to current non-secret authority and refuses missing p
   const history = await w.threads.contribute("b-grok", { requestId: REQUEST, phase: "proposal", content: proposal("grok") });
   assert.deepEqual([history.replayed, history.authorityStatus], [true, "stale"]);
   assert.equal((await w.threads.read("b-dot", { requestId: REQUEST })).decision, null);
+});
+
+test("v2 allows several independently verified Dot coordination/delegated workstreams, not a fourth seat", async () => {
+  const snapshot = { generation: 4, epochs: { dot: 1, claude: 1, grok: 1 } };
+  const w = world({ authorityRequired: true, authority: async () => structuredClone(snapshot) });
+  await w.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" });
+  await discuss(w);
+  const workstreams = [ws("lead", "claude", "grok"), ws("plan", "dot", "claude"), ws("coordinate", "dot", "grok"),
+    ws("implementation-a", "dot", "grok", { delegate: "codex" }), ws("implementation-b", "dot", "claude", { delegate: "codex" }),
+    ws("review", "grok", "dot")];
+  for (const invalidWorkstreams of [
+    [ws("self", "dot", "dot"), workstreams[0]],
+    [ws("self-codex", "dot", "dot", { delegate: "codex" }), workstreams[0]],
+    [ws("lead-codex", "grok", "claude", { delegate: "codex" })],
+    [ws("only-dot", "dot", "grok")],
+  ]) assert.equal(await code(w.threads.decide("b-dot", { ...DECISION, workstreams: invalidWorkstreams })), "E_PLAN");
+  for (const invalidWorkstreams of [
+    [...workstreams, ws("too-many", "dot", "grok")],
+    [workstreams[0], ws("not-a-seat", "codex", "claude")],
+    [workstreams[0], ws("not-a-verifier", "dot", "codex")],
+    [workstreams[0], ws("unknown-delegate", "dot", "grok", { delegate: "other" })],
+    [workstreams[0], ws("lead", "dot", "grok")],
+  ]) assert.equal(await code(w.threads.decide("b-dot", { ...DECISION, workstreams: invalidWorkstreams })), "E_INVALID_REQUEST");
+  const decision = { ...DECISION, workstreams };
+  assert.deepEqual((await w.threads.decide("b-dot", decision)).decision.workstreams, workstreams);
+  assert.equal((await w.threads.decide("b-dot", decision)).replayed, true);
+  const stored = w.data().get("meeting-thread:" + REQUEST);
+  assert.equal(readMeetingThread(stored, ROOM, REQUEST), stored);
+  const falseV1 = structuredClone(stored);
+  falseV1.schema = "ai-office.meeting-thread.v1";
+  delete falseV1.authority;
+  assert.throws(() => readMeetingThread(falseV1, ROOM, REQUEST), { code: "E_UNEXPECTED_STATE" },
+    "historical v1 does not retroactively acquire new plan rules");
+});
+
+test("internal dispatch proof is request- and room-bound, Dot-only, decided v2, fresh/rechecked, and reads only", async () => {
+  let snapshot = { generation: 4, epochs: { dot: 1, claude: 1, grok: 1 } };
+  const w = world({ authorityRequired: true, authority: async () => structuredClone(snapshot) });
+  const storedKey = "meeting-thread:" + REQUEST;
+  const tx = { get: async key => structuredClone(w.data().get(key)),
+    inspect: async bearer => ({ seat: w.seats[bearer]?.seat, scopes: w.seats[bearer]?.scopes }),
+    authority: async () => structuredClone(snapshot) };
+  const call = options => readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId: REQUEST, bearer: "b-dot", tx, ...options });
+  assert.equal(await code(call()), "E_UNKNOWN_MEETING");
+  await w.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" });
+  assert.equal(await code(call()), "E_WRONG_PHASE");
+  assert.equal(await code(call({ bearer: "b-claude" })), "E_FORBIDDEN");
+  await discuss(w);
+  await w.threads.decide("b-dot", DECISION);
+  const before = structuredClone(w.data().get(storedKey));
+  const result = await call();
+  assert.deepEqual(Object.keys(result), ["requestId", "version", "decision"]);
+  assert.equal(Object.hasOwn(result, "authority"), false);
+  assert.equal(result.requestId, REQUEST);
+  assert.deepEqual(result.decision.workstreams, DECISION.workstreams);
+  assert.deepEqual(await call({ expected: result }), result);
+  assert.equal(await code(call({ expected: { ...result, version: result.version + 1 } })), "E_DECISION_CONFLICT");
+  assert.equal(await code(call({ requestId: OTHER })), "E_UNKNOWN_MEETING");
+  assert.equal(await code(call({ scope: { ...ROOM, roomId: "room-test-other" } })), "E_UNEXPECTED_STATE");
+  const wrongId = { ...before, requestId: OTHER };
+  assert.equal(await code(call({ tx: { ...tx, get: async () => wrongId } })), "E_UNEXPECTED_STATE");
+  snapshot = { generation: 5, epochs: { dot: 1, claude: 1, grok: 2 } };
+  assert.equal(await code(call({ expected: result })), "E_MEETING_AUTHORITY_STALE");
+  assert.deepEqual(w.data().get(storedKey), before, "proof never writes");
+  const v1 = world();
+  await v1.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" });
+  await discuss(v1);
+  await v1.threads.decide("b-dot", DECISION);
+  const historical = v1.data().get(storedKey);
+  assert.equal(readMeetingThread(historical, ROOM, REQUEST), historical);
+  assert.equal(await code(call({ tx: { ...tx, get: async () => historical } })), "E_MEETING_AUTHORITY_UNBOUND");
 });

@@ -11,7 +11,9 @@ import { bindTestSeatRoom, migrateTestSeatBoard } from "../src/office-account-te
 import { createSeatCheckpoint } from "../src/office-room-seat-authority.mjs";
 import { createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
 import { createPgRoomStoragePort } from "../src/office-room-storage-pg.mjs";
-import { createTaskRequestTriage, migrateTaskRequestTriage } from "../src/office-room-task-request-triage.mjs";
+import { createSeatCredentialTaskGate } from "../src/office-room-seat-credential.mjs";
+import { readCurrentMeetingDecisionForDispatch, readMeetingThread } from "../src/office-room-meeting-thread.mjs";
+import { createTaskRequestTriage, inRoomTransaction, migrateTaskRequestTriage } from "../src/office-room-task-request-triage.mjs";
 import { createPgRoomMeetingThreads, checkMeetingRequestFunction, migrateMeetingRequests } from "../src/office-room-meeting-thread-pg.mjs";
 
 const B = Object.freeze({ environment: "test", officeId: "office-test-b", roomId: "room-test-b" });
@@ -84,6 +86,17 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
   const gateOf = room => ({ limits: LIMITS, requestsPerMinute: 60, cursorTtlMs: 900000,
     checkpoint: createSeatCheckpoint({ path: join(dir, room.roomId + ".checkpoint"), ...room }) });
   const optionsFor = (room, supplied = {}) => ({ pool, ...room, now, gate: gateOf(room), enabled: true, ...supplied });
+  // Internal helper uses the very same N3 joined room lock and scoped codec,
+  // but this test writes no tasks, N3 decisions, grants nor provider effects.
+  const dispatchTx = (room, work, clock = now) => inRoomTransaction(pool, room, async ({ openStore }) => {
+    const gate = createSeatCredentialTaskGate({ openStore, ...room, now: clock, enabled: true, profile: "test-seat",
+      ...gateOf(room), internalMeetingAuthority: true });
+    const port = openStore({ ...room, enabled: true, meetingRecordCheck: (value, partition, requestId) =>
+      readMeetingThread(value, partition, requestId) === value });
+    return port.transaction(tx => work({ get: tx.get, inspect: gate.inspect, authority: gate.meetingAuthority }));
+  });
+  const proof = (room, bearer, requestId, expected) => dispatchTx(room, tx =>
+    readCurrentMeetingDecisionForDispatch({ scope: room, bearer, requestId, expected, tx }));
   const threads = createPgRoomMeetingThreads(optionsFor(ROOM));
   const other = createPgRoomMeetingThreads(optionsFor(B));
   const taskRequest = (room, office) => createPgTaskRequestService({ pool, ...room, accountOfficeId: office, enabled: true });
@@ -146,6 +159,44 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     // Each PG row is partition-stamped; nothing accessible through another room or a wrong bearer.
     assert.equal(await code(other.read(b.bearer.grok, { requestId })), "E_UNKNOWN_MEETING");
     assert.equal(await code(threads.read(b.bearer.grok, { requestId })), "E_UNAUTHENTICATED");
+  });
+
+  await t.test("Dot owns several independently verified v2 workstreams; internal joined proof is fresh and readonly", async () => {
+    const id = await ask();
+    await open(id);
+    assert.equal(await code(proof(ROOM, a.bearer.dot, id)), "E_WRONG_PHASE");
+    assert.equal(await code(proof(ROOM, a.bearer.claude, id)), "E_FORBIDDEN");
+    assert.equal(await code(proof(B, b.bearer.dot, id)), "E_UNKNOWN_MEETING");
+    assert.equal(await code(proof(ROOM, b.bearer.dot, id)), "E_UNAUTHENTICATED");
+    const before = [await count("task:"), await count("event:")];
+    for (const phase of PHASES) for (const seat of SEATS) {
+      await threads.contribute(a.bearer[seat], { requestId: id, phase, content: CONTENT[phase](seat) });
+    }
+    const baseline = plan(id);
+    const additional = [
+      { id: "coordinate", owner: "dot", verifier: "grok", title: "Plan and coordinate", acceptance: [{ id: "plan", check: "Plan written", evidence: "A note" }] },
+      { id: "second-code", owner: "dot", verifier: "claude", title: "Second independent implementation", delegate: "codex",
+        acceptance: [{ id: "run", check: "Runs", evidence: "Tests" }] },
+    ];
+    const expanded = { ...baseline, workstreams: [...baseline.workstreams, ...additional] };
+    assert.equal(await code(threads.decide(a.bearer.dot, { ...expanded, workstreams: [
+      ...baseline.workstreams, { ...additional[0], verifier: "dot" },
+    ] })), "E_PLAN");
+    assert.deepEqual((await threads.decide(a.bearer.dot, expanded)).decision.workstreams, expanded.workstreams);
+    const countDecisions = async () => Number((await query(pool, "SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions")).rows[0].n);
+    const decisionsBefore = await countDecisions();
+    await dispatchTx(ROOM, async tx => {
+      const first = await readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId: id, bearer: a.bearer.dot, tx });
+      assert.deepEqual(Object.keys(first), ["requestId", "version", "decision"]);
+      assert.deepEqual(first.decision.workstreams, expanded.workstreams);
+      assert.equal(Object.hasOwn(first.decision.workstreams.find(w => w.id === "coordinate"), "delegate"), false);
+      const final = await readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId: id, bearer: a.bearer.dot, tx, expected: first });
+      assert.deepEqual(final, first);
+    });
+    const first = await proof(ROOM, a.bearer.dot, id);
+    assert.equal(await code(proof(ROOM, a.bearer.dot, id, { ...first, version: first.version + 1 })), "E_DECISION_CONFLICT");
+    assert.deepEqual([await count("task:"), await count("event:")], before, "helper writes no tasks/events");
+    assert.equal(await countDecisions(), decisionsBefore, "helper writes no N3 decision");
   });
 
   await t.test("expiry after the first auth and before final commit rolls back both records", async () => {
@@ -257,6 +308,7 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     const pendingBefore = await recordB(pending);
     await b.operator.revoke({ seat: "claude" });
     assert.equal(await code(other.decide(b.bearer.dot, plan(pending))), "E_MEETING_AUTHORITY_STALE");
+    assert.equal(await code(proof(B, b.bearer.dot, valid)), "E_MEETING_AUTHORITY_STALE", "historical decision replay is not dispatch authority");
     const historical = await other.decide(b.bearer.dot, plan(valid));
     assert.deepEqual([historical.replayed, historical.authorityStatus], [true, "stale"]);
     assert.equal(await recordB(valid), before);
@@ -285,6 +337,20 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     assert.equal(await recordB(id), discussed);
   });
 
+  await t.test("same joined dispatch transaction must recheck other-seat expiry after initial proof", async () => {
+    const id = await askB(); await openB(id); await finishB(id);
+    await other.decide(b.bearer.dot, plan(id));
+    const before = await recordB(id);
+    let offset = 0;
+    await assert.rejects(dispatchTx(B, async tx => {
+      const initial = await readCurrentMeetingDecisionForDispatch({ scope: B, requestId: id, bearer: b.bearer.dot, tx });
+      // Another active seat has a 1h TTL from the earlier fixture. Dot remains valid.
+      offset = 7200000;
+      await readCurrentMeetingDecisionForDispatch({ scope: B, requestId: id, bearer: b.bearer.dot, tx, expected: initial });
+    }, () => now() + offset), { code: "E_MEETING_AUTHORITY_STALE" });
+    assert.equal(await recordB(id), before);
+  });
+
   await t.test("legacy v1 records are unbound historical only, including exact immutable decision replay", async () => {
     const oldPending = await askB(); await openB(oldPending); await finishB(oldPending);
     const oldDecision = await askB(); await openB(oldDecision); await finishB(oldDecision);
@@ -298,6 +364,7 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
       const old = await recordB(id);
       const view = await other.read(b.bearer.dot, { requestId: id });
       assert.equal(view.authorityStatus, "unbound");
+      assert.equal(await code(proof(B, b.bearer.dot, id)), "E_MEETING_AUTHORITY_UNBOUND");
       assert.equal(Object.hasOwn(view, "authority"), false);
       assert.equal((await openB(id)).authorityStatus, "unbound");
       if (id === oldPending) assert.equal(await code(other.decide(b.bearer.dot, plan(id))), "E_MEETING_AUTHORITY_UNBOUND");

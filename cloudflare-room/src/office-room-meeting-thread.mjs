@@ -5,8 +5,9 @@
 // with the legacy meeting's phases (core.mjs): proposal -> review -> revision, each seat exactly once per phase, the
 // phase advancing only when all three have submitted, and no seat seeing any current-round answer. Dot chairs: Dot
 // opens the thread and takes the decision, which must cite contributions of all three seats. A decided plan gives each
-// workstream an owner and an independent verifier; Dot may hold at most one workstream, always delegated to Codex
-// (implementation under Dot, not a fourth seat) and verified by Claude or Grok, never by Dot.
+// workstream an owner and an independent verifier. In v2 Dot may own multiple coordination or explicit Codex
+// workstreams (implementation under Dot, not a fourth seat), each independently verified by Claude or Grok.
+// Historical v1 retains its original limit of one Dot workstream, delegated to Codex.
 //
 // Storage-neutral: everything runs in one call of runInRoom(work), which must give work({ get, put, inspect,
 // requestOpen }) inside one room-locked transaction that rolls back when work throws. inspect(bearer) is the P1
@@ -96,11 +97,16 @@ function planFor(input, thread, limits) {
   });
   if (new Set(workstreams.map(item => item.id)).size !== workstreams.length) invalid();
   const dots = workstreams.filter(item => item.owner === "dot");
-  // Dot chairs and may hand implementation to Codex, but is not an unrestricted assignee. No workstream is verified by
-  // its owner, so Dot's (Codex's) workstream is always verified by Claude or Grok, never by Dot.
-  if (!workstreams.some(item => LEADS.includes(item.owner)) || dots.length > 1 ||
-    workstreams.some(item => item.verifier === item.owner) ||
-    workstreams.some(item => (item.owner === "dot") !== (item.delegate === "codex"))) fail("E_PLAN", 400);
+  // Keep the original v1 historical codec exact; only authority-bound v2 meetings
+  // allow multiple Dot-owned workstreams and nondelegated planning/coordination.
+  // Codex is never a seat/owner/verifier, only an explicit implementation delegate
+  // under Dot. Every workstream must still be independently verified.
+  const v2 = thread.schema === AUTHORITY_SCHEMA;
+  const delegationInvalid = v2
+    ? workstreams.some(item => item.owner !== "dot" && item.delegate === "codex")
+    : dots.length > 1 || workstreams.some(item => (item.owner === "dot") !== (item.delegate === "codex"));
+  if (!workstreams.some(item => LEADS.includes(item.owner)) ||
+    workstreams.some(item => item.verifier === item.owner) || delegationInvalid) fail("E_PLAN", 400);
   return { summary: input.summary, evidence: input.evidence.map(item => ({ seat: item.seat, phase: item.phase })), workstreams };
 }
 
@@ -184,6 +190,49 @@ export function readMeetingThread(value, scope, requestId = value?.requestId) {
     }
   }
   return value;
+}
+
+/**
+ * INTERNAL dispatch-proof interface, never a transport/tool. The caller MUST own
+ * the same joined room transaction/lock for these reads and the actual future
+ * request/task writes; this function opens no transaction and creates no tasks.
+ * scope comes from server binding, not client input. tx.get is a scoped meeting
+ * port (reviewed codec); tx.inspect and tx.authority use the real P1 gate joined
+ * to that same transaction. The actual dispatch path must separately check its
+ * pending/replay request and match every workstream, including owner/verifier.
+ *
+ * Call once before writing and again immediately before commit with the first
+ * result as expected. A previous view/replay, even one labelled current, is
+ * not authorization. Only the exact decided v2 record and fresh all-seat pin
+ * qualify. Returned plan deliberately contains no raw authority pin/epoch or
+ * credential data. expected is only an equality check, never authority itself.
+ */
+export async function readCurrentMeetingDecisionForDispatch({ scope, requestId, bearer, tx, expected } = {}) {
+  if (scope?.environment !== "test" || typeof scope.officeId !== "string" || !TEST_OFFICE.test(scope.officeId) ||
+    typeof scope.roomId !== "string" || !TEST_ROOM.test(scope.roomId) || typeof tx?.get !== "function" ||
+    typeof tx.inspect !== "function" || typeof tx.authority !== "function") {
+    throw new TypeError("A server-chosen Test room and its joined meeting/gate transaction are required");
+  }
+  if (typeof requestId !== "string" || !UUID.test(requestId)) invalid();
+  const requireDot = async () => {
+    const who = await tx.inspect(bearer);
+    if (who?.seat !== "dot" || !Array.isArray(who.scopes) || !who.scopes.includes("office.task:write")) fail("E_FORBIDDEN", 403);
+  };
+  await requireDot();
+  const stored = await tx.get(record(requestId));
+  if (stored === undefined) fail("E_UNKNOWN_MEETING", 404);
+  const thread = readMeetingThread(plain(stored), scope, requestId);
+  if (thread.schema !== AUTHORITY_SCHEMA) fail("E_MEETING_AUTHORITY_UNBOUND", 409);
+  if (thread.phase !== "decided") fail("E_WRONG_PHASE", 409);
+  const result = { requestId, version: thread.version, decision: structuredClone(thread.decision) };
+  // Check the actor again after the durable read; snapshot authenticates the same
+  // bearer and tests every seat's current write/grant/epoch/checkpoint, last.
+  await requireDot();
+  const snapshot = await tx.authority(bearer);
+  if (!validAuthority(snapshot, true)) fail("E_UNEXPECTED_STATE", 500);
+  if (!meetingAuthorityMatches(thread.authority, snapshot)) fail("E_MEETING_AUTHORITY_STALE", 409);
+  if (expected !== undefined && !same(expected, result)) fail("E_DECISION_CONFLICT", 409);
+  return result;
 }
 
 /**
