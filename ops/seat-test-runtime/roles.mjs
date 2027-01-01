@@ -84,7 +84,7 @@ export async function startCore({ paths, Pool, db = DB_HOST, now = Date.now, log
       openStore: scope => createPgRoomStoragePort({ pool, ...scope }), checkpoint,
       now, sleep, ...room, gateLimits: GATE_LIMITS, identity, allowedHost: LINK_HOST, limits: CORE_LIMITS, log, ...(triage ? { triage } : {}),
       ...(meetingOn ? MEETING_LIFECYCLE_GATE : {}) });
-    const events = eventsEnabled(env) ? startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now, sleep, log }) : null;
+    const events = eventsEnabled(env) ? startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now, sleep, log, meetingOn }) : null;
     const meeting = meetingOn ? await startCoreMeeting({ pool, room, checkpoint, identity, killSwitch: killSwitchAt(paths.control), now, sleep, log })
       : null;
     const handler = meeting ? withMeetingPath(events ? events.handler : seatGate, meeting) : events ? events.handler : seatGate;

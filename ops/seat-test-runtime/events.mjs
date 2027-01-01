@@ -137,10 +137,15 @@ export async function enableEvents({ pool, paths, events }) {
  * the seat gate and events paths on the same link socket. Returns { handler,
  * runtime, callback, start, stop }; start begins the sweep and delivery loop.
  */
-export function startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now = Date.now, sleep, log = () => {} }) {
+export function startCoreEvents({ pool, paths, room, checkpoint, identity, seatGate, now = Date.now, sleep, log = () => {}, meetingOn = false }) {
+  if (typeof meetingOn !== "boolean") throw new TypeError("Meeting mode must be explicit");
   const config = readEventsConfig(paths.eventsConfig);
   const killSwitch = killSwitchAt(paths.control);
   const openStore = scope => createPgRoomStoragePort({ pool, ...scope });
+  // Only the server's validated meeting mode may opt the completion source into
+  // v2 task decoding. Its scope and durable commit checks stay unchanged. The
+  // separate P1 inspection gate needs no meeting-task capabilities.
+  const openEventsStore = scope => createPgRoomStoragePort({ pool, ...scope, meetingTaskRecords: meetingOn });
   // Core's own inspection of the Dot bearer: the same P1 "test-seat" profile and the one shared checkpoint.
   const gate = createSeatCredentialTaskGate({ openStore, ...room, now, limits: GATE_LIMITS.limits,
     requestsPerMinute: GATE_LIMITS.requestsPerMinute, cursorTtlMs: GATE_LIMITS.cursorTtlMs, enabled: true, profile: "test-seat",
@@ -149,7 +154,7 @@ export function startCoreEvents({ pool, paths, room, checkpoint, identity, seatG
   const sealingKey = readSealingKey(paths.eventsKey);
   let runtime;
   try {
-    runtime = createOfficeMcpEventsRuntime({ enabled: true, killSwitch, tenant: config.tenant, ...room, openStore, checkpoint,
+    runtime = createOfficeMcpEventsRuntime({ enabled: true, killSwitch, tenant: config.tenant, ...room, openStore: openEventsStore, checkpoint,
       eventsBackend: createPgEventsBackend({ pool }), sealingKey, transport: callback.transport, resolve: callback.resolve,
       limits: EVENTS_RUNTIME_LIMITS, now, sleep });
   } finally {
