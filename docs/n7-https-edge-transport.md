@@ -28,11 +28,12 @@ provider ──HTTPS──> Worker ──VPC binding──> tunnel (cloudflared)
 | TLS | TLS 1.3 only, ALPN `http/1.1` only (no HTTP/2), no plaintext. Server certificate from the operator's private CA, SAN = the public host (C-ext's preferred option), key 0600 owned by the relay's user. Optional `CONNECTOR_RELAY_CLIENT_CA`: mutual TLS, the handshake fails for any peer without a certificate from that CA. |
 | Host | Must equal `CONNECTOR_RELAY_PUBLIC_HOST` (the edge's `CONNECTOR_EDGE_PUBLIC_HOST`) exactly (421 otherwise). Never rewritten: one Host value end to end. |
 | Routes | `POST`/`DELETE /mcp`; with `CONNECTOR_RELAY_OAUTH=true` also the edge's `GET /.well-known/oauth-protected-resource/mcp`, `GET /.well-known/oauth-authorization-server`, `GET`/`POST /authorize` (query only on `GET /authorize`), `POST /token`. Nothing else (404/405), no decoding, no trailing slash, no registration route. |
-| Request headers | Only `host`, `content-type`, `content-length`, `accept`, `authorization`, `mcp-session-id`, `mcp-protocol-version` pass. `x-forwarded-*`, `forwarded`, `cf-*`, cookies and everything else are dropped; `x-forwarded-proto: https` is set by the relay (it ended TLS). A duplicate of a critical header and `transfer-encoding` are refused. `Authorization` is passed through unchanged, never read, added or mapped. |
-| Body | `Content-Length` required on POST, at most 16 KiB (the edge's own listener limit; a larger relay limit would only move the refusal). |
+| Request headers | Only `host`, `content-type`, `content-length`, `accept`, `authorization`, `mcp-session-id`, `mcp-protocol-version` pass. `x-forwarded-*`, `forwarded`, `cf-*`, cookies and everything else are dropped; `x-forwarded-proto: https` is set by the relay (it ended TLS). A duplicate of any forwarded or forwarding header, `transfer-encoding`, `upgrade`, and a `Connection` that names anything but `close`/`keep-alive` are refused. `Authorization` is passed through unchanged, never read, added or mapped. |
+| Body | `Content-Length` required on POST, at most 16 KiB (the edge's own listener limit; a larger relay limit would only move the refusal). GET and DELETE with a nonzero body are refused. |
 | Response | Status and body unchanged; only `content-type`, `cache-control`, `pragma`, `mcp-session-id`, `www-authenticate`, `allow`, `location`, `content-security-policy`, `x-content-type-options`, `x-frame-options`, `referrer-policy` return. Bounded at 256 KiB (buffered: the gateway answers JSON; `GET /mcp` streams are refused by the gateway today). |
-| Failure | Edge socket missing or refusing: fixed 503 (nothing was sent). Deadline: fixed 504 "Outcome unknown" (a write may have committed; resend the same call, core's idempotency answers). Other edge failure or oversized answer: fixed 502. No retry. |
-| Limits | 32 headers, 8 KiB of headers, body read within 5 s, 10 s per call, 16 in flight. |
+| Failure | Edge socket missing or refusing: fixed 503 (nothing was sent). Once a change has been sent (POST, DELETE, and GET /authorize, which creates a pending pairing challenge), any reset, deadline, oversized answer or kill before the answer leaves is a fixed 504 "Outcome unknown": resend the same call, core's idempotency answers. A read fails plainly (502/504/503). No retry. |
+| Limits | 32 headers, 8 KiB of request line and headers, 16 requests being read or answered (the next refused at once, its body unread), 32 connections, 5 s TLS handshake, body within 5 s, 10 s per call; timers cleared when a peer goes away. |
+| Files | TLS key, certificate and client CA opened with no-follow, checked on the open file (regular, one link, this user, key 0600, others not group/world-writable), in directories only this user or root can change, with no link anywhere on the path. Edge socket: a real socket of this user, 0600, in an owner-only directory; control directory: a real directory only this user or root can change. Anything else refuses the start. |
 | Logs | `{ request, status, reason }` only: never a header, path query, bearer, body or certificate detail. No health or debug route. |
 
 It reuses the edge's `EDGE_PATHS` and `controlKillSwitch`, changes no accepted file, and is not in the edge image's
@@ -69,7 +70,10 @@ test, the real `createConnectorEdge` and MCP gateway behind the relay with a sta
 - TLS only: plain HTTP and TLS 1.2 refused; Unix socket listener 0600 over TLS;
 - mutual TLS: no certificate and a stranger's certificate fail the handshake; the tunnel's succeeds; Host unchanged;
 - real edge and gateway: initialize, session, tools/list through the relay; a wrong bearer gets the edge's 401.
-Break checks: each of 19 guards removed in turn; the tests caught all 19.
+Break checks: each of 19 guards removed in turn; the tests caught all 19. After Dot's QA: duplicate and nominated headers,
+Upgrade, GET/DELETE bodies, unknown outcome after sending (reset, oversize, deadline, kill, GET /authorize), linked,
+world-writable and hard-linked TLS paths, unsafe socket and control directory, admission before body, handshake
+deadline and a stalled body; 17 more guards removed in turn, all caught.
 
 ## 5. Threats and how they are held
 

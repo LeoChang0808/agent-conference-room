@@ -12,7 +12,11 @@ import test from "node:test";
 import { createConnectorEdge } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
 import { EDGE_GATEWAY_LIMITS, EDGE_LISTENER_LIMITS } from "./edge.mjs";
-import { createRelayHandler, loadRelayConfig, parseListen, readTlsFiles, RELAY_LIMITS, startRelay } from "./https-relay.mjs";
+import { connect as netConnect } from "node:net";
+import { connect as tlsConnect } from "node:tls";
+import { link, symlink } from "node:fs/promises";
+import { checkEdgePaths, createRelayHandler, createRelayServer, loadRelayConfig, parseListen, readTlsFiles, RELAY_LIMITS, startRelay }
+  from "./https-relay.mjs";
 
 const HOST = "office-test.example.invalid";
 const BEARER = "aot_" + "a".repeat(43);
@@ -53,11 +57,13 @@ async function fakeEdge(dir) {
     req.on("data", chunk => chunks.push(chunk));
     req.on("end", () => {
       seen.push({ method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+      if (behaviour.reset) return req.socket.destroy(); // received, then the connection breaks with no answer
       setTimeout(() => { res.writeHead(behaviour.status, behaviour.headers); res.end(behaviour.body); }, behaviour.delay);
     });
   });
   const socketPath = join(dir, "edge.sock");
   await new Promise(ok => server.listen(socketPath, ok));
+  await chmod(socketPath, 0o600);
   return { seen, behaviour, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
 }
 
@@ -74,6 +80,7 @@ async function realEdge(dir) {
   const server = createServer(createGatewayNodeListener(edge, EDGE_LISTENER_LIMITS));
   const socketPath = join(dir, "edge.sock");
   await new Promise(ok => server.listen(socketPath, ok));
+  await chmod(socketPath, 0o600);
   return { seen: [], behaviour: {}, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
 }
 
@@ -219,7 +226,7 @@ test("kill switch, edge down, slow edge, oversized answer: fixed refusals; a wri
     assert.deepEqual([slow.status, JSON.parse(slow.body).error], [504, "Outcome unknown"]);
     w.edge.behaviour.delay = 0;
     w.edge.behaviour.body = "x".repeat(RELAY_LIMITS.maxResponseBytes + 1);
-    assert.equal((await w.send()).status, 502);
+    assert.equal((await w.send()).status, 504, "POST: an oversized answer after sending is an unknown outcome");
     await w.edge.close();
     assert.equal((await w.send()).status, 503, "edge socket gone: nothing was sent");
   } finally { await w.close().catch(() => {}); }
@@ -254,8 +261,11 @@ test("the handler alone: concurrency cap and an engaged kill switch withhold a f
   assert.equal((await handler.handle(request)).status, 503, "busy");
   kill = true;
   release();
-  assert.equal((await first).status, 503, "kill switch engaged while waiting");
+  assert.equal((await first).status, 504, "kill switch engaged while a change was at the edge: outcome unknown");
   assert.throws(() => createRelayHandler({ publicHost: HOST, killSwitch: () => false, forward, oauth: "true" }), TypeError);
+  kill = false;
+  const upgrade = await handler.handle({ ...request, rawHeaders: ["host", HOST, "content-length", "2", "upgrade", "websocket"] });
+  assert.equal(upgrade.status, 400, "Upgrade alone, without a Connection nomination");
 });
 
 test("in front of the real connector edge and MCP gateway: the seat's bearer opens a session and lists its tools; a wrong bearer is 401", async () => {
@@ -291,4 +301,148 @@ test("mutual TLS: only the tunnel's client certificate completes the handshake; 
   assert.throws(() => loadRelayConfig({ CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: "127.0.0.1:8443", CONNECTOR_RELAY_TLS_CERT: "/t/c",
     CONNECTOR_RELAY_TLS_KEY: "/t/k", CONNECTOR_RELAY_EDGE_SOCKET: "/e/edge.sock", CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: "/c",
     CONNECTOR_RELAY_CLIENT_CA: "ca.pem" }), { reason: "client_ca" });
+});
+
+test("QA: duplicate forwarded headers, Connection nominations, Upgrade, and GET/DELETE bodies are refused before the edge", async () => {
+  const w = await world({ oauth: true });
+  try {
+    const raw = (method, path, extra, body = "") => w.send({ method, path, body, rawHeaders: ["host", HOST, "content-length",
+      String(Buffer.byteLength(body)), ...extra] });
+    for (const [method, path, extra, body, why] of [
+      ["POST", "/mcp", ["accept", "application/json", "accept", "text/event-stream"], "{}", "duplicate Accept"],
+      ["POST", "/mcp", ["content-type", "application/json", "content-type", "text/plain"], "{}", "duplicate Content-Type"],
+      ["POST", "/mcp", ["mcp-session-id", "a", "mcp-session-id", "b"], "{}", "duplicate session"],
+      ["POST", "/mcp", ["x-forwarded-for", "1.1.1.1", "x-forwarded-for", "2.2.2.2"], "{}", "duplicate forwarding header"],
+      ["POST", "/mcp", ["connection", "authorization", "authorization", `Bearer ${BEARER}`], "{}", "Authorization nominated hop-by-hop"],
+      ["POST", "/mcp", ["connection", "keep-alive, mcp-session-id"], "{}", "session nominated hop-by-hop"],
+      ["POST", "/mcp", ["upgrade", "websocket", "connection", "upgrade"], "{}", "upgrade"],
+      ["DELETE", "/mcp", [], "abcde", "DELETE with a body"],
+      ["GET", "/authorize?client_id=x", [], "abc", "GET with a body"],
+    ]) assert.equal((await raw(method, path, extra, body)).status, 400, why);
+    assert.equal(w.edge.seen.length, 0, "nothing reached the edge");
+    assert.equal((await raw("POST", "/mcp", ["connection", "close"], "{}")).status, 200, "Connection: close is fine");
+    assert.equal((await raw("DELETE", "/mcp", [])).status, 200, "DELETE without a body");
+  } finally { await w.close(); }
+});
+
+test("QA: after sending, a reset, oversized answer, deadline or kill is an unknown outcome for every change, GET /authorize included", async () => {
+  const w = await world({ oauth: true });
+  try {
+    const big = "x".repeat(RELAY_LIMITS.maxResponseBytes + 1);
+    w.edge.behaviour.body = big;
+    assert.equal((await w.send({ method: "GET", path: "/authorize?client_id=x", body: "" })).status, 504, "GET /authorize makes a pending challenge");
+    assert.equal((await w.send({ path: "/token", body: "a=b" })).status, 504);
+    assert.equal((await w.send({ method: "DELETE", body: "" })).status, 504);
+    assert.equal((await w.send({ method: "GET", path: "/.well-known/oauth-authorization-server", body: "" })).status, 502, "a read fails plainly");
+    w.edge.behaviour.body = "{}";
+    // The edge receives the request, then the connection breaks before any answer.
+    w.edge.behaviour.reset = true;
+    const before = w.edge.seen.length;
+    assert.equal((await w.send({ body: "{}" })).status, 504, "reset after sending a change");
+    assert.equal(w.edge.seen.length, before + 1, "the edge did receive it");
+    assert.equal((await w.send({ method: "GET", path: "/.well-known/oauth-authorization-server", body: "" })).status, 502, "a read");
+    assert.equal(w.edge.seen.length, before + 2, "no retry");
+    assert.ok(w.log.some(entry => entry.reason === "outcome_unknown"));
+  } finally { await w.close(); }
+});
+
+test("QA: TLS files through a linked parent, a world-writable directory, a hard link or a link are refused; so is an unsafe edge path", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "relay-paths-"));
+  try {
+    const tls = await pki(dir);
+    await readTlsFiles(tls);
+    const linked = join(dir, "linked");
+    await symlink(dir, linked);
+    await assert.rejects(readTlsFiles({ ...tls, keyPath: join(linked, "relay.key") }), { reason: "tls_key_unsafe" }, "linked parent");
+    await mkdir(join(dir, "sub"), { mode: 0o700 });
+    await writeFile(join(dir, "sub", "k.pem"), await readFile(tls.keyPath), { mode: 0o600 });
+    await readTlsFiles({ ...tls, keyPath: join(dir, "sub", "k.pem") });
+    await assert.rejects(readTlsFiles({ ...tls, keyPath: join(linked, "sub", "k.pem") }), { reason: "tls_key_unsafe" },
+      "a link further up the path, with a real parent directory");
+    const open = join(dir, "open");
+    await mkdir(open);
+    await chmod(open, 0o777);
+    await writeFile(join(open, "k.pem"), await readFile(tls.keyPath), { mode: 0o600 });
+    await assert.rejects(readTlsFiles({ ...tls, keyPath: join(open, "k.pem") }), { reason: "tls_key_unsafe" }, "world-writable directory");
+    await link(tls.keyPath, join(dir, "hard.key"));
+    await assert.rejects(readTlsFiles(tls), { reason: "tls_key_unsafe" }, "a key with a second hard link");
+    await rm(join(dir, "hard.key"));
+    await symlink(tls.keyPath, join(dir, "sym.key"));
+    await assert.rejects(readTlsFiles({ ...tls, keyPath: join(dir, "sym.key") }), { reason: "tls_key_unsafe" }, "the key itself a link");
+    // Edge socket and control directory.
+    const edgeDir = join(dir, "edge"), control = join(dir, "control");
+    await mkdir(edgeDir, { mode: 0o700 });
+    await mkdir(control, { mode: 0o700 });
+    const edge = await fakeEdge(edgeDir);
+    try {
+      await checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control });
+      await chmod(edge.socketPath, 0o666);
+      await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }), { reason: "edge_socket_unsafe" });
+      await chmod(edge.socketPath, 0o600);
+      await chmod(edgeDir, 0o750);
+      await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }), { reason: "edge_socket_dir" });
+      await chmod(edgeDir, 0o700);
+      await writeFile(join(edgeDir, "file.sock"), "");
+      await chmod(join(edgeDir, "file.sock"), 0o600);
+      await assert.rejects(checkEdgePaths({ edgeSocket: join(edgeDir, "file.sock"), controlDir: control }), { reason: "edge_socket_unsafe" },
+        "not a socket");
+      await chmod(control, 0o777);
+      await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }), { reason: "control_dir" });
+      await chmod(control, 0o700);
+      await symlink(control, join(dir, "control-link"));
+      await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: join(dir, "control-link") }), { reason: "control_dir" });
+      await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }, { uid: 12345 }), { reason: "edge_socket_dir" });
+    } finally { await edge.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("QA: the server bounds admission before reading a body, times out a silent handshake, and frees an aborted request", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "relay-server-"));
+  const tls = await pki(dir);
+  let hold;
+  const waiting = new Promise(ok => { hold = ok; });
+  const handler = { handle: async () => { await waiting; return { status: 200, headers: {}, body: Buffer.from("{}") }; } };
+  const limits = { ...RELAY_LIMITS, maxInFlight: 1, handshakeTimeoutMs: 200, bodyTimeoutMs: 300 };
+  const server = createRelayServer({ key: await readFile(tls.keyPath), cert: await readFile(tls.certPath), handler, limits });
+  await new Promise(ok => server.listen(0, "127.0.0.1", ok));
+  const port = server.address().port;
+  const post = (body, headers = {}) => new Promise((ok, fail) => {
+    const req = httpsRequest({ host: "127.0.0.1", port, method: "POST", path: "/mcp", servername: HOST, ca: tls.ca, agent: false,
+      headers: { host: HOST, "content-length": String(Buffer.byteLength(body)), ...headers } }, res => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => ok({ status: res.statusCode }));
+    });
+    req.on("error", fail);
+    req.end(body);
+  });
+  try {
+    assert.equal(server.maxConnections, RELAY_LIMITS.maxConnections);
+    const first = post("{}");
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal((await post("x".repeat(1000))).status, 503, "refused at once while one request is in flight; its body is not read");
+    hold();
+    assert.equal((await first).status, 200);
+    // A TCP peer that never starts TLS is closed after the handshake deadline.
+    const closed = await new Promise(ok => {
+      const socket = netConnect(port, "127.0.0.1");
+      const started = Date.now();
+      socket.on("close", () => ok(Date.now() - started));
+      socket.on("error", () => {});
+    });
+    assert.ok(closed < 3000, "closed after " + closed + " ms");
+    // A body that starts and then stalls: the request is freed and the next one is admitted.
+    await new Promise(ok => {
+      const socket = tlsConnect({ host: "127.0.0.1", port, servername: HOST, ca: tls.ca }, () => {
+        socket.write(`POST /mcp HTTP/1.1\r\nhost: ${HOST}\r\ncontent-length: 100\r\n\r\nabc`);
+      });
+      socket.on("close", ok);
+      socket.on("error", () => {});
+    });
+    assert.equal(server.stats().active, 0, "the stalled request no longer counts");
+    assert.equal((await post("{}")).status, 200);
+  } finally {
+    await new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  }
 });

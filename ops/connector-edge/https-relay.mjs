@@ -29,7 +29,7 @@
 //                             TLS, a peer without that certificate never completes the handshake. Absent: no client
 //                             certificate (only acceptable while the listener is loopback in the tunnel's own namespace
 //                             or a Unix socket; whether the tunnel can present one is still to be verified)
-import { promises as fs } from "node:fs";
+import { constants as FS, promises as fs } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:https";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -38,15 +38,22 @@ import { EDGE_PATHS } from "../../cloudflare-room/src/office-connector-edge.mjs"
 import { controlKillSwitch } from "./edge.mjs";
 
 export const RELAY_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxResponseBytes: 262144, maxHeaderCount: 32, maxHeaderBytes: 8192,
-  bodyTimeoutMs: 5000, callTimeoutMs: 10000, maxInFlight: 16 });
+  bodyTimeoutMs: 5000, callTimeoutMs: 10000, maxInFlight: 16, maxConnections: 32, handshakeTimeoutMs: 5000, keepAliveTimeoutMs: 5000 });
 const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const KNOWN = ["CONNECTOR_RELAY_ENABLED", "CONNECTOR_RELAY_LISTEN", "CONNECTOR_RELAY_TLS_CERT", "CONNECTOR_RELAY_TLS_KEY",
   "CONNECTOR_RELAY_EDGE_SOCKET", "CONNECTOR_RELAY_PUBLIC_HOST", "CONNECTOR_RELAY_CONTROL", "CONNECTOR_RELAY_OAUTH",
   "CONNECTOR_RELAY_CLIENT_CA"];
 // Request headers that reach the edge; everything else is dropped. x-forwarded-proto is set here, never taken.
 const FORWARD = ["host", "content-type", "content-length", "accept", "authorization", "mcp-session-id", "mcp-protocol-version"];
-// Headers whose duplicates are refused outright (a second copy could be read differently by two parsers).
-const SINGLE = ["host", "content-type", "content-length", "authorization", "mcp-session-id", "mcp-protocol-version", "transfer-encoding"];
+// Headers whose duplicates are refused outright (a second copy could be read differently by two parsers): every header
+// that is forwarded, every forwarding header, and the hop-by-hop controls.
+const SINGLE = [...FORWARD, "transfer-encoding", "connection", "x-forwarded-proto", "x-forwarded-for", "x-forwarded-host", "forwarded"];
+// Connection may only say close or keep-alive: nominating any other header as hop-by-hop is refused, since the relay
+// would otherwise forward a header a proxy in front meant to drop (or drop one the edge needs).
+const CONNECTION = ["close", "keep-alive"];
+// Requests that may change state at the edge (a session, a pairing, a pending challenge, a token): once sent, a lost or
+// withheld answer is an unknown outcome, never a failure.
+const MUTATING = ["POST", "DELETE"];
 // Response headers that go back to the ingress; the edge's other headers are dropped.
 const RETURN = ["content-type", "cache-control", "pragma", "mcp-session-id", "www-authenticate", "allow", "location",
   "content-security-policy", "x-content-type-options", "x-frame-options", "referrer-policy"];
@@ -102,19 +109,54 @@ export function parseListen(value) {
   return Object.freeze({ host: match[1] === "[::1]" ? "::1" : match[1], port });
 }
 
-/** The key: a regular file of this user, mode 0600; the certificate: a regular file of this user, not writable by others. */
-export async function readTlsFiles({ certPath, keyPath, clientCaPath = null }, { uid = process.getuid?.() } = {}) {
-  const key = await fs.lstat(keyPath).catch(() => null);
-  if (!key?.isFile() || key.uid !== uid || (key.mode & 0o777) !== 0o600) throw usage("tls_key_unsafe");
-  const cert = await fs.lstat(certPath).catch(() => null);
-  if (!cert?.isFile() || cert.uid !== uid || (cert.mode & 0o022) !== 0) throw usage("tls_cert_unsafe");
-  let clientCa = null;
-  if (clientCaPath !== null) {
-    const ca = await fs.lstat(clientCaPath).catch(() => null);
-    if (!ca?.isFile() || ca.uid !== uid || (ca.mode & 0o022) !== 0) throw usage("client_ca_unsafe");
-    clientCa = await fs.readFile(clientCaPath);
+/** A directory that only this user (or root) can change: a real directory (no link), not writable by group or others. */
+async function trustedDirectory(dir, uid, reason, { ownerOnly = false } = {}) {
+  const stat = await fs.lstat(dir).catch(() => null);
+  if (!stat?.isDirectory() || !(stat.uid === uid || (!ownerOnly && stat.uid === 0)) ||
+    (stat.mode & (ownerOnly ? 0o077 : 0o022)) !== 0) throw usage(reason);
+  // No link anywhere on the path: the resolved path must be the configured one.
+  if ((await fs.realpath(dir).catch(() => null)) !== dir) throw usage(reason);
+}
+
+/** Opens a file without following a link, checks the open file itself (type, owner, mode), and reads it. */
+async function trustedFile(path, uid, reason, modeOk) {
+  await trustedDirectory(dirname(path), uid, reason);
+  let handle;
+  try {
+    handle = await fs.open(path, FS.O_RDONLY | FS.O_NOFOLLOW | (FS.O_NONBLOCK ?? 0));
+  } catch {
+    throw usage(reason);
   }
-  return { key: await fs.readFile(keyPath), cert: await fs.readFile(certPath), clientCa };
+  try {
+    const stat = await handle.stat();
+    // One link only: a hard link elsewhere could be changed through another path.
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== uid || !modeOk(stat.mode & 0o777) || stat.size > 65536) throw usage(reason);
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The TLS files: the key a regular file of this user, mode 0600; the certificate and client CA regular files of this
+ * user, not writable by group or others; each in a directory only this user or root can change; none through a link.
+ */
+export async function readTlsFiles({ certPath, keyPath, clientCaPath = null }, { uid = process.getuid?.() } = {}) {
+  const key = await trustedFile(keyPath, uid, "tls_key_unsafe", mode => mode === 0o600);
+  const cert = await trustedFile(certPath, uid, "tls_cert_unsafe", mode => (mode & 0o022) === 0);
+  const clientCa = clientCaPath === null ? null : await trustedFile(clientCaPath, uid, "client_ca_unsafe", mode => (mode & 0o022) === 0);
+  return { key, cert, clientCa };
+}
+
+/**
+ * The edge's socket and control directory, before anything listens: the socket a real socket of this user, mode 0600,
+ * in an owner-only directory of this user; the control directory a real directory only this user or root can change.
+ */
+export async function checkEdgePaths({ edgeSocket, controlDir }, { uid = process.getuid?.() } = {}) {
+  await trustedDirectory(dirname(edgeSocket), uid, "edge_socket_dir", { ownerOnly: true });
+  const socket = await fs.lstat(edgeSocket).catch(() => null);
+  if (!socket?.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600) throw usage("edge_socket_unsafe");
+  await trustedDirectory(controlDir, uid, "control_dir");
 }
 
 /**
@@ -143,6 +185,9 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     }
     if (seen.get("host") !== publicHost) return ["host", fixed(421)];
     if (seen.has("transfer-encoding")) return ["chunked", fixed(400)];
+    if (seen.has("upgrade")) return ["upgrade", fixed(400)];
+    if (seen.has("connection") && !seen.get("connection").split(",").map(token => token.trim().toLowerCase())
+      .every(token => CONNECTION.includes(token))) return ["connection", fixed(400)];
     const mark = path.indexOf("?");
     const bare = mark === -1 ? path : path.slice(0, mark);
     const allowed = Object.hasOwn(routes, bare) ? routes[bare] : null;
@@ -152,10 +197,13 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     if (method === "POST" && !seen.has("content-length")) return ["length", fixed(411)];
     if (seen.has("content-length") && !/^[0-9]{1,6}$/.test(seen.get("content-length"))) return ["length", fixed(400)];
     if (Number(seen.get("content-length") ?? 0) > limits.maxBodyBytes) return ["size", fixed(413)];
+    if ((method === "GET" || method === "DELETE") && Number(seen.get("content-length") ?? 0) !== 0) return ["body", fixed(400)];
     if (!Buffer.isBuffer(body) || body.length !== Number(seen.get("content-length") ?? 0)) return ["length", fixed(400)];
     const headers = { "x-forwarded-proto": "https" };
     for (const name of FORWARD) if (seen.has(name)) headers[name] = seen.get(name);
-    return [null, { method, path, headers, body }];
+    // GET /authorize creates a pending pairing challenge at the edge, so it counts as a change too.
+    const mutating = MUTATING.includes(method) || bare === EDGE_PATHS.authorize;
+    return [null, { method, path, headers, body }, mutating];
   }
 
   async function handle(request = {}) {
@@ -163,7 +211,7 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
     let reason, response;
     if (stopped()) [reason, response] = ["off", fixed(503)];
     else {
-      const [refusal, outgoing] = check(request);
+      const [refusal, outgoing, mutating] = check(request);
       if (refusal) [reason, response] = [refusal, outgoing];
       else if (inFlight >= limits.maxInFlight) [reason, response] = ["busy", fixed(503)];
       else {
@@ -174,16 +222,16 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
           for (const name of RETURN) if (typeof answer.headers?.[name] === "string") headers[name] = answer.headers[name];
           [reason, response] = ["ok", { status: answer.status, headers, body: answer.body }];
         } catch (error) {
-          // A write may have reached the edge: say only that the outcome is unknown.
-          [reason, response] = error?.code === "E_RELAY_TIMEOUT" ? ["timeout", fixed(504)]
-            : error?.code === "E_RELAY_TOO_LARGE" ? ["too_large", fixed(502)]
-            // Nothing was sent: the edge socket is missing or not listening.
-            : ["ENOENT", "ECONNREFUSED"].includes(error?.code) ? ["edge_missing", fixed(503)] : ["edge_failed", fixed(502)];
+          // Nothing was sent when the edge socket is missing or refuses the connection; anything else may have reached
+          // the edge, so a change's outcome is unknown (never a failure, never retried).
+          if (["ENOENT", "ECONNREFUSED"].includes(error?.code)) [reason, response] = ["edge_missing", fixed(503)];
+          else if (mutating) [reason, response] = ["outcome_unknown", fixed(504)];
+          else [reason, response] = [error?.code === "E_RELAY_TIMEOUT" ? "timeout" : "edge_failed", fixed(error?.code === "E_RELAY_TIMEOUT" ? 504 : 502)];
         } finally {
           inFlight--;
         }
-        // An engaged kill switch withholds even a finished answer.
-        if (stopped()) [reason, response] = ["off", fixed(503)];
+        // An engaged kill switch withholds even a finished answer; for a change that answer's outcome is then unknown.
+        if (stopped()) [reason, response] = mutating && reason === "ok" ? ["off_outcome_unknown", fixed(504)] : ["off", fixed(503)];
       }
     }
     try { log(Object.freeze({ request: number, status: response.status, reason })); } catch { /* logging never changes the answer */ }
@@ -220,23 +268,51 @@ export function edgeForward(socketPath, { limits = RELAY_LIMITS, request = httpR
   });
 }
 
-/** The TLS listener around a relay handler. Reads at most maxBodyBytes within bodyTimeoutMs. */
+/**
+ * The TLS listener around a relay handler. Bounded before any body is read: at most maxConnections accepted
+ * connections, a handshake deadline, a header deadline, at most maxInFlight requests being read or answered (the next
+ * is refused at once, its body unread), and at most maxBodyBytes within bodyTimeoutMs. Every timer is cleared when the
+ * request ends, fails or the peer goes away.
+ */
 export function createRelayServer({ key, cert, clientCa = null, handler, limits = RELAY_LIMITS }) {
   // With a client CA, mutual TLS: the handshake fails for any peer without a certificate from it.
   const mutual = clientCa ? { ca: clientCa, requestCert: true, rejectUnauthorized: true } : {};
+  let active = 0;
+  const refusal = status => ({ status, headers: { ...FIXED, connection: "close" }, body: Buffer.from(JSON.stringify({ error: "Request refused" })) });
   const server = createServer({ key, cert, ...mutual, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"], maxHeaderSize: limits.maxHeaderBytes,
-    requestTimeout: limits.callTimeoutMs + limits.bodyTimeoutMs, headersTimeout: limits.bodyTimeoutMs }, (req, res) => {
+    handshakeTimeout: limits.handshakeTimeoutMs, requestTimeout: limits.callTimeoutMs + limits.bodyTimeoutMs,
+    headersTimeout: limits.bodyTimeoutMs, keepAliveTimeout: limits.keepAliveTimeoutMs }, (req, res) => {
+    let answered = false, counted = false;
+    const send = answer => {
+      if (res.headersSent || res.destroyed) return;
+      res.writeHead(answer.status, { ...answer.headers, "content-length": String(answer.body.length) });
+      res.end(answer.body);
+    };
+    if (active >= limits.maxInFlight) {
+      answered = true;
+      send({ ...refusal(503), body: Buffer.from(JSON.stringify({ error: "Unavailable" })) });
+      req.resume();
+      return;
+    }
+    active++;
+    counted = true;
     const chunks = [];
-    let size = 0, over = false, answered = false;
+    let size = 0, over = false;
     const timer = setTimeout(() => req.destroy(), limits.bodyTimeoutMs);
+    const release = () => {
+      clearTimeout(timer);
+      if (counted) { counted = false; active--; }
+    };
     const respond = async () => {
       if (answered) return;
       answered = true;
       clearTimeout(timer);
-      const answer = over ? { status: 413, headers: { ...FIXED }, body: Buffer.from(JSON.stringify({ error: "Request refused" })) }
-        : await handler.handle({ method: req.method, path: req.url, rawHeaders: req.rawHeaders, body: Buffer.concat(chunks) });
-      res.writeHead(answer.status, { ...answer.headers, "content-length": String(answer.body.length), ...(over ? { connection: "close" } : {}) });
-      res.end(answer.body);
+      try {
+        send(over ? refusal(413)
+          : await handler.handle({ method: req.method, path: req.url, rawHeaders: req.rawHeaders, body: Buffer.concat(chunks) }));
+      } finally {
+        release();
+      }
     };
     req.on("data", chunk => {
       if (over) return;
@@ -245,12 +321,21 @@ export function createRelayServer({ key, cert, clientCa = null, handler, limits 
       chunks.push(chunk);
     });
     req.on("end", respond);
+    // The peer went away or the body failed: nothing more is read; a request already sent to the edge still finishes
+    // there (a cancel would not undo it), and its answer is dropped.
+    req.on("error", () => { if (!answered) { answered = true; release(); } });
+    req.on("close", () => { if (!answered) { answered = true; release(); } });
+    res.on("close", () => clearTimeout(timer));
   });
+  server.maxConnections = limits.maxConnections;
+  server.on("tlsClientError", (error, socket) => socket.destroy());
+  server.stats = () => Object.freeze({ active });
   return server;
 }
 
 /** Listens as configured: loopback TCP, or a Unix socket in an owner-only directory (0600 socket). */
 export async function startRelay(config, { log = () => {}, uid = process.getuid?.() } = {}) {
+  await checkEdgePaths(config, { uid });
   const { key, cert, clientCa } = await readTlsFiles(config, { uid });
   const handler = createRelayHandler({ publicHost: config.publicHost, oauth: config.oauth, killSwitch: controlKillSwitch(config.controlDir),
     forward: edgeForward(config.edgeSocket), log });
