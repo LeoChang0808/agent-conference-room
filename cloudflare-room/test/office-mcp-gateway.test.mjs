@@ -1,0 +1,499 @@
+// The real-seat Test MCP gateway against an offline fake seat gate. No socket,
+// port, domain, token, database or provider: requests are plain objects, and
+// the Node listener gets fake request and response objects.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
+import test from "node:test";
+import { createGatewayNodeListener, createOfficeMcpGateway, GATEWAY_LIMIT_BOUNDS, GATEWAY_PROTOCOL_VERSIONS, GATEWAY_TOOLS }
+  from "../src/office-mcp-gateway.mjs";
+
+const HOST = "mcp.test.invalid";
+const NOW = Date.parse("2030-01-01T00:00:00Z"), MINUTE = 60000;
+const ALL = ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"];
+const OPS = ["write", "readTask", "readEvent", "readInbox", "ackInbox"];
+const BEARERS = Object.freeze({ claude: "aot_" + "c".repeat(43), dot: "aot_" + "d".repeat(43), grok: "aot_" + "g".repeat(43) });
+const PATTERN = /^aot_[A-Za-z0-9_-]{43}$/;
+// Fixture values, not approved limits.
+const LIMITS = { maxBodyBytes: 4096, requestsPerMinute: 30, failedAuthPerMinute: 5, maxSessions: 4, maxSessionsPerCredential: 2,
+  sessionIdleMs: 600000, sessionMaxMs: 3600000, callTimeoutMs: 1000 };
+const LATEST = GATEWAY_PROTOCOL_VERSIONS.at(-1);
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+function fakeClock() {
+  const timers = new Set();
+  const clock = {
+    value: NOW, now: () => clock.value,
+    sleep(ms, signal) {
+      return new Promise(resolve => {
+        if (signal.aborted) return resolve();
+        const timer = { at: clock.value + ms };
+        const done = () => { timers.delete(timer); resolve(); };
+        timer.fire = done;
+        signal.addEventListener("abort", done, { once: true });
+        timers.add(timer);
+      });
+    },
+    advance(ms) {
+      clock.value += ms;
+      for (const timer of [...timers]) if (timer.at <= clock.value) timer.fire();
+    },
+    pending: () => timers.size,
+  };
+  return clock;
+}
+
+/** An offline stand-in for the seat gate: the same interface, no storage. */
+function fakeGate() {
+  const creds = new Map(Object.entries(BEARERS).map(([seat, bearer]) => [bearer, { seat, scopes: [...ALL] }]));
+  const calls = [];
+  const denied = () => Object.assign(new Error("denied"), { code: "E_UNAUTHENTICATED", status: 401 });
+  const check = bearer => {
+    const held = creds.get(bearer);
+    if (!held) throw denied();
+    return held;
+  };
+  const gate = {
+    async inspect(bearer) {
+      calls.push(["inspect"]);
+      if (fake.hang === "inspect") return new Promise(() => {});
+      const { seat, scopes } = check(bearer);
+      return { seat, scopes: [...scopes] };
+    },
+  };
+  for (const op of OPS) {
+    gate[op] = async (bearer, input) => {
+      calls.push([op, input]);
+      if (fake.hang === op) return new Promise(() => {});
+      check(bearer);
+      if (fake.failWith) throw fake.failWith;
+      return { ok: true, op, seat: creds.get(bearer).seat };
+    };
+  }
+  const fake = { gate, creds, calls, hang: null, failWith: null, ops: () => calls.filter(([name]) => name !== "inspect") };
+  return fake;
+}
+
+function world(options = {}) {
+  const { limits = {}, killSwitch } = options;
+  // An explicit undefined stays undefined, so the default-off case is tested as given.
+  const enabled = Object.hasOwn(options, "enabled") ? options.enabled : true;
+  const clock = fakeClock(), fake = fakeGate(), logs = [];
+  const state = { engaged: false };
+  const gateway = createOfficeMcpGateway({ enabled, killSwitch: killSwitch ?? (() => state.engaged), gate: fake.gate,
+    allowedHost: HOST, bearerPattern: PATTERN, limits: { ...LIMITS, ...limits }, now: clock.now, sleep: clock.sleep,
+    log: entry => logs.push(entry) });
+  return { clock, fake, logs, state, gateway };
+}
+
+function request(message, { method = "POST", path = "/mcp", bearer = BEARERS.claude, session, version, headers = {}, body } = {}) {
+  const base = { host: HOST, authorization: "Bearer " + bearer, "content-type": "application/json",
+    accept: "application/json, text/event-stream" };
+  if (session) base["mcp-session-id"] = session;
+  if (version) base["mcp-protocol-version"] = version;
+  const all = { ...base, ...headers };
+  for (const [name, value] of Object.entries(all)) if (value === undefined) delete all[name];
+  return { method, path, headers: all,
+    body: body ?? (message === undefined ? undefined : Buffer.from(typeof message === "string" ? message : JSON.stringify(message))) };
+}
+const rpc = (id, method, params) => ({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) });
+const note = (method, params) => ({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
+const json = response => JSON.parse(response.body);
+const initParams = (protocolVersion = LATEST) => ({ protocolVersion, capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+
+async function open(gateway, bearer = BEARERS.claude, protocolVersion = LATEST) {
+  const init = await gateway.handle(request(rpc(1, "initialize", initParams(protocolVersion)), { bearer }));
+  assert.equal(init.status, 200, init.body);
+  const session = init.headers["mcp-session-id"];
+  const version = json(init).result.protocolVersion;
+  const ready = await gateway.handle(request(note("notifications/initialized"), { bearer, session, version }));
+  assert.equal(ready.status, 202);
+  const call = (message, options = {}) => gateway.handle(request(message, { bearer, session, version, ...options }));
+  return { session, version, call };
+}
+const tool = (id, name, args) => rpc(id, "tools/call", { name, arguments: args });
+const ARGS = {
+  office_task_write: { schema: "ai-office.write.v1", synthetic: true, taskId: "t", attempt: 1, eventId: "e1",
+    expectedVersion: 0, type: "task.created", payload: { title: "A" } },
+  office_task_read: { taskId: "t" },
+  office_event_read: { taskId: "t", attempt: 1, eventId: "e1" },
+  office_inbox_read: { cursor: null, limit: 10 },
+  office_inbox_ack: { ackCursor: "aot-cursor-1" },
+};
+
+test("off unless enabled, and the kill switch fails closed", async () => {
+  for (const enabled of [undefined, false, "true", 1]) {
+    const w = world({ enabled });
+    const response = await w.gateway.handle(request(rpc(1, "initialize", initParams())));
+    assert.equal(response.status, 503);
+    assert.deepEqual(w.fake.calls, []);
+  }
+  for (const killSwitch of [() => true, () => undefined, () => "false", () => 0, () => { throw new Error("unreadable"); }]) {
+    const w = world({ killSwitch });
+    assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams())))).status, 503);
+    assert.deepEqual(w.fake.calls, []);
+  }
+  // Flipping the switch ends every session; turning it back does not revive them.
+  const w = world();
+  const a = await open(w.gateway);
+  assert.equal(w.gateway.sessionCount(), 1);
+  w.state.engaged = true;
+  assert.equal((await a.call(rpc(2, "ping"))).status, 503);
+  assert.equal(w.gateway.sessionCount(), 0);
+  w.state.engaged = false;
+  assert.equal((await a.call(rpc(3, "ping"))).status, 404);
+  assert.ok(w.logs.some(entry => entry.reason === "off"));
+});
+
+test("the server must fix the gate, host, bearer pattern and every limit", () => {
+  const { fake } = world();
+  const clock = fakeClock();
+  const options = { enabled: true, killSwitch: () => false, gate: fake.gate, allowedHost: HOST, bearerPattern: PATTERN,
+    limits: LIMITS, now: clock.now, sleep: clock.sleep };
+  createOfficeMcpGateway(options);
+  const { write, ...noWrite } = fake.gate;
+  for (const change of [{ killSwitch: undefined }, { gate: undefined }, { gate: noWrite }, { allowedHost: undefined },
+    { allowedHost: "HOST.example" }, { allowedHost: "a b" }, { bearerPattern: "aot_" }, { bearerPattern: /aot_/ },
+    { bearerPattern: /^aot_.*$/i }, { limits: undefined }, { limits: { ...LIMITS, extra: 1 } },
+    { limits: { ...LIMITS, maxBodyBytes: GATEWAY_LIMIT_BOUNDS.maxBodyBytes + 1 } }, { limits: { ...LIMITS, callTimeoutMs: 0 } },
+    { limits: { ...LIMITS, sessionIdleMs: LIMITS.sessionMaxMs + 1 } },
+    { limits: { ...LIMITS, maxSessionsPerCredential: LIMITS.maxSessions + 1 } }, { now: undefined }, { sleep: undefined }]) {
+    assert.throws(() => createOfficeMcpGateway({ ...options, ...change }), TypeError, Object.keys(change).join());
+  }
+  assert.equal(typeof write, "function");
+});
+
+test("only POST and DELETE on exactly /mcp; GET stays refused until SSE is decided", async () => {
+  const w = world();
+  for (const path of ["/mcp/", "/mcp?x=1", "/MCP", "/%6dcp", "/", "/mcp#a", "//mcp", "/admin", "/mcp/../mcp"]) {
+    assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { path }))).status, 404, path);
+  }
+  const get = await w.gateway.handle(request(undefined, { method: "GET" }));
+  assert.deepEqual([get.status, get.headers.allow], [405, "POST, DELETE"]);
+  for (const method of ["PUT", "PATCH", "OPTIONS", "HEAD", "TRACE", "post"]) {
+    const response = await w.gateway.handle(request(rpc(1, "ping"), { method }));
+    assert.deepEqual([response.status, response.headers.allow], [405, "POST, DELETE"], method);
+  }
+  assert.deepEqual(w.fake.calls, []);
+  assert.ok(w.logs.some(entry => entry.reason === "sse_unresolved"));
+});
+
+test("Origin, cookies, unknown headers, a wrong Host or bearer are refused before the gate", async () => {
+  const w = world();
+  const cases = [
+    [{ origin: "https://claude.ai" }, 403], [{ origin: "null" }, 403], [{ cookie: "session=1" }, 400],
+    [{ "x-http-method-override": "DELETE" }, 400], [{ "proxy-authorization": "x" }, 400], [{ "X-Upper": "1" }, 400],
+    [{ "user-agent": "x".repeat(4097) }, 400], [{ host: "other.invalid" }, 421], [{ host: undefined }, 421],
+    [{ authorization: undefined }, 401], [{ authorization: "Basic " + BEARERS.claude }, 401],
+    [{ authorization: "Bearer syn-seat_" + "a".repeat(43) }, 401], [{ authorization: "Bearer " + BEARERS.claude + " x" }, 401],
+    [{ authorization: "bearer " + BEARERS.claude }, 401], [{ authorization: "Bearer aot_short" }, 401],
+  ];
+  for (const [headers, status] of cases) {
+    const response = await w.gateway.handle(request(rpc(1, "initialize", initParams()), { headers }));
+    assert.equal(response.status, status, JSON.stringify(headers).slice(0, 80));
+    if (status === 401) assert.equal(response.headers["www-authenticate"], "Bearer");
+    assert.deepEqual(json(response), { error: "Request refused" });
+  }
+  assert.deepEqual(w.fake.calls, []);
+  // Headers an edge adds are ignored.
+  const edge = await w.gateway.handle(request(rpc(1, "initialize", initParams()), { headers: { "cf-ray": "1-abc",
+    "cf-connecting-ip": "192.0.2.1", "x-forwarded-for": "192.0.2.1", "x-forwarded-proto": "https", "cdn-loop": "cloudflare" } }));
+  assert.equal(edge.status, 200);
+});
+
+test("the body must be one JSON-RPC message within the size limit", async () => {
+  const w = world();
+  const cases = [
+    [{ headers: { "content-type": "text/plain" } }, 415], [{ headers: { "content-type": undefined } }, 415],
+    [{ headers: { accept: "application/json" } }, 406], [{ headers: { accept: "text/event-stream" } }, 406],
+    [{ body: Buffer.alloc(0) }, 400], [{ body: Buffer.alloc(LIMITS.maxBodyBytes + 1, 0x20) }, 413],
+    [{ body: Buffer.from([0x7b, 0xff, 0x7d]) }, 400], [{ body: Buffer.from("{") }, 400],
+    [{ body: Buffer.from(JSON.stringify([rpc(1, "ping")])) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ ...rpc(1, "ping"), extra: 1 })) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: null, method: "ping" })) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1.5, method: "ping" })) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: [] })) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} })) }, 400],
+    [{ body: Buffer.from(JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" })) }, 400],
+  ];
+  for (const [options, status] of cases) {
+    const response = await w.gateway.handle(request(undefined, options));
+    assert.equal(response.status, status, JSON.stringify(options).slice(0, 80));
+  }
+  const parse = await w.gateway.handle(request(undefined, { body: Buffer.from("{") }));
+  assert.deepEqual(json(parse).error.code, -32700);
+  assert.equal(w.gateway.sessionCount(), 0);
+  // Inside a valid session the shape rules still hold.
+  const a = await open(w.gateway);
+  for (const message of [{ ...rpc(2, "ping"), extra: 1 }, [rpc(3, "ping")], { jsonrpc: "2.0", id: 4, result: {} }]) {
+    const response = await a.call(message);
+    assert.deepEqual([response.status, json(response).error.code], [400, -32600], JSON.stringify(message));
+  }
+});
+
+test("the handshake opens a bound session, and only handshake and tool methods pass", async () => {
+  const w = world();
+  const init = await w.gateway.handle(request(rpc(1, "initialize", initParams())));
+  const session = init.headers["mcp-session-id"];
+  assert.match(session, /^[A-Za-z0-9_-]{22}$/);
+  assert.deepEqual(json(init), { jsonrpc: "2.0", id: 1, result: { protocolVersion: LATEST, capabilities: { tools: {} },
+    serverInfo: { name: "ai-office-test-task-gateway", version: "0.1.0" } } });
+  const version = LATEST;
+  const call = (message, options) => w.gateway.handle(request(message, { session, version, ...options }));
+  // Tools wait for notifications/initialized; ping does not.
+  assert.equal(json(await call(rpc(2, "tools/list"))).error.code, -32600);
+  assert.deepEqual(json(await call(rpc(3, "ping"))).result, {});
+  assert.equal((await call(note("notifications/initialized"))).status, 202);
+  const list = json(await call(rpc(4, "tools/list")));
+  assert.deepEqual(list.result.tools.map(item => item.name), GATEWAY_TOOLS.map(item => item.name));
+  for (const item of list.result.tools) assert.equal(item.inputSchema.additionalProperties, false);
+  for (const method of ["resources/list", "prompts/list", "logging/setLevel", "completion/complete", "sampling/createMessage",
+    "tools/unknown", "initialize/x"]) {
+    assert.equal(json(await call(rpc(5, method))).error.code, -32601, method);
+  }
+  for (const message of [note("notifications/cancelled", { requestId: 1 }), note("notifications/progress"), note("ping"),
+    rpc(6, "notifications/initialized"), rpc(7, "initialize", initParams())]) {
+    assert.equal((await call(message)).status, 400, message.method);
+  }
+  // Session and version headers are exact.
+  assert.equal((await call(rpc(8, "ping"), { session: undefined, version: undefined })).status, 400);
+  assert.equal((await call(rpc(8, "ping"), { session: "A".repeat(22) })).status, 404);
+  assert.equal((await call(rpc(8, "ping"), { session: "short" })).status, 400);
+  assert.equal((await call(rpc(8, "ping"), { version: undefined })).status, 400);
+  assert.equal((await call(rpc(8, "ping"), { version: "2024-11-05" })).status, 400);
+  assert.equal((await call(rpc(8, "ping"), { bearer: BEARERS.dot })).status, 404);
+  // An unsupported requested version gets the latest supported one; a supported one is kept.
+  const old = await w.gateway.handle(request(rpc(9, "initialize", initParams("2024-11-05")), { bearer: BEARERS.dot }));
+  assert.equal(json(old).result.protocolVersion, LATEST);
+  const kept = await w.gateway.handle(request(rpc(10, "initialize", initParams(GATEWAY_PROTOCOL_VERSIONS[0])), { bearer: BEARERS.grok }));
+  assert.equal(json(kept).result.protocolVersion, GATEWAY_PROTOCOL_VERSIONS[0]);
+  for (const params of [{ ...initParams(), extra: 1 }, { ...initParams(), clientInfo: { name: "x" } }, { capabilities: {} }]) {
+    assert.equal(json(await w.gateway.handle(request(rpc(11, "initialize", params), { bearer: BEARERS.grok }))).error.code, -32602);
+  }
+  // DELETE ends the session.
+  assert.equal((await w.gateway.handle(request(undefined, { method: "DELETE", session, version }))).status, 204);
+  assert.equal((await call(rpc(12, "ping"))).status, 404);
+  assert.equal((await w.gateway.handle(request(undefined, { method: "DELETE" }))).status, 400);
+  assert.deepEqual(w.fake.ops(), []);
+});
+
+test("session counts, idle time and lifetime are bounded", async () => {
+  const w = world();
+  await open(w.gateway, BEARERS.claude);
+  await open(w.gateway, BEARERS.claude);
+  assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams())))).status, 429);
+  await open(w.gateway, BEARERS.dot);
+  await open(w.gateway, BEARERS.dot);
+  assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }))).status, 429);
+  assert.equal(w.gateway.sessionCount(), 4);
+  w.clock.advance(LIMITS.sessionIdleMs);
+  assert.equal((await w.gateway.handle(request(rpc(1, "ping")))).status, 400);
+  assert.equal(w.gateway.sessionCount(), 0);
+  const kept = await open(w.gateway, BEARERS.grok);
+  for (let at = 0; at + LIMITS.sessionIdleMs / 2 < LIMITS.sessionMaxMs; at += LIMITS.sessionIdleMs / 2) {
+    w.clock.advance(LIMITS.sessionIdleMs / 2);
+    // A fresh minute, so the rate limit is not what ends it.
+    assert.equal((await kept.call(rpc(2, "ping"))).status, 200);
+  }
+  w.clock.advance(LIMITS.sessionIdleMs / 2);
+  assert.equal((await kept.call(rpc(3, "ping"))).status, 404);
+});
+
+test("the five tools reach the gate with exactly their input, and nothing else does", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  let id = 10;
+  for (const item of GATEWAY_TOOLS) {
+    const response = json(await a.call(tool(id++, item.name, ARGS[item.name])));
+    assert.deepEqual(JSON.parse(response.result.content[0].text), { ok: true, op: item.operation, seat: "claude" });
+    assert.equal(response.result.isError, undefined);
+  }
+  assert.deepEqual(w.fake.ops(), GATEWAY_TOOLS.map(item => [item.operation, ARGS[item.name]]));
+  w.fake.calls.length = 0;
+  // Unknown tools and bad input never reach an operation.
+  for (const message of [tool(1, "office_meeting_reply", {}), tool(2, "office_grant_issue", {}),
+    rpc(3, "tools/call", { name: "office_task_read" , arguments: ARGS.office_task_read, extra: 1 })]) {
+    assert.equal(json(await a.call(message)).error.code, -32602);
+  }
+  const bad = [
+    ["office_task_read", { taskId: "t", roomId: "room-test-a" }], ["office_task_read", { taskId: "-t" }],
+    ["office_task_read", {}], ["office_task_read", undefined], ["office_event_read", { taskId: "t", attempt: 0, eventId: "e" }],
+    ["office_inbox_read", { cursor: null, limit: 51 }], ["office_inbox_read", { cursor: "", limit: 1 }],
+    ["office_inbox_ack", { ackCursor: "x".repeat(65) }], ["office_task_write", { ...ARGS.office_task_write, synthetic: false }],
+    ["office_task_write", { ...ARGS.office_task_write, seat: "dot" }], ["office_task_write", { ...ARGS.office_task_write, payload: [] }],
+  ];
+  for (const [name, args] of bad) {
+    const response = json(await a.call(tool(4, name, args)));
+    assert.equal(response.result.isError, true, name + JSON.stringify(args));
+    assert.deepEqual(JSON.parse(response.result.content[0].text), { code: "E_INVALID_REQUEST", status: 400 });
+  }
+  assert.deepEqual(w.fake.ops(), []);
+  // Gate errors leave as fixed codes only.
+  w.fake.failWith = Object.assign(new Error("version"), { code: "E_VERSION_CONFLICT", status: 409, currentVersion: 3, detail: "x" });
+  assert.deepEqual(JSON.parse(json(await a.call(tool(5, "office_task_write", ARGS.office_task_write))).result.content[0].text),
+    { code: "E_VERSION_CONFLICT", status: 409, currentVersion: 3 });
+  w.fake.failWith = Object.assign(new Error("connection string postgres://secret"), { code: "ECONNREFUSED" });
+  const hidden = await a.call(tool(6, "office_task_read", ARGS.office_task_read));
+  assert.deepEqual(JSON.parse(json(hidden).result.content[0].text), { code: "E_DENIED" });
+  assert.ok(!hidden.body.includes("secret"));
+});
+
+test("revocation and lost scopes apply on the very next request", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  const d = await open(w.gateway, BEARERS.dot);
+  w.fake.creds.get(BEARERS.claude).scopes = ["office.task:read"];
+  assert.deepEqual(json(await a.call(rpc(2, "tools/list"))).result.tools.map(item => item.name),
+    ["office_task_read", "office_event_read"]);
+  assert.equal(json(await a.call(tool(3, "office_inbox_read", ARGS.office_inbox_read))).error.code, -32602);
+  w.fake.creds.delete(BEARERS.claude);
+  const denied = await a.call(rpc(4, "ping"));
+  assert.deepEqual([denied.status, denied.headers["www-authenticate"]], [401, "Bearer"]);
+  assert.equal(w.gateway.sessionCount(), 1);
+  // Restored, the old session is still gone.
+  w.fake.creds.set(BEARERS.claude, { seat: "claude", scopes: ALL });
+  assert.equal((await a.call(rpc(5, "ping"))).status, 404);
+  // Revoked between inspection and the operation: 401, and the session ends.
+  const realWrite = w.fake.gate.readTask;
+  w.fake.gate.readTask = async (bearer, input) => { w.fake.creds.delete(BEARERS.dot); return realWrite(bearer, input); };
+  assert.equal((await d.call(tool(6, "office_task_read", ARGS.office_task_read))).status, 401);
+  assert.equal(w.gateway.sessionCount(), 0);
+});
+
+test("per-credential and failed-authentication rates are bounded", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  for (let i = 2; i < LIMITS.requestsPerMinute; i++) assert.equal((await a.call(rpc(i, "ping"))).status, 200, String(i));
+  const limited = await a.call(rpc(99, "ping"));
+  assert.equal(limited.status, 429);
+  // Another credential is not affected, and a new minute starts over.
+  const d = await open(w.gateway, BEARERS.dot);
+  assert.equal((await d.call(rpc(2, "ping"))).status, 200);
+  w.clock.advance(MINUTE);
+  assert.equal((await a.call(rpc(100, "ping"))).status, 200);
+  // Unknown credentials: after the limit they are refused without asking the gate.
+  const stranger = n => "aot_" + String(n).padStart(43, "x");
+  for (let i = 0; i < LIMITS.failedAuthPerMinute; i++) {
+    assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: stranger(i) }))).status, 401);
+  }
+  const before = w.fake.calls.length;
+  assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: stranger(99) }))).status, 429);
+  assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }))).status, 429);
+  assert.equal(w.fake.calls.length, before);
+  // A credential with a live session keeps working.
+  assert.equal((await a.call(rpc(101, "ping"))).status, 200);
+  w.clock.advance(MINUTE);
+  assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }))).status, 200);
+});
+
+test("a gate that does not answer is cut off at the call timeout", async () => {
+  const w = world();
+  const a = await open(w.gateway);
+  for (const hang of ["inspect", "readTask"]) {
+    w.fake.hang = hang;
+    const calls = w.fake.calls.length;
+    const pending = a.call(tool(2, "office_task_read", ARGS.office_task_read));
+    // Advance only once the hanging call itself has started.
+    const started = () => w.fake.calls.slice(calls).some(([name]) => name === hang) && w.clock.pending() === 1;
+    for (let i = 0; i < 50 && !started(); i++) await turn();
+    assert.ok(started(), hang);
+    w.clock.advance(LIMITS.callTimeoutMs);
+    const response = await pending;
+    assert.equal(response.status, 504, hang);
+    assert.equal(w.logs.at(-1).reason, "gate_timeout");
+    w.fake.hang = null;
+    w.clock.advance(MINUTE);
+  }
+  assert.equal(w.clock.pending(), 0);
+});
+
+test("logs and refusals carry no bearer, session ID, header, body or gate content", async () => {
+  const w = world();
+  const canary = "CANARY7f3a";
+  const secretBearer = "aot_" + canary + "x".repeat(43 - canary.length);
+  w.fake.creds.set(secretBearer, { seat: "grok", scopes: ALL });
+  const a = await open(w.gateway, secretBearer);
+  const responses = [];
+  const send = async options => responses.push(await w.gateway.handle(request(undefined, options)));
+  await send({ body: Buffer.from(`{"${canary}":`) });
+  await send({ headers: { "user-agent": canary, "x-forwarded-for": canary, "cf-ray": canary }, body: Buffer.from(JSON.stringify(rpc(canary, "ping"))), session: a.session, version: a.version, bearer: secretBearer });
+  await send({ headers: { origin: "https://" + canary + ".invalid" } });
+  await send({ headers: { cookie: canary } });
+  await send({ bearer: "aot_" + canary + "y".repeat(43 - canary.length), body: Buffer.from(JSON.stringify(rpc(1, "ping"))) });
+  await send({ path: "/" + canary });
+  await send({ session: canary.padEnd(22, "z"), version: a.version, bearer: secretBearer, body: Buffer.from(JSON.stringify(rpc(1, "ping"))) });
+  w.fake.failWith = Object.assign(new Error(canary), { code: "E_" + "X", status: 500, detail: canary });
+  responses.push(await a.call(tool(2, "office_task_read", { taskId: canary })));
+  await send({ method: "DELETE", session: a.session, version: a.version, bearer: secretBearer });
+  const text = JSON.stringify(w.logs);
+  for (const secret of [canary, a.session, "Bearer"]) assert.ok(!text.includes(secret), secret);
+  for (const entry of w.logs) assert.deepEqual(Object.keys(entry), ["request", "status", "reason"]);
+  for (const response of responses) {
+    // A ping reply echoes its own id only; everything else stays out of the body and headers.
+    const visible = JSON.stringify({ ...response, body: response.body?.replace(`"id":"${canary}"`, "") });
+    assert.ok(!visible.includes(canary), visible.slice(0, 120));
+  }
+});
+
+test("the tool table matches the existing five task tools", async () => {
+  const source = await readFile(new URL("../src/portable-office-task-mcp.mjs", import.meta.url), "utf8");
+  const existing = [...source.matchAll(/\["(office_[a-z_]+)", "([A-Za-z]+)", "([a-z.:]+)"/g)].map(match => match.slice(1));
+  assert.deepEqual(GATEWAY_TOOLS.map(item => [item.name, item.operation, item.scope]), existing);
+  assert.equal(existing.length, 5);
+});
+
+/** Fake Node request and response objects for the listener. */
+function fakeReq({ method = "POST", url = "/mcp", headers, chunks, stall = false }) {
+  // A stalled stream sends its chunks and then never ends.
+  const stream = stall ? new Readable({ read() {} }) : Readable.from(chunks ?? []);
+  if (stall) for (const chunk of chunks ?? []) stream.push(chunk);
+  return Object.assign(stream, { method, url, rawHeaders: headers.flat() });
+}
+function fakeRes() {
+  const res = { status: 0, headers: null, body: undefined, ended: null };
+  res.ended = new Promise(resolve => {
+    res.writeHead = (status, headers) => { res.status = status; res.headers = headers; };
+    res.end = body => { res.body = body; resolve(); };
+  });
+  return res;
+}
+const rawHeaders = (body, extra = []) => [["Host", HOST], ["Authorization", "Bearer " + BEARERS.claude],
+  ["Content-Type", "application/json"], ["Accept", "application/json, text/event-stream"], ["Content-Length", String(body.length)],
+  ["Connection", "keep-alive"], ...extra];
+
+test("the Node listener bounds the body, header count and duplicates, and never listens", async () => {
+  const w = world();
+  const listener = createGatewayNodeListener(w.gateway, { maxBodyBytes: LIMITS.maxBodyBytes, bodyTimeoutMs: 50, maxHeaderCount: 16 });
+  const run = async options => {
+    const res = fakeRes();
+    await listener(fakeReq(options), res);
+    await res.ended;
+    return res;
+  };
+  const body = Buffer.from(JSON.stringify(rpc(1, "initialize", initParams())));
+  const ok = await run({ headers: rawHeaders(body), chunks: [body.subarray(0, 10), body.subarray(10)] });
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers["mcp-session-id"], /^[A-Za-z0-9_-]{22}$/);
+  const cases = [
+    [{ headers: rawHeaders(body, [["Transfer-Encoding", "chunked"]]), chunks: [body] }, 411],
+    [{ headers: rawHeaders(body).filter(([name]) => name !== "Content-Length"), chunks: [body] }, 411],
+    [{ headers: rawHeaders(Buffer.alloc(LIMITS.maxBodyBytes + 1)), chunks: [body] }, 413],
+    [{ headers: rawHeaders(body), chunks: [body, Buffer.from(" ")] }, 400],
+    [{ headers: rawHeaders(Buffer.alloc(body.length + 5)), chunks: [body] }, 400],
+    [{ headers: rawHeaders(body), stall: true }, 408],
+    // More than declared is refused as it arrives, not after the sender stops.
+    [{ headers: rawHeaders(body), chunks: [body, Buffer.alloc(1024, 0x20)], stall: true }, 400],
+    [{ headers: rawHeaders(body, [["Authorization", "Bearer " + BEARERS.dot]]), chunks: [body] }, 400],
+    [{ headers: rawHeaders(body, [["Mcp-Session-Id", "a"], ["mcp-session-id", "b"]]), chunks: [body] }, 400],
+    [{ headers: rawHeaders(body, Array.from({ length: 11 }, (_, i) => ["X-Pad-" + i, "1"])), chunks: [body] }, 400],
+    [{ method: "GET", headers: rawHeaders(Buffer.alloc(0)) }, 405],
+    [{ url: "/mcp?debug=1", headers: rawHeaders(body), chunks: [body] }, 404],
+  ];
+  for (const [options, status] of cases) assert.equal((await run(options)).status, status, JSON.stringify(options.headers.at(-1)));
+  for (const change of [{ maxBodyBytes: 0 }, { maxBodyBytes: GATEWAY_LIMIT_BOUNDS.maxBodyBytes + 1 }, { bodyTimeoutMs: 0 },
+    { maxHeaderCount: 65 }]) {
+    assert.throws(() => createGatewayNodeListener(w.gateway, { maxBodyBytes: 10, bodyTimeoutMs: 10, maxHeaderCount: 10, ...change }),
+      TypeError);
+  }
+  assert.throws(() => createGatewayNodeListener({}, { maxBodyBytes: 10, bodyTimeoutMs: 10, maxHeaderCount: 10 }), TypeError);
+});

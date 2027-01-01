@@ -1,0 +1,61 @@
+{
+  "name": "ai-office-real-seat-test-topology",
+  "services": {
+    "mcp-gateway": {
+      "profiles": ["topology-stub"],
+      "image": "ai-office-mcp-gateway:unbuilt",
+      "pull_policy": "never",
+      "environment": { "AI_OFFICE_GATEWAY_ENABLED": "false" },
+      "networks": ["edge", "core"],
+      "read_only": true,
+      "tmpfs": ["/tmp:size=16m,mode=1777"],
+      "init": true,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "user": "999:999",
+      "cpus": 1.0,
+      "mem_limit": "256m",
+      "pids_limit": 64,
+      "restart": "no"
+    },
+    "runtime": {
+      "profiles": ["topology-stub"],
+      "image": "ai-office-runtime-core:unbuilt",
+      "pull_policy": "never",
+      "networks": ["core", "db"],
+      "read_only": true,
+      "tmpfs": ["/tmp:size=64m,mode=1777"],
+      "init": true,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "user": "999:999",
+      "cpus": 2.0,
+      "mem_limit": "512m",
+      "pids_limit": 128,
+      "restart": "no"
+    },
+    "postgres": {
+      "profiles": ["topology-stub"],
+      "image": "docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57",
+      "pull_policy": "never",
+      "networks": ["db"],
+      "volumes": ["office-test-pg:/var/lib/postgresql/data"],
+      "init": true,
+      "cap_drop": ["ALL"],
+      "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
+      "security_opt": ["no-new-privileges:true"],
+      "cpus": 1.0,
+      "mem_limit": "512m",
+      "pids_limit": 128,
+      "restart": "no"
+    }
+  },
+  "networks": {
+    "edge": { "internal": true },
+    "core": { "internal": true },
+    "db": { "internal": true }
+  },
+  "volumes": {
+    "office-test-pg": {}
+  }
+}
