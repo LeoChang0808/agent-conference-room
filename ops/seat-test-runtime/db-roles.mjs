@@ -35,13 +35,31 @@ const LIMITS = { [CORE_ROLE]: 12, [ACCOUNT_ROLE]: 6 };
 const coded = code => Object.assign(new Error(code), { code });
 
 /**
- * The hook for package E: functions seat_account may EXECUTE once they exist,
- * by qualified name. Each must be a single function of that name (its actual
- * signature is reported), SECURITY DEFINER with a fixed search_path, owned by a
- * superuser (the operator), and not executable by PUBLIC; otherwise the migration
- * fails closed (E_FUNCTION_UNSAFE). Absent functions are skipped.
+ * The hook for package E: functions seat_account may EXECUTE once they exist.
+ * Each is granted only when package E's own reviewed check, loaded from E's
+ * module, reports it "current" (exact signature, exact body, SECURITY DEFINER,
+ * search_path exactly pg_catalog, pg_temp, owner, no PUBLIC EXECUTE, no
+ * overload), and this module's own checks agree. A function of that name with
+ * no reviewed check available, or any other state, fails closed
+ * (E_FUNCTION_UNSAFE) and nothing is granted. Absent functions are skipped.
  */
-export const ACCOUNT_FUNCTIONS = Object.freeze(["account_synthetic.consume_owner_claim"]);
+export const ACCOUNT_FUNCTIONS = Object.freeze([Object.freeze({
+  name: "account_synthetic.consume_owner_claim",
+  signature: "account_synthetic.consume_owner_claim(text,text,text,text,text)",
+  module: "../../cloudflare-room/src/office-account-owner-bootstrap.mjs",
+  check: "consumeFunctionState",
+})]);
+
+/** E's reviewed check, consumeFunctionState(client), or null when its module or export is not in this tree. */
+export async function loadFunctionCheck(hook) {
+  try {
+    const module = await import(new URL(hook.module, import.meta.url).href);
+    return typeof module[hook.check] === "function" ? module[hook.check] : null;
+  } catch (error) {
+    if (error?.code === "ERR_MODULE_NOT_FOUND") return null;
+    throw error;
+  }
+}
 
 const TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
 // The refresh and logout stores lock these rows with SELECT ... FOR SHARE, which needs UPDATE on some
@@ -227,23 +245,28 @@ const sorted = value => Array.isArray(value) ? [...value].sort() :
   value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : value;
 const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
 
-/** The hook functions that exist, checked: one per name, SECURITY DEFINER, fixed search_path, superuser-owned, no PUBLIC EXECUTE. */
-async function hookFunctions(client, role, functions) {
+/**
+ * The hook functions that exist and pass E's reviewed check and this module's own:
+ * one function of that name, SECURITY DEFINER, proconfig exactly search_path=pg_catalog, pg_temp,
+ * the expected signature, no PUBLIC EXECUTE. Returns the signatures to grant.
+ */
+async function hookFunctions(client, role, functions, loadCheck) {
   const present = [];
-  for (const name of role === ACCOUNT_ROLE ? functions : []) {
-    const [schema, fname] = name.split(".");
+  for (const hook of role === ACCOUNT_ROLE ? functions : []) {
+    const [schema, name] = hook.name.split(".");
     const { rows } = await client.query(`SELECT p.oid::regprocedure::text AS sig, p.prosecdef::text AS definer,
-        (SELECT rolsuper FROM pg_catalog.pg_roles WHERE oid = p.proowner)::text AS super_owner,
-        (SELECT count(*) FROM pg_catalog.unnest(coalesce(p.proconfig, '{}')) c WHERE c LIKE 'search\\_path=%')::text AS path,
+        pg_catalog.array_to_string(p.proconfig, '|') AS config,
         pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_execute
       FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = $1 AND p.proname = $2`, [schema, fname]);
+      WHERE n.nspname = $1 AND p.proname = $2`, [schema, name]);
     if (!rows.length) continue;
+    const check = await loadCheck(hook);
+    if (typeof check !== "function") throw coded("E_FUNCTION_UNSAFE");
+    const state = await check(client);
     const [row] = rows;
-    if (rows.length !== 1 || row.definer !== "true" || row.super_owner !== "true" || row.path !== "1" || row.public_execute !== "false") {
-      throw coded("E_FUNCTION_UNSAFE");
-    }
-    present.push(row.sig);
+    if (state !== "current" || rows.length !== 1 || row.sig !== hook.signature || row.definer !== "true" ||
+      row.config !== "search_path=pg_catalog, pg_temp" || row.public_execute !== "false") throw coded("E_FUNCTION_UNSAFE");
+    present.push(hook.signature);
   }
   return present;
 }
@@ -278,7 +301,8 @@ async function checkPolicies(client) {
  * its effective privileges in the same transaction. The account role needs the
  * Account board table (account migrate) first. Returns { role, status, functions? }.
  */
-export async function migrateRole({ pool, role, password, database = DATABASE, functions = ACCOUNT_FUNCTIONS }) {
+export async function migrateRole({ pool, role, password, database = DATABASE, functions = ACCOUNT_FUNCTIONS,
+  loadCheck = loadFunctionCheck }) {
   if (![CORE_ROLE, ACCOUNT_ROLE].includes(role)) throw new TypeError("Unknown role");
   const verifier = scramVerifier(password);
   if (!VERIFIER.test(verifier)) throw coded("E_VERIFIER");
@@ -316,7 +340,7 @@ export async function migrateRole({ pool, role, password, database = DATABASE, f
             WHEN (current_user = '${ACCOUNT_ROLE}') EXECUTE FUNCTION ${fn}()`);
         }
       }
-      const hooks = await hookFunctions(client, role, functions);
+      const hooks = await hookFunctions(client, role, functions, loadCheck);
       for (const signature of hooks) await client.query(`GRANT EXECUTE ON FUNCTION ${signature} TO ${role}`);
       // Row-level security on room_records; the superuser owner bypasses it, the roles do not.
       // Once any policy exists, row-level security switched off by someone is refused, not switched back on.

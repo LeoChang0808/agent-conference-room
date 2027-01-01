@@ -166,21 +166,55 @@ test("least-privilege core and account roles on a real PostgreSQL", async t => {
     assert.equal((await query(su, "SELECT revoked_at::text AS r FROM account_synthetic.account_sessions WHERE token_hash = $1", [token])).rows[0].r, "1000");
   });
 
-  await t.test("package E's function gets EXECUTE only when it is narrow, and nothing more", async () => {
+  await t.test("a same-name function is never granted without E's reviewed check saying current", async () => {
     const make = extra => query(su, `CREATE OR REPLACE FUNCTION account_synthetic.consume_owner_claim(p_environment text, p_office_id text,
       p_claim_hash text, p_token_hash text, p_csrf_hash text) RETURNS bigint LANGUAGE sql ${extra} AS 'SELECT 1::bigint'`);
+    const migrate = loadCheck => migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB,
+      ...(loadCheck ? { loadCheck } : {}) });
     await make("SECURITY DEFINER SET search_path = pg_catalog, pg_temp");
-    assert.equal(await code(migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB })), "E_FUNCTION_UNSAFE",
-      "PUBLIC can still execute it");
     await query(su, "REVOKE ALL ON FUNCTION account_synthetic.consume_owner_claim(text, text, text, text, text) FROM PUBLIC");
-    assert.deepEqual(await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB }),
-      { role: ACCOUNT_ROLE, status: "present", functions: ["account_synthetic.consume_owner_claim(text,text,text,text,text)"] });
-    assert.equal((await query(open(ACCOUNT_ROLE), "SELECT account_synthetic.consume_owner_claim('test', 'o', 'c', 't', 's')::text AS v")).rows[0].v, "1");
-    await make("SET search_path = pg_catalog, pg_temp");
-    assert.equal(await code(migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB })), "E_FUNCTION_UNSAFE",
-      "not SECURITY DEFINER");
+    // No reviewed check available, or E's check says unexpected: refused, nothing granted.
+    assert.equal(await code(migrate(async () => null)), "E_FUNCTION_UNSAFE", "no reviewed check");
+    assert.equal(await code(migrate(async () => async () => "unexpected")), "E_FUNCTION_UNSAFE", "E's check says unexpected");
+    // Even a check that says current is overruled when this module's own checks disagree.
+    await query(su, "ALTER FUNCTION account_synthetic.consume_owner_claim(text, text, text, text, text) SET search_path = public, pg_temp");
+    assert.equal(await code(migrate(async () => async () => "current")), "E_FUNCTION_UNSAFE", "search_path tampered");
+    await query(su, "ALTER FUNCTION account_synthetic.consume_owner_claim(text, text, text, text, text) SET search_path = pg_catalog, pg_temp");
+    await query(su, "CREATE FUNCTION account_synthetic.consume_owner_claim(p text) RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT 2::bigint'");
+    assert.equal(await code(migrate(async () => async () => "current")), "E_FUNCTION_UNSAFE", "overload");
+    await query(su, "DROP FUNCTION account_synthetic.consume_owner_claim(text)");
+    const execute = async () => (await query(su, `SELECT pg_catalog.has_function_privilege('seat_account',
+      'account_synthetic.consume_owner_claim(text, text, text, text, text)', 'EXECUTE')::text AS x`)).rows[0].x;
+    assert.equal(await execute(), "false", "the dummy was never granted");
     await query(su, "DROP FUNCTION account_synthetic.consume_owner_claim(text, text, text, text, text)");
-    assert.equal((await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB })).functions, "none");
+    assert.equal((await migrate()).functions, "none");
+  });
+
+  await t.test("the real package E function is granted only in its exact reviewed shape", async t2 => {
+    const e = await import("../../cloudflare-room/src/office-account-owner-bootstrap.mjs").catch(() => null);
+    if (typeof e?.consumeFunctionState !== "function" || typeof e?.migrateOwnerBootstrap !== "function") {
+      t2.skip("package E's module with consumeFunctionState is not in this tree; verified on the combined tree");
+      return;
+    }
+    const migrate = () => migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB });
+    const sig = "account_synthetic.consume_owner_claim(text, text, text, text, text)";
+    await e.migrateOwnerBootstrap({ pool: su });
+    assert.deepEqual(await migrate(), { role: ACCOUNT_ROLE, status: "present", functions: ["account_synthetic.consume_owner_claim(text,text,text,text,text)"] });
+    assert.equal((await query(su, `SELECT pg_catalog.has_function_privilege('seat_account', '${sig}', 'EXECUTE')::text AS x`)).rows[0].x, "true");
+    // Tampered search_path, then tampered body: refused, and the migration changes nothing.
+    await query(su, `ALTER FUNCTION ${sig} SET search_path = public, pg_temp`);
+    assert.equal(await code(migrate()), "E_FUNCTION_UNSAFE", "search_path");
+    await query(su, `ALTER FUNCTION ${sig} SET search_path = pg_catalog, pg_temp`);
+    assert.equal((await migrate()).status, "present");
+    const { rows: [def] } = await query(su, `SELECT pg_catalog.pg_get_functiondef('${sig}'::regprocedure) AS d`);
+    const tampered = def.d.replace(/\$function\$([\s\S]*)\$function\$/, (all, body) => "$function$" + body.replace(/BEGIN/, "BEGIN\n  PERFORM 1;") + "$function$");
+    assert.notEqual(tampered, def.d);
+    await query(su, tampered);
+    assert.equal(await code(migrate()), "E_FUNCTION_UNSAFE", "body");
+    await query(su, def.d);
+    assert.equal((await migrate()).functions[0], "account_synthetic.consume_owner_claim(text,text,text,text,text)");
+    // seat_account still has nothing on the claims table or INSERT on sessions.
+    assert.equal(await code(query(open(ACCOUNT_ROLE), "SELECT 1 FROM account_synthetic.account_session_claims")), "42501");
   });
 
   await t.test("anything broader than the list, through PUBLIC or the role itself, fails closed and is left as it is", async () => {
@@ -231,7 +265,9 @@ test("least-privilege core and account roles on a real PostgreSQL", async t => {
         v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort()) : v));
       const effective = await effectivePrivileges(client, ACCOUNT_ROLE);
       assert.deepEqual(norm({ tables: effective.tables, columns: effective.columns }), norm(expectedPrivileges()[ACCOUNT_ROLE]));
-      assert.deepEqual(effective.functions, []);
+      // Only the hook function (present where package E's module is), nothing else executable.
+      const last = await migrateRole({ pool: su, role: ACCOUNT_ROLE, password: PASSWORD.account, database: DB });
+      assert.deepEqual(effective.functions, last.functions === "none" ? [] : last.functions);
     } finally {
       client.release();
     }
