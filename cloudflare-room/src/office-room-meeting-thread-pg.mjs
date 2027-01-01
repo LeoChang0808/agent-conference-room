@@ -1,7 +1,7 @@
 // N7 persistence only, default off. No routes, task creation, grants or provider calls.
 // Operator applies the reviewed predicate migration separately; only the core role
 // gets EXECUTE when a future wiring enables it. Account does not see these records.
-import { createRoomMeetingThreads, MeetingError, readMeetingThread } from "./office-room-meeting-thread.mjs";
+import { createRoomMeetingThreads, meetingAuthorityMatches, MeetingError, readMeetingThread } from "./office-room-meeting-thread.mjs";
 import { createSeatCredentialTaskGate } from "./office-room-seat-credential.mjs";
 import { inRoomTransaction } from "./office-room-task-request-triage.mjs";
 import { TEST_SEAT_OFFICE, TEST_SEAT_ROOM } from "./office-account-test-seat-board.mjs";
@@ -127,13 +127,26 @@ export function createPgRoomMeetingThreads({ pool, environment, officeId, roomId
   const meetingRecordCheck = (value, partition, requestId) => readMeetingThread(value, partition, requestId) === value;
   const runInRoom = work => inRoomTransaction(pool, scope, async ({ query, openStore }) => {
     const seatGate = createSeatCredentialTaskGate({ openStore, ...scope, now, enabled: true, profile: "test-seat",
-      limits: gate.limits, requestsPerMinute: gate.requestsPerMinute, cursorTtlMs: gate.cursorTtlMs, checkpoint: gate.checkpoint });
+      limits: gate.limits, requestsPerMinute: gate.requestsPerMinute, cursorTtlMs: gate.cursorTtlMs, checkpoint: gate.checkpoint, internalMeetingAuthority: true });
     const port = openStore({ ...scope, enabled: true, meetingRecordCheck });
     let inspected;
+    let writtenPin;
+    let observedPin;
     const result = await port.transaction(async tx => {
       const value = await work({
-        get: tx.get,
-        put: tx.put,
+        get: async record => {
+          const value = await tx.get(record);
+          if (record.startsWith("meeting-thread:")) observedPin = value?.authority;
+          return value;
+        },
+        put: async (record, value) => {
+          await tx.put(record, value);
+          if (record.startsWith("meeting-thread:")) writtenPin = value.authority;
+        },
+        authority: () => {
+          if (!inspected) fail("E_UNEXPECTED_RESULT");
+          return seatGate.meetingAuthority(inspected.bearer);
+        },
         inspect: async bearer => {
           const who = await seatGate.inspect(bearer);
           inspected = { bearer, who };
@@ -149,9 +162,17 @@ export function createPgRoomMeetingThreads({ pool, environment, officeId, roomId
       if (!inspected) fail("E_UNEXPECTED_RESULT");
       const fresh = await seatGate.inspect(inspected.bearer);
       if (fresh.seat !== inspected.who.seat || fresh.scopes.join(",") !== inspected.who.scopes.join(",")) fail("E_FORBIDDEN", 403);
+      // The actor and every pinned contributor must still be valid at the final
+      // transaction boundary. Also refresh "current" historical-read/replay status
+      // rather than suggesting a now-expired zero-write replay is newly authorized.
+      if (writtenPin !== undefined || value.authorityStatus === "current") {
+        const snapshot = await seatGate.meetingAuthority(inspected.bearer);
+        if (writtenPin !== undefined && !meetingAuthorityMatches(writtenPin, snapshot)) fail("E_MEETING_AUTHORITY_STALE", 409);
+        if (writtenPin === undefined && !meetingAuthorityMatches(observedPin, snapshot)) return { ...value, authorityStatus: "stale" };
+      }
       return value;
     });
     return result;
   });
-  return createRoomMeetingThreads({ ...scope, runInRoom, now, enabled, ...(limits === undefined ? {} : { limits }) });
+  return createRoomMeetingThreads({ ...scope, runInRoom, now, enabled, authorityRequired: true, ...(limits === undefined ? {} : { limits }) });
 }

@@ -20,6 +20,7 @@ export const MEETING_LIMITS = Object.freeze({ maxThreads: 20, agenda: 2000, text
   review: 2000, unresolved: 500, unresolvedItems: 8, summary: 4000, title: 200, acceptanceText: 400, acceptanceItems: 8,
   workstreams: 6, evidenceItems: 9, log: 200 });
 const SCHEMA = "ai-office.meeting-thread.v1";
+const AUTHORITY_SCHEMA = "ai-office.meeting-thread.v2";
 const INDEX = "meeting-thread-index";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -104,14 +105,29 @@ function planFor(input, thread, limits) {
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const positive = at => Number.isSafeInteger(at) && at > 0;
+/** Only a non-secret monotonic generation and the three per-seat epochs. */
+function validAuthority(value, allowMissing = false) {
+  return exact(value, ["generation", "epochs"]) && positive(value.generation) && exact(value.epochs, MEETING_SEATS) &&
+    MEETING_SEATS.every(seat => positive(value.epochs[seat]) || allowMissing && value.epochs[seat] === null);
+}
+/** An internal pinned proof must match a currently valid all-seat snapshot, exactly.
+ * Used by the persistence adapter for the final pre-commit check as well as the model.
+ */
+export function meetingAuthorityMatches(pin, snapshot) {
+  return validAuthority(pin) && validAuthority(snapshot) && pin.generation === snapshot.generation &&
+    MEETING_SEATS.every(seat => pin.epochs[seat] === snapshot.epochs[seat]);
+}
 
 /** Checks a stored thread in full; anything else fails closed. */
 export function readMeetingThread(value, scope, requestId = value?.requestId) {
   const bad = () => fail("E_UNEXPECTED_STATE", 500);
   const keys = ["schema", "environment", "officeId", "roomId", "requestId", "agenda", "chair", "phase", "contributions", "decision",
     "openedAt", "version", "log"];
+  const bound = value?.schema === AUTHORITY_SCHEMA;
+  if (bound) keys.push("authority");
   const time = at => Number.isSafeInteger(at) && at >= 0;
-  if (!exact(value, keys) || value.schema !== SCHEMA || value.environment !== scope.environment || value.officeId !== scope.officeId ||
+  if (!exact(value, keys) || ![SCHEMA, AUTHORITY_SCHEMA].includes(value.schema) || (bound && !validAuthority(value.authority)) || value.environment !== scope.environment || value.officeId !== scope.officeId ||
     value.roomId !== scope.roomId || typeof value.requestId !== "string" || !UUID.test(value.requestId) || value.requestId !== requestId ||
     !text(value.agenda, MEETING_LIMITS.agenda) || value.chair !== "dot" || !MEETING_STATES.includes(value.phase) || !time(value.openedAt) ||
     !Number.isSafeInteger(value.version) || value.version < 1 || !Array.isArray(value.log) || !exact(value.contributions, MEETING_PHASES)) bad();
@@ -173,13 +189,16 @@ export function readMeetingThread(value, scope, requestId = value?.requestId) {
 /**
  * The meeting threads of one real-seat Test room. Each method takes the caller's seat bearer and one input object,
  * and runs in one call of runInRoom. Off unless enabled is exactly true.
+ * Authority is required by default. Explicit false is reserved for isolated v1 model
+ * compatibility tests; no v2 record can bypass it. The PG adapter is always strict.
  */
-export function createRoomMeetingThreads({ runInRoom, environment, officeId, roomId, now, enabled = false, limits = MEETING_LIMITS } = {}) {
+export function createRoomMeetingThreads({ runInRoom, environment, officeId, roomId, now, enabled = false, limits = MEETING_LIMITS, authorityRequired = true } = {}) {
   if (typeof runInRoom !== "function" || environment !== "test" || typeof officeId !== "string" || !TEST_OFFICE.test(officeId) ||
     typeof roomId !== "string" || !TEST_ROOM.test(roomId) || typeof now !== "function" || !object(limits) ||
     !Object.keys(MEETING_LIMITS).every(key => Number.isSafeInteger(limits[key]) && limits[key] >= 1 && limits[key] <= MEETING_LIMITS[key])) {
     throw new TypeError("An explicit real-seat Test room, its transaction, a clock and bounded limits are required");
   }
+  if (typeof authorityRequired !== "boolean") throw new TypeError("Authority requirement must be explicit");
   limits = Object.freeze({ ...limits });
   const scope = Object.freeze({ environment, officeId, roomId });
 
@@ -194,6 +213,27 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
     const stored = await tx.get(record(requestId));
     if (stored === undefined) fail("E_UNKNOWN_MEETING", 404);
     return readMeetingThread(plain(stored), scope, requestId);
+  }
+  async function authoritySnapshot(tx) {
+    if (typeof tx.authority !== "function") fail("E_MEETING_AUTHORITY_UNBOUND", 409);
+    const snapshot = await tx.authority();
+    if (!validAuthority(snapshot, true)) fail("E_UNEXPECTED_STATE", 500);
+    return snapshot;
+  }
+  async function authorityStatus(tx, thread) {
+    if (!authorityRequired && thread.schema !== AUTHORITY_SCHEMA) return undefined;
+    if (thread.schema !== AUTHORITY_SCHEMA) return "unbound";
+    return meetingAuthorityMatches(thread.authority, await authoritySnapshot(tx)) ? "current" : "stale";
+  }
+  async function requireCurrent(tx, thread) {
+    if (!authorityRequired && thread.schema !== AUTHORITY_SCHEMA) return;
+    const status = await authorityStatus(tx, thread);
+    if (status === "unbound") fail("E_MEETING_AUTHORITY_UNBOUND", 409);
+    if (status !== "current") fail("E_MEETING_AUTHORITY_STALE", 409);
+  }
+  async function withAuthority(tx, thread, result) {
+    const status = await authorityStatus(tx, thread);
+    return status === undefined ? result : { ...result, authorityStatus: status };
   }
   function write(tx, thread, seat, action, at) {
     if (thread.log.length >= limits.log) fail("E_MEETING_LIMIT", 429);
@@ -226,7 +266,7 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       if (stored !== undefined) {
         const thread = readMeetingThread(plain(stored), scope, input.requestId);
         if (thread.agenda !== input.agenda) fail("E_MEETING_EXISTS", 409);
-        return { ...view(thread), replayed: true };
+        return withAuthority(tx, thread, { ...view(thread), replayed: true });
       }
       if ((await tx.requestOpen(input.requestId)) !== true) fail("E_UNKNOWN_REQUEST", 404);
       const index = (await tx.get(INDEX)) ?? [];
@@ -234,12 +274,16 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
         fail("E_UNEXPECTED_STATE", 500);
       }
       if (index.length >= limits.maxThreads) fail("E_MEETING_LIMIT", 429);
+      const authority = authorityRequired ? await authoritySnapshot(tx) : undefined;
+      if (authorityRequired && !validAuthority(authority)) fail("E_MEETING_AUTHORITY_STALE", 409);
       const at = now();
-      const thread = { schema: SCHEMA, ...scope, requestId: input.requestId, agenda: input.agenda, chair: "dot", phase: "proposal",
-        contributions: Object.fromEntries(MEETING_PHASES.map(phase => [phase, {}])), decision: null, openedAt: at, version: 0, log: [] };
+      const thread = { schema: authorityRequired ? AUTHORITY_SCHEMA : SCHEMA, ...scope, requestId: input.requestId, agenda: input.agenda, chair: "dot", phase: "proposal",
+        contributions: Object.fromEntries(MEETING_PHASES.map(phase => [phase, {}])), decision: null, openedAt: at, version: 0, log: [],
+        ...(authorityRequired ? { authority } : {}) };
       await tx.put(INDEX, [...index, input.requestId]);
       await write(tx, thread, "dot", "opened", at);
-      return { ...view(thread), replayed: false };
+      await requireCurrent(tx, thread);
+      return authorityRequired ? { ...view(thread), replayed: false, authorityStatus: "current" } : { ...view(thread), replayed: false };
     });
   }
 
@@ -248,7 +292,8 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
     if (!exact(input, ["requestId"]) || typeof input.requestId !== "string" || !UUID.test(input.requestId)) invalid();
     return run(async tx => {
       await who(tx, bearer, "office.task:read", false);
-      return view(await load(tx, input.requestId));
+      const thread = await load(tx, input.requestId);
+      return withAuthority(tx, thread, view(thread));
     });
   }
 
@@ -264,9 +309,10 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       const mine = thread.contributions[input.phase][seat];
       if (mine) {
         if (!same(mine.content, content)) fail("E_ALREADY_SUBMITTED", 409);
-        return { phase: thread.phase, version: thread.version, replayed: true };
+        return withAuthority(tx, thread, { phase: thread.phase, version: thread.version, replayed: true });
       }
       if (thread.phase !== input.phase) fail("E_WRONG_PHASE", 409);
+      await requireCurrent(tx, thread);
       if ((await tx.requestOpen(input.requestId)) !== true) fail("E_REQUEST_NOT_PENDING", 409);
       const at = now();
       thread.contributions[input.phase][seat] = { seat, at, content };
@@ -274,7 +320,8 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
         thread.phase = MEETING_STATES[MEETING_STATES.indexOf(input.phase) + 1];
       }
       await write(tx, thread, seat, "contributed:" + input.phase, at);
-      return { phase: thread.phase, version: thread.version, replayed: false };
+      await requireCurrent(tx, thread);
+      return { phase: thread.phase, version: thread.version, replayed: false, ...(thread.schema === AUTHORITY_SCHEMA ? { authorityStatus: "current" } : {}) };
     });
   }
 
@@ -290,8 +337,9 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       if (thread.phase === "decided") {
         const { unresolved, decidedBy, decidedAt, ...earlier } = thread.decision;
         if (!same(earlier, plan)) fail("E_DECISION_CONFLICT", 409);
-        return { decision: structuredClone(thread.decision), version: thread.version, replayed: true };
+        return withAuthority(tx, thread, { decision: structuredClone(thread.decision), version: thread.version, replayed: true });
       }
+      await requireCurrent(tx, thread);
       if ((await tx.requestOpen(input.requestId)) !== true) fail("E_REQUEST_NOT_PENDING", 409);
       const at = now();
       // Every seat's unresolved disagreements stay with the decision; none is dropped.
@@ -299,7 +347,8 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       thread.decision = { ...plan, unresolved, decidedBy: "dot", decidedAt: at };
       thread.phase = "decided";
       await write(tx, thread, "dot", "decided", at);
-      return { decision: structuredClone(thread.decision), version: thread.version, replayed: false };
+      await requireCurrent(tx, thread);
+      return { decision: structuredClone(thread.decision), version: thread.version, replayed: false, ...(thread.schema === AUTHORITY_SCHEMA ? { authorityStatus: "current" } : {}) };
     });
   }
 

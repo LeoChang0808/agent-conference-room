@@ -131,12 +131,15 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     assert.equal(await code(threads.decide(a.bearer.grok, plan(requestId))), "E_FORBIDDEN");
     const result = await threads.decide(a.bearer.dot, plan(requestId));
     assert.equal(result.decision.decidedBy, "dot");
+    assert.equal(result.authorityStatus, "current");
+    assert.equal(Object.hasOwn(result, "authority"), false);
     assert.equal(result.decision.workstreams[1].delegate, "codex");
     assert.equal(await count("task:"), atStart);
     assert.equal(await count("event:"), 0);
     assert.equal(Number((await query(pool, "SELECT count(*)::int AS n FROM account_synthetic.account_task_request_decisions")).rows[0].n), 0);
     const fresh = createPgRoomMeetingThreads(optionsFor(ROOM));
     assert.equal((await fresh.read(a.bearer.claude, { requestId })).phase, "decided");
+    assert.equal((await fresh.read(a.bearer.claude, { requestId })).authorityStatus, "current");
     assert.equal((await fresh.decide(a.bearer.dot, plan(requestId))).replayed, true);
     assert.equal(await code(fresh.decide(a.bearer.dot, { ...plan(requestId), summary: "changed" })), "E_DECISION_CONFLICT");
     assert.deepEqual((await fresh.read(a.bearer.grok, { requestId })).decision.unresolved.at(-1).items, ["Remaining question"]);
@@ -208,6 +211,121 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     await assert.rejects(open(id), /Invalid persisted room record/);
     assert.deepEqual(JSON.parse((await query(pool, "SELECT value::text AS v FROM office_synthetic.room_records" + where, args)).rows[0].v), damage);
   });
+  // Room B exercises authority transitions without affecting A's previous fixture.
+  const askB = () => ask(requestsB, "owner-b");
+  const openB = (id, service = other) => service.open(b.bearer.dot, { requestId: id, agenda: "Discuss before assigning" });
+  const finishB = async (id, service = other) => {
+    for (const phase of PHASES) for (const seat of SEATS) {
+      assert.equal((await service.contribute(b.bearer[seat], { requestId: id, phase, content: CONTENT[phase](seat) })).authorityStatus, "current");
+    }
+  };
+  const recordB = async id => (await query(pool, "SELECT value::text AS v FROM office_synthetic.room_records WHERE environment='test' AND office_id=$1 AND room_id=$2 AND record=$3",
+    [B.officeId, B.roomId, "meeting-thread:" + id])).rows[0].v;
+  await t.test("all-seat pin is non-secret; reissue of prior contributor invalidates even a complete meeting", async () => {
+    assert.equal(b.gate.meetingAuthority, undefined, "normal P1 inspect/tool gate has no internal projection");
+    const id = await askB();
+    const opened = await openB(id);
+    assert.equal(opened.authorityStatus, "current");
+    await finishB(id);
+    const oldRecord = await recordB(id);
+    const stored = JSON.parse(oldRecord).value;
+    assert.deepEqual(Object.keys(stored.authority), ["generation", "epochs"]);
+    assert.deepEqual(Object.keys(stored.authority.epochs), SEATS);
+    assert.ok(Object.values(stored.authority.epochs).every(Number.isSafeInteger));
+    assert.equal(/[\"'](?:bearer|digest|grantRef|tokenId)[\"']/.test(JSON.stringify(stored.authority)), false);
+    for (const token of Object.values(b.bearer)) assert.equal(oldRecord.includes(token), false);
+    assert.equal(Object.hasOwn(opened, "authority"), false);
+    const oldGrok = b.bearer.grok;
+    b.bearer.grok = (await b.operator.issue({ seat: "grok", ttlMs: DAY })).bearer;
+    assert.equal(await code(other.read(oldGrok, { requestId: id })), "E_UNAUTHENTICATED");
+    const observed = await other.read(b.bearer.dot, { requestId: id });
+    assert.deepEqual([observed.phase, observed.authorityStatus, observed.decision], ["awaiting_decision", "stale", null]);
+    assert.equal(await code(other.decide(b.bearer.dot, plan(id))), "E_MEETING_AUTHORITY_STALE");
+    const replay = await other.contribute(b.bearer.grok, { requestId: id, phase: "proposal", content: CONTENT.proposal("grok") });
+    assert.deepEqual([replay.replayed, replay.authorityStatus], [true, "stale"]);
+    assert.equal((await openB(id)).authorityStatus, "stale");
+    assert.equal(await recordB(id), oldRecord, "no stale mutation or overwrite");
+    const freshId = await askB();
+    assert.equal((await openB(freshId)).authorityStatus, "current", "explicit fresh owner request is recoverable");
+  });
+
+  await t.test("prior contributor revocation invalidates current decision and completed replay is historical", async () => {
+    const valid = await askB(); await openB(valid); await finishB(valid);
+    assert.equal((await other.decide(b.bearer.dot, plan(valid))).authorityStatus, "current");
+    const before = await recordB(valid);
+    const pending = await askB(); await openB(pending); await finishB(pending);
+    const pendingBefore = await recordB(pending);
+    await b.operator.revoke({ seat: "claude" });
+    assert.equal(await code(other.decide(b.bearer.dot, plan(pending))), "E_MEETING_AUTHORITY_STALE");
+    const historical = await other.decide(b.bearer.dot, plan(valid));
+    assert.deepEqual([historical.replayed, historical.authorityStatus], [true, "stale"]);
+    assert.equal(await recordB(valid), before);
+    assert.equal(await recordB(pending), pendingBefore);
+    const missing = await askB();
+    assert.equal(await code(openB(missing)), "E_MEETING_AUTHORITY_STALE", "cannot open new thread without all three currently valid");
+    b.bearer.claude = (await b.operator.issue({ seat: "claude", ttlMs: DAY })).bearer;
+    assert.equal((await openB(missing)).authorityStatus, "current", "new request with current seats");
+  });
+
+  await t.test("another seat's time-based expiry rolls back a new contribution at final commit", async () => {
+    b.bearer.grok = (await b.operator.issue({ seat: "grok", ttlMs: 3600000 })).bearer;
+    const id = await askB(); await openB(id);
+    const before = await recordB(id);
+    let calls = 0;
+    const later = createPgRoomMeetingThreads(optionsFor(B, { now: () => ++calls > 5 ? now() + 7200000 : now() }));
+    assert.equal(await code(later.contribute(b.bearer.dot, { requestId: id, phase: "proposal", content: CONTENT.proposal("dot") })),
+      "E_MEETING_AUTHORITY_STALE");
+    assert.ok(calls >= 6, "actor still valid; final all-seat snapshot detects another seat's expiry");
+    assert.equal(await recordB(id), before);
+    await finishB(id);
+    const discussed = await recordB(id);
+    const expired = createPgRoomMeetingThreads(optionsFor(B, { now: () => now() + 7200000 }));
+    assert.equal((await expired.read(b.bearer.dot, { requestId: id })).authorityStatus, "stale");
+    assert.equal(await code(expired.decide(b.bearer.dot, plan(id))), "E_MEETING_AUTHORITY_STALE");
+    assert.equal(await recordB(id), discussed);
+  });
+
+  await t.test("legacy v1 records are unbound historical only, including exact immutable decision replay", async () => {
+    const oldPending = await askB(); await openB(oldPending); await finishB(oldPending);
+    const oldDecision = await askB(); await openB(oldDecision); await finishB(oldDecision);
+    await other.decide(b.bearer.dot, plan(oldDecision));
+    for (const id of [oldPending, oldDecision]) {
+      const record = JSON.parse(await recordB(id));
+      record.value.schema = "ai-office.meeting-thread.v1";
+      delete record.value.authority;
+      await query(pool, "UPDATE office_synthetic.room_records SET value=$4::json WHERE environment='test' AND office_id=$1 AND room_id=$2 AND record=$3",
+        [B.officeId, B.roomId, "meeting-thread:" + id, JSON.stringify(record)]);
+      const old = await recordB(id);
+      const view = await other.read(b.bearer.dot, { requestId: id });
+      assert.equal(view.authorityStatus, "unbound");
+      assert.equal(Object.hasOwn(view, "authority"), false);
+      assert.equal((await openB(id)).authorityStatus, "unbound");
+      if (id === oldPending) assert.equal(await code(other.decide(b.bearer.dot, plan(id))), "E_MEETING_AUTHORITY_UNBOUND");
+      else {
+        const replay = await other.decide(b.bearer.dot, plan(id));
+        assert.deepEqual([replay.replayed, replay.authorityStatus], [true, "unbound"]);
+      }
+      assert.equal(await recordB(id), old);
+    }
+  });
+
+  await t.test("external pending checkpoint quarantines; approved synthetic reset/reissue cannot resurrect old authority", async () => {
+    const id = await askB(); await openB(id); await finishB(id);
+    const before = await recordB(id);
+    const checkpoint = gateOf(B).checkpoint;
+    const current = await checkpoint.read();
+    await checkpoint.write({ generation: current.generation + 1, state: "pending", intent: { op: "revoke", seat: "grok", id: "a".repeat(32) } });
+    assert.equal(await code(other.decide(b.bearer.dot, plan(id))), "E_QUARANTINED");
+    assert.equal(await code(other.read(b.bearer.dot, { requestId: id })), "E_QUARANTINED");
+    assert.equal(await recordB(id), before);
+    // Break-glass reset only on this disposable fixture, never rewind a pending checkpoint.
+    await b.operator.resetAll();
+    for (const seat of SEATS) b.bearer[seat] = (await b.operator.issue({ seat, ttlMs: DAY })).bearer;
+    assert.equal((await other.read(b.bearer.dot, { requestId: id })).authorityStatus, "stale");
+    assert.equal(await code(other.decide(b.bearer.dot, plan(id))), "E_MEETING_AUTHORITY_STALE");
+    assert.equal(await recordB(id), before);
+  });
+
   await t.test("immediate PostgreSQL restart retains a committed decision and exact history", async () => {
     await Promise.allSettled(pools.splice(0).map(pool => pool.end()));
     cluster.restart();
@@ -215,6 +333,7 @@ test("N7 default-off and durable three-seat meeting through PostgreSQL", async t
     const meeting = createPgRoomMeetingThreads(optionsFor(ROOM, { pool: restarted }));
     const view = await meeting.read(a.bearer.dot, { requestId });
     assert.equal(view.phase, "decided");
+    assert.equal(view.authorityStatus, "stale", "earlier contributor revocation survived restart");
     assert.equal(view.version, 11);
     assert.equal(view.decision.workstreams[0].owner, "claude");
     assert.equal((await meeting.decide(a.bearer.dot, plan(requestId))).replayed, true);

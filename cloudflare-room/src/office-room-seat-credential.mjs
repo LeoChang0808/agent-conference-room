@@ -300,12 +300,13 @@ const projections = {
  * `requestsPerMinute` must stay within SEAT_LIMIT_BOUNDS.
  */
 export function createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now, limits, requestsPerMinute,
-  cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint } = {}) {
+  cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint, internalMeetingAuthority = false } = {}) {
   checkScope({ environment, officeId, roomId, now, openStore });
   const profile = profileOf(profileName), fenced = profile.namespace === "test-seat";
   if (fenced !== (typeof checkpoint?.read === "function")) {
     throw new TypeError("A real-seat Test gate needs its external checkpoint; a synthetic gate takes none");
   }
+  if (internalMeetingAuthority === true && !fenced) throw new TypeError("Meeting authority requires a real-seat Test gate");
   if (!object(limits) || !integer(limits.maxAuditEntries, 1) || limits.maxAuditEntries > SEAT_LIMIT_BOUNDS.maxAuditEntries ||
     !integer(requestsPerMinute, 1) || requestsPerMinute > SEAT_LIMIT_BOUNDS.requestsPerMinute ||
     !integer(cursorTtlMs, 1) || cursorTtlMs > SEAT_LIMIT_BOUNDS.cursorTtlMs) {
@@ -469,25 +470,57 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
    * the credential's and its own grant's expiry: the last moment either could still be accepted. It
    * authorises nothing; every operation decides again. No bearer, digest, grant reference or secret.
    */
+  // The same credential/grant judgment for inspect and the opt-in internal meeting proof.
+  // No token, digest, grant reference or raw credential leaves this local function.
+  async function liveCredential(tx, digest, snapshotAt) {
+    const value = await room.credential(tx, digest);
+    const current = value && await room.active(tx, value.seat);
+    const at = snapshotAt ?? now();
+    if (!value || value.revoked || !(at < value.expiresAt) || current?.digest !== digest || current.epoch !== value.epoch) return null;
+    const grant = await tx.get("grant:" + value.grantRef);
+    if (!grant || grant.revoked || !(at < grant.expiresAt) || grant.kind !== "agent" || grant.seat !== value.seat) return null;
+    return { value, grant };
+  }
   async function inspect(bearer) {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
     if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
     const digest = digestOf(bearer);
     return lookupStore.transaction(async tx => {
       await fence(tx);
-      const value = await room.credential(tx, digest);
-      const current = value && await room.active(tx, value.seat);
-      const at = now();
-      if (!value || value.revoked || !(at < value.expiresAt) || current?.digest !== digest || current.epoch !== value.epoch) {
-        unauthenticated();
-      }
-      const grant = await tx.get("grant:" + value.grantRef);
-      if (!grant || grant.revoked || !(at < grant.expiresAt) || grant.kind !== "agent" || grant.seat !== value.seat) {
-        unauthenticated();
-      }
+      const found = await liveCredential(tx, digest);
+      if (!found) unauthenticated();
+      const { value, grant } = found;
       return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))),
         expiresAt: Math.min(value.expiresAt, grant.expiresAt) });
     });
   }
-  return Object.freeze({ ...Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])), inspect });
+
+  /** Internal-only Test snapshot, enabled explicitly for the joined meeting transaction.
+   * The acting bearer must be valid; other seats' epochs are returned only when their
+   * active credential AND grant are valid now and authorize a meeting write.
+   * Null means absent/expired/revoked, never a guessed epoch. The room generation is
+   * fenced before and after reading the snapshot. Do not expose this method as a tool.
+   */
+  async function meetingAuthority(bearer) {
+    if (enabled !== true || internalMeetingAuthority !== true || !fenced) fail("E_FEATURE_DISABLED", 403);
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
+    return lookupStore.transaction(async tx => {
+      await fence(tx);
+      const generation = await room.generation(tx);
+      const at = now();
+      const actor = await liveCredential(tx, digestOf(bearer), at);
+      if (!actor) unauthenticated();
+      const epochs = {};
+      for (const seat of ["dot", "claude", "grok"]) {
+        const active = await room.active(tx, seat);
+        const found = active && await liveCredential(tx, active.digest, at);
+        epochs[seat] = found?.value.seat === seat && found.value.epoch === active.epoch &&
+          found.value.scopes.includes("office.task:write") ? active.epoch : null;
+      }
+      await fence(tx);
+      return Object.freeze({ generation, epochs: Object.freeze(epochs) });
+    });
+  }
+  return Object.freeze({ ...Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])), inspect,
+    ...(internalMeetingAuthority === true ? { meetingAuthority } : {}) });
 }

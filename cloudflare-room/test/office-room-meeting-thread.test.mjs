@@ -14,7 +14,7 @@ const OTHER = "88888888-8888-4888-8888-888888888888";
 const RW = ["office.task:read", "office.task:write"];
 
 /** One store, one transaction at a time; a throw discards every write of that call. */
-function world({ seats: table, pending = [REQUEST, OTHER], enabled = true, inspect, room = ROOM, now } = {}) {
+function world({ seats: table, pending = [REQUEST, OTHER], enabled = true, inspect, room = ROOM, now, authorityRequired = false, authority } = {}) {
   let data = new Map();
   let clock = 1_800_000_000_000;
   const seats = table ?? { "b-dot": { seat: "dot", scopes: RW }, "b-claude": { seat: "claude", scopes: RW },
@@ -29,14 +29,14 @@ function world({ seats: table, pending = [REQUEST, OTHER], enabled = true, inspe
     const attempt = queue.then(async () => {
       const copy = new Map([...data].map(([key, value]) => [key, structuredClone(value)]));
       const result = await work({ get: async key => structuredClone(copy.get(key)), put: async (key, value) => { copy.set(key, structuredClone(value)); },
-        inspect: judge, requestOpen: async id => pending.includes(id) });
+        inspect: judge, requestOpen: async id => pending.includes(id), ...(authority ? { authority } : {}) });
       data = copy;
       return result;
     });
     queue = attempt.catch(() => {});
     return attempt;
   };
-  const threads = createRoomMeetingThreads({ runInRoom, ...room, now: now ?? (() => clock), enabled });
+  const threads = createRoomMeetingThreads({ runInRoom, ...room, now: now ?? (() => clock), enabled, authorityRequired });
   return { threads, seats, data: () => data, tick: ms => { clock += ms; }, get clock() { return clock; } };
 }
 const code = promise => promise.then(() => "ok", error => error.code);
@@ -246,4 +246,20 @@ test("a persisted decision and log cannot be forged or copied under a different 
     damage(copy);
     assert.throws(() => readMeetingThread(copy, ROOM, REQUEST), { code: "E_UNEXPECTED_STATE" });
   }
+});
+
+test("strict core defaults to current non-secret authority and refuses missing projection", async () => {
+  const missing = world({ authorityRequired: true });
+  assert.equal(await code(missing.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" })), "E_MEETING_AUTHORITY_UNBOUND");
+  assert.equal(missing.data().size, 0);
+  let snapshot = { generation: 4, epochs: { dot: 1, claude: 1, grok: 1 } };
+  const w = world({ authorityRequired: true, authority: async () => structuredClone(snapshot) });
+  assert.equal((await w.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" })).authorityStatus, "current");
+  await discuss(w);
+  snapshot = { generation: 5, epochs: { dot: 1, claude: 1, grok: 2 } };
+  assert.equal(await code(w.threads.decide("b-dot", DECISION)), "E_MEETING_AUTHORITY_STALE");
+  assert.equal((await w.threads.read("b-dot", { requestId: REQUEST })).authorityStatus, "stale");
+  const history = await w.threads.contribute("b-grok", { requestId: REQUEST, phase: "proposal", content: proposal("grok") });
+  assert.deepEqual([history.replayed, history.authorityStatus], [true, "stale"]);
+  assert.equal((await w.threads.read("b-dot", { requestId: REQUEST })).decision, null);
 });
