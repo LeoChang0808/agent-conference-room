@@ -40,8 +40,12 @@ Any refusal is NULL (one answer for who, where and which). A missing thread is `
 One row, built field by field: `found, schema, agenda, phase, version, submitted, decision, generationAdvanced`.
 
 - `submitted`: seat names of the current round only, in seat order; a round with any other key is refused.
-- `decision`: passed only with exactly its six keys; the reader then checks every field inside it exactly
-  (`checkOwnerMeetingStatus`).
+- `decision` (B5.1): checked in SQL at every level, with exact keys, types and bounds (summary 1 to 4000, titles 1 to 200,
+  criteria and evidence text 1 to 400, unresolved items 1 to 500, no control characters but tab and line feed; 3 to 9
+  evidence entries covering all three seats; 1 to 6 workstreams with unique IDs, a verifier other than the owner, Codex
+  only under Dot and at least one lead-owned; 1 to 8 criteria with unique IDs; exactly three unresolved entries in seat
+  order with 0 to 8 items), then rebuilt field by field. A malformed decision refuses the whole answer, so no extra or
+  secret field can leave the function, even to a direct `seat_account` call.
 - `generationAdvanced`: for v2, the room's seat generation (numeric, in P1's own record for this room) is above the
   thread's pin. Only the boolean leaves, never either number.
 - Never: contributions' text, the log, the `authority` pin, epochs, scope columns, credentials, grants, digests.
@@ -55,6 +59,13 @@ again); otherwise `unconfirmed`. Never `current`: that needs the core's live all
 
 - Migration needs N1's table; then creates the exact function, `EXECUTE` only for its owner; changing PUBLIC `EXECUTE`,
   SECURITY DEFINER, `search_path` or volatility reads as unexpected and the migration refuses it.
+- B5.1, the exact ACL: only two ACLs read as current, owner only (as migrated) and owner plus `seat_account` `EXECUTE`
+  granted by the owner without a grant option (after the approved step). Another role, a grant option for anyone, another
+  owner, and default privileges for functions in the schema or database-wide all read as unexpected.
+- B5.1, called directly as `seat_account` before any JavaScript: 36 corrupted records (extra keys such as a grant
+  reference at every nesting level, wrong types, oversized text and lists, control characters, duplicate IDs, self
+  verification, wrong delegates, wrong seat order, a non-integer time) each return NULL; a good record's rebuilt decision
+  equals the stored one key for key.
 - The real role migration (`migrateRole`) in that cluster: without the entry `seat_account` gets `42501`; with
   `[...ACCOUNT_FUNCTIONS, OWNER_MEETING_STATUS_ROLE_ENTRY]` its effective-privilege check accepts exactly one new
   `EXECUTE`, and the entry's `check` reads the function as current.

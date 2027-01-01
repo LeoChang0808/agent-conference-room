@@ -74,11 +74,20 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
     const owner = /^\{([a-z_]+)=X\/\1\}$/.exec(acl.acl);
     assert.ok(owner, "EXECUTE for nobody but its owner: " + acl.acl);
     // Any change to the reviewed shape reads as unexpected, and the migration refuses to touch it.
+    await query(su, "CREATE ROLE acl_probe NOLOGIN");
     for (const [change, undo] of [
       [`GRANT EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} TO PUBLIC`, `REVOKE EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} FROM PUBLIC`],
       [`ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} SECURITY INVOKER`, `ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} SECURITY DEFINER`],
       [`ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} SET search_path = public`, `ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} SET search_path = pg_catalog, pg_temp`],
-      [`ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} STABLE`, `ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} VOLATILE`]]) {
+      [`ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} STABLE`, `ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} VOLATILE`],
+      // B5.1: the exact ACL. Another role, a grant option or default privileges for functions are unexpected.
+      [`GRANT EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} TO acl_probe`, `REVOKE EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} FROM acl_probe`],
+      [`GRANT EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} TO acl_probe WITH GRANT OPTION`,
+        `REVOKE EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} FROM acl_probe CASCADE`],
+      ["ALTER DEFAULT PRIVILEGES IN SCHEMA account_synthetic GRANT EXECUTE ON FUNCTIONS TO acl_probe",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA account_synthetic REVOKE EXECUTE ON FUNCTIONS FROM acl_probe"],
+      ["ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO acl_probe", "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM acl_probe"],
+      [`ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} OWNER TO acl_probe`, `ALTER FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} OWNER TO CURRENT_USER`]]) {
       await query(su, change);
       assert.deepEqual(await checkOwnerMeetingStatusFunction({ pool: su }), { state: "unexpected" }, change);
       await assert.rejects(migrateOwnerMeetingStatus({ pool: su }), { code: "E_UNEXPECTED_SHAPE" }, change);
@@ -124,7 +133,17 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
   assert.deepEqual(after.functions.filter(f => !before.functions.includes(f)), [OWNER_MEETING_STATUS_SIGNATURE],
     "the effective-privilege check accepts exactly this one new EXECUTE");
   const client = await su.connect();
-  try { assert.equal(await ownerMeetingStatusFunctionState(client), "current", "the entry's check names the reviewed shape"); } finally { client.release(); }
+  try { assert.equal(await ownerMeetingStatusFunctionState(client), "current", "owner plus seat_account EXECUTE is the second allowed ACL"); } finally { client.release(); }
+  // After the isolated step: a grant option for seat_account, or another role beside it, is still unexpected.
+  for (const [change, undo] of [
+    [`GRANT EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} TO ${ACCOUNT_ROLE} WITH GRANT OPTION`,
+      `REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} FROM ${ACCOUNT_ROLE}`],
+    [`GRANT EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} TO acl_probe`, `REVOKE EXECUTE ON FUNCTION ${OWNER_MEETING_STATUS_SIGNATURE} FROM acl_probe`]]) {
+    await query(su, change);
+    assert.deepEqual(await checkOwnerMeetingStatusFunction({ pool: su }), { state: "unexpected" }, change);
+    await query(su, undo);
+    assert.deepEqual(await checkOwnerMeetingStatusFunction({ pool: su }), { state: "current" }, undo);
+  }
 
   const sourceA = createPgOwnerMeetingStatusSource({ pool: account, environment: "test", accountOfficeId: ACCOUNT.officeId, ...ROOM, enabled: true });
   const sourceB = createPgOwnerMeetingStatusSource({ pool: account, environment: "test", accountOfficeId: "office-acct-b", ...ROOM_B, enabled: true });
@@ -232,6 +251,69 @@ test("the owner meeting status function on a real PostgreSQL, called as seat_acc
       await put(quiet, damaged);
       assert.equal(await raw("owner-a", quiet), null, JSON.stringify(damaged).slice(0, 80));
       assert.deepEqual(await sourceA.read({ tokenHash: hashOf("owner-a"), requestId: quiet }), { available: false });
+    }
+    await query(su, "DELETE FROM office_synthetic.room_records WHERE record = $1 AND room_id = $2", ["meeting-thread:" + quiet, ROOM.roomId]);
+  });
+
+  await t.test("B5.1: called directly as seat_account, the function itself refuses any malformed nested decision", async () => {
+    const put = async value => query(su, `INSERT INTO office_synthetic.room_records VALUES ($1, $2, $3, $4, $5::json)
+      ON CONFLICT (environment, office_id, room_id, record) DO UPDATE SET value = EXCLUDED.value`,
+    ["test", ROOM.officeId, ROOM.roomId, "meeting-thread:" + quiet, JSON.stringify(value)]);
+    const { rows: [stored] } = await query(su, "SELECT value::text AS t FROM office_synthetic.room_records WHERE record = $1 AND room_id = $2",
+      ["meeting-thread:" + discussed, ROOM.roomId]);
+    const envelope = JSON.parse(stored.t);
+    const good = envelope.value.decision;
+    const withThread = change => ({ ...envelope, record: "meeting-thread:" + quiet, value: { ...envelope.value, requestId: quiet, ...change } });
+    const withDecision = change => withThread({ decision: { ...good, ...change } });
+    const ws = good.workstreams;
+    const SECRET = "grant-seat-claude-SECRET";
+    // The faithful case first: the rebuilt decision equals the stored one, key for key.
+    await put(withThread({}));
+    const faithful = JSON.parse(await raw("owner-a", quiet));
+    assert.deepEqual(faithful.decision, good);
+    assert.equal(faithful.agenda, envelope.value.agenda);
+    const cases = {
+      "workstream grantRef": withDecision({ workstreams: [{ ...ws[0], grantRef: SECRET }, ws[1]] }),
+      "acceptance grantRef": withDecision({ workstreams: [{ ...ws[0], acceptance: [{ ...ws[0].acceptance[0], grantRef: SECRET }] }, ws[1]] }),
+      "evidence grantRef": withDecision({ evidence: [{ ...good.evidence[0], grantRef: SECRET }, ...good.evidence.slice(1)] }),
+      "unresolved grantRef": withDecision({ unresolved: [{ ...good.unresolved[0], grantRef: SECRET }, ...good.unresolved.slice(1)] }),
+      "decision grantRef": withDecision({ grantRef: SECRET }),
+      "workstream id number": withDecision({ workstreams: [{ ...ws[0], id: 7 }, ws[1]] }),
+      "title object": withDecision({ workstreams: [{ ...ws[0], title: { grantRef: SECRET } }, ws[1]] }),
+      "acceptance not list": withDecision({ workstreams: [{ ...ws[0], acceptance: { id: "c1", check: SECRET, evidence: "x" } }, ws[1]] }),
+      "unresolved item object": withDecision({ unresolved: [{ seat: "dot", items: [{ grantRef: SECRET }] }, ...good.unresolved.slice(1)] }),
+      "evidence object": withDecision({ evidence: { seat: "dot", phase: "revision", grantRef: SECRET } }),
+      "summary 4001": withDecision({ summary: "s".repeat(4001) }),
+      "title 201": withDecision({ workstreams: [{ ...ws[0], title: "t".repeat(201) }, ws[1]] }),
+      "check 100000": withDecision({ workstreams: [{ ...ws[0], acceptance: [{ id: "c1", check: "c".repeat(100000), evidence: "e" }] }, ws[1]] }),
+      "nine acceptance": withDecision({ workstreams: [{ ...ws[0], acceptance: Array.from({ length: 9 }, (_, i) => ({ id: "c" + i, check: "c", evidence: "e" })) }, ws[1]] }),
+      "seven workstreams": withDecision({ workstreams: [...ws, ...Array.from({ length: 5 }, (_, i) => ({ ...ws[0], id: "extra" + i }))] }),
+      "ten evidence": withDecision({ evidence: Array.from({ length: 10 }, (_, i) => good.evidence[i % 3]) }),
+      "item 501": withDecision({ unresolved: [{ seat: "dot", items: ["i".repeat(501)] }, ...good.unresolved.slice(1)] }),
+      "nine items": withDecision({ unresolved: [{ seat: "dot", items: Array.from({ length: 9 }, () => "i") }, ...good.unresolved.slice(1)] }),
+      "control character": withDecision({ workstreams: [{ ...ws[0], title: "Draft\u0007" }, ws[1]] }),
+      "carriage return": withDecision({ summary: "line\rline" }),
+      "duplicate workstream": withDecision({ workstreams: [ws[0], { ...ws[1], id: ws[0].id }] }),
+      "duplicate acceptance": withDecision({ workstreams: [{ ...ws[0], acceptance: [ws[0].acceptance[0], ws[0].acceptance[0]] }, ws[1]] }),
+      "self verifier": withDecision({ workstreams: [{ ...ws[0], verifier: ws[0].owner }, ws[1]] }),
+      "delegate on a lead": withDecision({ workstreams: [{ ...ws[0], delegate: "codex" }, ws[1]] }),
+      "other delegate": withDecision({ workstreams: [ws[0], { ...ws[1], delegate: "gpt" }] }),
+      "only Dot": withDecision({ workstreams: [ws[1]] }),
+      "unknown seat": withDecision({ workstreams: [{ ...ws[0], owner: "codex" }, ws[1]] }),
+      "unresolved order": withDecision({ unresolved: [good.unresolved[1], good.unresolved[0], good.unresolved[2]] }),
+      "two unresolved": withDecision({ unresolved: good.unresolved.slice(0, 2) }),
+      "decidedBy claude": withDecision({ decidedBy: "claude" }),
+      "decidedAt string": withDecision({ decidedAt: String(good.decidedAt) }),
+      "decidedAt fraction": withDecision({ decidedAt: 1.5 }),
+      "evidence missing a seat": withDecision({ evidence: good.evidence.map(e => ({ ...e, seat: "dot" })) }),
+      "agenda 2001": withThread({ agenda: "a".repeat(2001) }),
+      "agenda object": withThread({ agenda: { grantRef: SECRET } }),
+      "version fraction": withThread({ version: 11.5 }),
+    };
+    for (const [name, value] of Object.entries(cases)) {
+      await put(value);
+      const text = await raw("owner-a", quiet);
+      assert.equal(text, null, name);
     }
     await query(su, "DELETE FROM office_synthetic.room_records WHERE record = $1 AND room_id = $2", ["meeting-thread:" + quiet, ROOM.roomId]);
   });

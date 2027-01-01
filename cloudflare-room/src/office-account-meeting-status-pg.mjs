@@ -16,6 +16,8 @@
 //   { found: true, schema, agenda, phase, version, submitted, decision, generationAdvanced }
 //
 // submitted: the seats with a stored contribution in the current round (names only, in seat order).
+// decision (B5.1): checked in SQL at every level (exact keys, types, bounds, seats, unique IDs) and rebuilt field by field;
+// a malformed decision refuses the whole answer, so no extra field can leave the function.
 // generationAdvanced: for a v2 thread, whether the room's seat generation is now above the thread's authority pin
 // (P1 only ever raises it, so the thread can never be current again); false otherwise.
 // Never the contributions' text, the log, the authority pin, a generation number, epochs, scope columns, credentials,
@@ -38,6 +40,20 @@ const DB_NOW = "(pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.clock
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX = /^[0-9a-f]{64}$/;
 
+// SQL fragments for the field-by-field projection. Each is NULL-safe through CASE, so a wrong type never reaches a
+// function that would raise, and COALESCE(..., false) turns any unknown into a refusal.
+const KEYS = x => `(CASE WHEN pg_catalog.jsonb_typeof(${x}) = 'object' THEN (SELECT pg_catalog.array_agg(k COLLATE "C" ORDER BY k COLLATE "C")
+      FROM pg_catalog.jsonb_object_keys(${x}) AS k) END)`;
+const HAS_KEYS = (x, keys) => `${KEYS(x)} IS NOT DISTINCT FROM ARRAY[${keys.map(k => `'${k}'`).join(", ")}]::text[]`;
+const LEN = x => `(CASE WHEN pg_catalog.jsonb_typeof(${x}) = 'array' THEN pg_catalog.jsonb_array_length(${x}) END)`;
+// Text as the N7 core allows it: a string of 1 to max characters with no control character but tab and line feed.
+const TEXT = (x, max) => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND pg_catalog.char_length(${x} #>> '{}') BETWEEN 1 AND ${max}
+      AND (${x} #>> '{}') !~ '[\\x01-\\x08\\x0b-\\x1f\\x7f]', false)`;
+const ID_OK = x => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND (${x} #>> '{}') ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', false)`;
+const ONE_OF = (x, values) => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'string' AND (${x} #>> '{}') IN (${values.map(v => `'${v}'`).join(", ")}), false)`;
+const SEAT_OK = x => ONE_OF(x, ["dot", "claude", "grok"]);
+const INT_OK = x => `COALESCE(pg_catalog.jsonb_typeof(${x}) = 'number' AND (${x} #>> '{}') ~ '^[1-9][0-9]{0,15}$', false)`;
+
 const BODY = `
 DECLARE
   v_now bigint;
@@ -52,6 +68,18 @@ DECLARE
   v_submitted jsonb;
   v_generation jsonb;
   v_advanced boolean := false;
+  v_d jsonb;
+  v_item jsonb;
+  v_sub jsonb;
+  v_n integer;
+  v_ids text[];
+  v_sub_ids text[];
+  v_seats text[];
+  v_list jsonb;
+  v_evidence jsonb;
+  v_workstreams jsonb;
+  v_unresolved jsonb;
+  v_decision jsonb := 'null'::jsonb;
 BEGIN
   IF p_environment IS DISTINCT FROM 'test' OR p_account_office_id IS NULL OR p_office_id IS NULL OR p_room_id IS NULL
      OR p_office_id !~ '^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$' OR p_room_id !~ '^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$'
@@ -98,17 +126,83 @@ BEGIN
      OR v_schema IS NULL OR v_schema NOT IN ('ai-office.meeting-thread.v1', 'ai-office.meeting-thread.v2')
      OR v_thread->>'requestId' IS DISTINCT FROM p_request_id
      OR v_phase IS NULL OR v_phase NOT IN ('proposal', 'review', 'revision', 'awaiting_decision', 'decided')
-     OR pg_catalog.jsonb_typeof(v_thread->'version') IS DISTINCT FROM 'number'
-     OR pg_catalog.jsonb_typeof(v_thread->'agenda') IS DISTINCT FROM 'string'
+     OR NOT ${INT_OK("v_thread->'version'")}
+     OR NOT ${TEXT("v_thread->'agenda'", 2000)}
      OR pg_catalog.jsonb_typeof(v_thread->'contributions') IS DISTINCT FROM 'object'
      OR pg_catalog.jsonb_typeof(v_thread->'decision') IS NULL OR pg_catalog.jsonb_typeof(v_thread->'decision') NOT IN ('object', 'null') THEN
     RETURN NULL;
   END IF;
-  -- Dot's decision passes only with exactly its six keys; the reader checks every field inside it.
-  IF pg_catalog.jsonb_typeof(v_thread->'decision') = 'object' AND (SELECT pg_catalog.array_agg(k ORDER BY k)
-       FROM pg_catalog.jsonb_object_keys(v_thread->'decision') AS k) IS DISTINCT FROM
-       ARRAY['decidedAt', 'decidedBy', 'evidence', 'summary', 'unresolved', 'workstreams']::text[] THEN
-    RETURN NULL;
+  -- Dot's decision, checked and rebuilt field by field at every level: exact keys, types and bounds. Nothing of the stored
+  -- object leaves but the fields named here, and anything malformed refuses the whole answer.
+  IF pg_catalog.jsonb_typeof(v_thread->'decision') = 'object' THEN
+    v_d := v_thread->'decision';
+    IF NOT COALESCE(${HAS_KEYS("v_d", ["decidedAt", "decidedBy", "evidence", "summary", "unresolved", "workstreams"])}
+       AND ${TEXT("v_d->'summary'", 4000)} AND ${ONE_OF("v_d->'decidedBy'", ["dot"])} AND ${INT_OK("v_d->'decidedAt'")}
+       AND ${LEN("v_d->'evidence'")} BETWEEN 3 AND 9 AND ${LEN("v_d->'workstreams'")} BETWEEN 1 AND 6 AND ${LEN("v_d->'unresolved'")} = 3, false) THEN
+      RETURN NULL;
+    END IF;
+    v_evidence := '[]'::jsonb;
+    v_seats := '{}';
+    FOR v_item IN SELECT e FROM pg_catalog.jsonb_array_elements(v_d->'evidence') AS e LOOP
+      IF NOT COALESCE(${HAS_KEYS("v_item", ["phase", "seat"])} AND ${SEAT_OK("v_item->'seat'")}
+         AND ${ONE_OF("v_item->'phase'", ["proposal", "review", "revision"])}, false) THEN
+        RETURN NULL;
+      END IF;
+      v_seats := v_seats || (v_item->>'seat');
+      v_evidence := v_evidence || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('seat', v_item->>'seat', 'phase', v_item->>'phase'));
+    END LOOP;
+    IF NOT (v_seats @> ARRAY['dot', 'claude', 'grok']::text[]) THEN
+      RETURN NULL;
+    END IF;
+    v_workstreams := '[]'::jsonb;
+    v_ids := '{}';
+    FOR v_item IN SELECT w FROM pg_catalog.jsonb_array_elements(v_d->'workstreams') AS w LOOP
+      IF NOT COALESCE((${HAS_KEYS("v_item", ["acceptance", "id", "owner", "title", "verifier"])}
+           OR (${HAS_KEYS("v_item", ["acceptance", "delegate", "id", "owner", "title", "verifier"])}
+             AND ${ONE_OF("v_item->'owner'", ["dot"])} AND ${ONE_OF("v_item->'delegate'", ["codex"])}))
+         AND ${ID_OK("v_item->'id'")} AND ${TEXT("v_item->'title'", 200)} AND ${SEAT_OK("v_item->'owner'")} AND ${SEAT_OK("v_item->'verifier'")}
+         AND v_item->>'verifier' <> v_item->>'owner' AND ${LEN("v_item->'acceptance'")} BETWEEN 1 AND 8
+         AND NOT (v_item->>'id' = ANY (v_ids)), false) THEN
+        RETURN NULL;
+      END IF;
+      v_ids := v_ids || (v_item->>'id');
+      v_list := '[]'::jsonb;
+      v_sub_ids := '{}';
+      FOR v_sub IN SELECT c FROM pg_catalog.jsonb_array_elements(v_item->'acceptance') AS c LOOP
+        IF NOT COALESCE(${HAS_KEYS("v_sub", ["check", "evidence", "id"])} AND ${ID_OK("v_sub->'id'")}
+           AND ${TEXT("v_sub->'check'", 400)} AND ${TEXT("v_sub->'evidence'", 400)} AND NOT (v_sub->>'id' = ANY (v_sub_ids)), false) THEN
+          RETURN NULL;
+        END IF;
+        v_sub_ids := v_sub_ids || (v_sub->>'id');
+        v_list := v_list || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('id', v_sub->>'id', 'check', v_sub->>'check',
+          'evidence', v_sub->>'evidence'));
+      END LOOP;
+      v_workstreams := v_workstreams || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('id', v_item->>'id',
+        'owner', v_item->>'owner', 'title', v_item->>'title', 'acceptance', v_list, 'verifier', v_item->>'verifier')
+        || CASE WHEN pg_catalog.jsonb_exists(v_item, 'delegate') THEN pg_catalog.jsonb_build_object('delegate', 'codex') ELSE '{}'::jsonb END);
+    END LOOP;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(v_workstreams) AS w WHERE w->>'owner' <> 'dot') THEN
+      RETURN NULL;
+    END IF;
+    v_unresolved := '[]'::jsonb;
+    v_n := 0;
+    FOR v_item IN SELECT u FROM pg_catalog.jsonb_array_elements(v_d->'unresolved') AS u LOOP
+      v_n := v_n + 1;
+      IF NOT COALESCE(${HAS_KEYS("v_item", ["items", "seat"])} AND v_item->>'seat' = (ARRAY['dot', 'claude', 'grok'])[v_n]
+         AND ${SEAT_OK("v_item->'seat'")} AND ${LEN("v_item->'items'")} BETWEEN 0 AND 8, false) THEN
+        RETURN NULL;
+      END IF;
+      v_list := '[]'::jsonb;
+      FOR v_sub IN SELECT i FROM pg_catalog.jsonb_array_elements(v_item->'items') AS i LOOP
+        IF NOT ${TEXT("v_sub", 500)} THEN
+          RETURN NULL;
+        END IF;
+        v_list := v_list || pg_catalog.jsonb_build_array(v_sub #>> '{}');
+      END LOOP;
+      v_unresolved := v_unresolved || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('seat', v_item->>'seat', 'items', v_list));
+    END LOOP;
+    v_decision := pg_catalog.jsonb_build_object('summary', v_d->>'summary', 'evidence', v_evidence, 'workstreams', v_workstreams,
+      'unresolved', v_unresolved, 'decidedBy', 'dot', 'decidedAt', (v_d->>'decidedAt')::bigint);
   END IF;
   -- The current round's seat names only, never what they wrote.
   v_submitted := '[]'::jsonb;
@@ -138,8 +232,9 @@ BEGIN
   ELSIF pg_catalog.jsonb_exists(v_thread, 'authority') THEN
     RETURN NULL;
   END IF;
-  RETURN pg_catalog.jsonb_build_object('found', true, 'schema', v_schema, 'agenda', v_thread->'agenda', 'phase', v_phase,
-    'version', v_thread->'version', 'submitted', v_submitted, 'decision', v_thread->'decision', 'generationAdvanced', v_advanced)::text;
+  -- Every field is rebuilt from its checked value; no stored object is returned as it is.
+  RETURN pg_catalog.jsonb_build_object('found', true, 'schema', v_schema, 'agenda', v_thread->>'agenda', 'phase', v_phase,
+    'version', (v_thread->>'version')::bigint, 'submitted', v_submitted, 'decision', v_decision, 'generationAdvanced', v_advanced)::text;
 END
 `;
 const DDL = `CREATE FUNCTION account_synthetic.${NAME}(${ARGS}) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -191,8 +286,23 @@ async function prerequisites(client) {
 }
 
 /**
+ * The function's exact ACL may be one of two: owner only (as migrated, before the approved grant), or owner plus
+ * seat_account EXECUTE granted by the owner without a grant option (after the separately approved step). Anything else,
+ * another role, PUBLIC, a grant option or another grantor, is unexpected. "seat_account" is the Account role of
+ * ops/seat-test-runtime/db-roles.mjs (ACCOUNT_ROLE).
+ */
+const ACCOUNT_ROLE_NAME = "seat_account";
+function aclAllowed(acl, owner) {
+  if (typeof acl !== "string" || typeof owner !== "string" || owner === ACCOUNT_ROLE_NAME) return false;
+  const own = `${owner}:EXECUTE:false:${owner}`, account = `${ACCOUNT_ROLE_NAME}:EXECUTE:false:${owner}`;
+  const entries = acl.split(",").sort();
+  return entries.join(",") === own || entries.join(",") === [own, account].sort().join(",");
+}
+
+/**
  * "current" only for the exact reviewed function: the only one of its name, this body, SECURITY DEFINER, VOLATILE,
- * search_path pinned, text result, these arguments, plpgsql, owned by the task-request table's owner, no PUBLIC EXECUTE.
+ * search_path pinned, text result, these arguments, plpgsql, owned by the task-request table's owner, no PUBLIC EXECUTE, one of
+ * the two allowed ACLs above, and no default privileges for functions in its schema or database-wide.
  * "absent" before the migration or its prerequisites; "unexpected" for anything else. Reads the catalog only.
  */
 export async function ownerMeetingStatusFunctionState(client) {
@@ -202,7 +312,14 @@ export async function ownerMeetingStatusFunctionState(client) {
       pg_catalog.array_to_string(p.proconfig, '|') AS config, pg_catalog.format_type(p.prorettype, NULL) AS returns,
       pg_catalog.pg_get_function_identity_arguments(p.oid) AS args, l.lanname, p.oid::regprocedure::text AS signature,
       (p.proowner = c.relowner)::text AS same_owner,
-      pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_execute
+      pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_execute,
+      pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+      (SELECT pg_catalog.array_to_string(pg_catalog.array_agg(COALESCE(g.rolname, 'PUBLIC') || ':' || x.privilege_type || ':' ||
+          x.is_grantable::text || ':' || COALESCE(o.rolname, '?') ORDER BY COALESCE(g.rolname, 'PUBLIC') COLLATE "C", x.privilege_type COLLATE "C"), ',')
+        FROM pg_catalog.aclexplode(p.proacl) AS x LEFT JOIN pg_catalog.pg_roles g ON g.oid = x.grantee
+        LEFT JOIN pg_catalog.pg_roles o ON o.oid = x.grantor) AS acl,
+      (SELECT pg_catalog.count(*) FROM pg_catalog.pg_default_acl d WHERE d.defaclobjtype = 'f'
+        AND (d.defaclnamespace = 0 OR d.defaclnamespace = n.oid))::text AS default_acls
     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     JOIN pg_catalog.pg_language l ON l.oid = p.prolang
     CROSS JOIN (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'account_synthetic.account_task_requests'::regclass) c
@@ -211,8 +328,8 @@ export async function ownerMeetingStatusFunctionState(client) {
   const [row] = rows;
   return rows.length === 1 && row.prosrc === BODY && row.definer === "true" && row.volatile === "v" &&
     row.config === "search_path=pg_catalog, pg_temp" && row.returns === "text" && row.args === ARGS && row.lanname === "plpgsql" &&
-    row.signature === OWNER_MEETING_STATUS_SIGNATURE && row.same_owner === "true" && row.public_execute === "false"
-    ? "current" : "unexpected";
+    row.signature === OWNER_MEETING_STATUS_SIGNATURE && row.same_owner === "true" && row.public_execute === "false" &&
+    row.default_acls === "0" && aclAllowed(row.acl, row.owner) ? "current" : "unexpected";
 }
 
 /** Operator only, explicit, idempotent: creates the function once (EXECUTE revoked from PUBLIC, granted to nobody). */
