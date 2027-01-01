@@ -2,7 +2,8 @@
 // private temporary directory; requests go over that socket. No TCP port, no
 // tunnel, no core, no provider: the seat gate is an in-memory fake.
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -13,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { sealPairing } from "../../cloudflare-room/src/office-connector-edge.mjs";
 import { newEdgeLinkKeyText } from "../../cloudflare-room/src/office-edge-link-key.mjs";
 import { GATEWAY_PROTOCOL_VERSIONS } from "../../cloudflare-room/src/office-mcp-gateway.mjs";
-import { controlKillSwitch, loadEdgeConfig, main, readServiceIdentity, startConnectorEdge } from "./edge.mjs";
+import { controlKillSwitch, loadEdgeConfig, main, probeSocket, readServiceIdentity, startConnectorEdge } from "./edge.mjs";
 
 const HOST = "office-test.example.invalid";
 const BEARERS = Object.freeze({ claude: "aot_" + "c".repeat(43), grok: "aot_" + "g".repeat(43) });
@@ -171,8 +172,13 @@ test("start refuses a shared socket directory, a path held by something else, an
     // A live socket belongs to another edge: refused, left alone.
     const live = createServer();
     await new Promise(done => live.listen(env.CONNECTOR_EDGE_SOCKET, done));
-    await assert.rejects(startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate() }), { reason: "socket_in_use" });
-    await new Promise(done => live.close(() => done()));
+    try {
+      const second = await startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate() })
+        .then(async running => { await running.close(); return "started"; }, error => error.reason);
+      assert.equal(second, "socket_in_use");
+    } finally {
+      await new Promise(done => live.close(() => done()));
+    }
     // A dead socket left by a killed process is replaced.
     const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(env.CONNECTOR_EDGE_SOCKET)}, () => process.stdout.write("up"))`]);
     await new Promise(done => child.stdout.once("data", done));
@@ -181,6 +187,45 @@ test("start refuses a shared socket directory, a path held by something else, an
     assert.ok((await stat(env.CONNECTOR_EDGE_SOCKET)).isSocket(), "the dead socket is still there");
     const running = await startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate() });
     await running.close();
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the edge's own socket: a failed probe fails closed and leaves the socket alone; a vanished one is fine", async () => {
+  const { env, cleanup } = await fixture();
+  try {
+    // A dead socket inode: listen, keep a second name, close (which removes the first), move it back.
+    const old = createServer();
+    await new Promise(done => old.listen(env.CONNECTOR_EDGE_SOCKET, done));
+    await link(env.CONNECTOR_EDGE_SOCKET, env.CONNECTOR_EDGE_SOCKET + ".kept");
+    await new Promise(done => old.close(() => done()));
+    await rename(env.CONNECTOR_EDGE_SOCKET + ".kept", env.CONNECTOR_EDGE_SOCKET);
+    const before = (await stat(env.CONNECTOR_EDGE_SOCKET)).ino;
+    for (const probe of [async () => { throw Object.assign(new Error("x"), { reason: "socket_probe" }); }, async () => "unknown",
+      async () => undefined]) {
+      const outcome = await startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate(), probe })
+        .then(async running => { await running.close(); return "started"; }, error => error.reason);
+      assert.equal(outcome, "socket_probe");
+      assert.equal((await stat(env.CONNECTOR_EDGE_SOCKET)).ino, before, "not unlinked");
+    }
+    const running = await startConnectorEdge(loadEdgeConfig(env), { gate: fakeGate(),
+      probe: async path => { await rm(path); return "gone"; } });
+    await running.close();
+    // The probe itself: only ECONNREFUSED is dead and ENOENT gone; any other error or no answer is socket_probe.
+    const fake = (event, code) => () => {
+      const socket = new EventEmitter();
+      socket.destroy = () => {};
+      if (event) setImmediate(() => socket.emit(event, code ? Object.assign(new Error(code), { code }) : undefined));
+      return socket;
+    };
+    assert.equal(await probeSocket("/x", { dial: fake("connect") }), "live");
+    assert.equal(await probeSocket("/x", { dial: fake("error", "ECONNREFUSED") }), "dead");
+    assert.equal(await probeSocket("/x", { dial: fake("error", "ENOENT") }), "gone");
+    for (const code of ["EACCES", "EPERM", "ENOTSOCK", "ECONNRESET", undefined]) {
+      await assert.rejects(probeSocket("/x", { dial: fake("error", code) }), { reason: "socket_probe" }, String(code));
+    }
+    await assert.rejects(probeSocket("/x", { dial: fake(null), timeoutMs: 20 }), { reason: "socket_probe" }, "no answer");
   } finally {
     await cleanup();
   }

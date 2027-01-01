@@ -222,6 +222,35 @@ export async function checkCoreSocket({ coreSocket, coreUid, coreGid }) {
   if (!socket.isSocket() || socket.uid !== coreUid || socket.gid !== coreGid || (socket.mode & 0o777) !== 0o660) throw usage("core_socket_unsafe");
 }
 
+/**
+ * Probes a socket path: "live" when something accepts, "dead" on ECONNREFUSED, "gone" when it has vanished (ENOENT).
+ * Any other error, or no answer within timeoutMs, rejects with reason socket_probe.
+ */
+export function probeSocket(socketPath, { timeoutMs = 1000, dial = path => connect(path) } = {}) {
+  return new Promise((resolve, reject) => {
+    let done = false, socket;
+    const finish = (error, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      if (error) reject(error); else resolve(value);
+    };
+    const timer = setTimeout(() => finish(usage("socket_probe")), timeoutMs);
+    try {
+      socket = dial(socketPath);
+    } catch {
+      return finish(usage("socket_probe"));
+    }
+    socket.once("connect", () => finish(null, "live"));
+    socket.once("error", error => {
+      if (error?.code === "ECONNREFUSED") finish(null, "dead");
+      else if (error?.code === "ENOENT") finish(null, "gone");
+      else finish(usage("socket_probe"));
+    });
+  });
+}
+
 /** A node:http transport that always dials core's edge socket: never a host or port. */
 export function coreSocketTransport(socketPath) {
   return (options, callback) => {
@@ -245,7 +274,7 @@ export function sleep(ms, signal) {
  * injected (tests); otherwise the signed core client is built from the config.
  * Returns { server, socketPath, close() }.
  */
-export async function startConnectorEdge(config, { gate, events: injectedEvents, now = Date.now, log = () => {} } = {}) {
+export async function startConnectorEdge(config, { gate, events: injectedEvents, now = Date.now, log = () => {}, probe = probeSocket } = {}) {
   if (config?.enabled !== true) throw usage("disabled");
   const socketDir = dirname(config.socketPath);
   await ownerOnlyDirectory(socketDir);
@@ -253,14 +282,12 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
   const existing = await fs.lstat(config.socketPath).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
   if (existing) {
     if (!existing.isSocket() || (uid() !== null && existing.uid !== uid())) throw usage("socket_path_taken");
-    // Only a dead socket is replaced; a live one means another edge is already serving.
-    const live = await new Promise(done => {
-      const probe = connect(config.socketPath);
-      probe.once("connect", () => { probe.destroy(); done(true); });
-      probe.once("error", () => done(false));
-    });
-    if (live) throw usage("socket_in_use");
-    await fs.unlink(config.socketPath);
+    // Only a dead socket (ECONNREFUSED) or one that has vanished may be replaced; a live one means another edge is
+    // already serving, and any other error or no answer leaves the socket alone.
+    const state = await probe(config.socketPath);
+    if (state === "live") throw usage("socket_in_use");
+    if (state === "dead") await fs.unlink(config.socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
+    else if (state !== "gone") throw usage("socket_probe");
   }
   // Each pairing directory must exist, be ours and be owner-only before anything listens.
   for (const settings of [config.oauth, config.dot].filter(Boolean)) await ownerOnlyDirectory(dirname(settings.pairingPath), "pairing_dir");
