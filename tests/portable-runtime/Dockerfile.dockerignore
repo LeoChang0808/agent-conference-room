@@ -26,6 +26,8 @@
 !cloudflare-room/src/portable-meeting-mcp.mjs
 !cloudflare-room/src/portable-office-task-mcp.mjs
 !tests/portable-runtime/meeting.mjs
+!cloudflare-room/src/office-room-seat-credential.mjs
+!tests/portable-runtime/office-task-mcp.mjs
 !cloudflare-room/src/portable-mcp-credential-pg.mjs
 !cloudflare-room/schema/portable-mcp-credential-postgres.sql
 !cloudflare-room/src/portable-office-preview.mjs

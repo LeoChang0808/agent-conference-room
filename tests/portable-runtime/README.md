@@ -54,6 +54,36 @@ docker run --rm --pull never --network none --read-only --init \
 
 停止時依序等待 worker 停止、通知通道 drain、pool 關閉，再停止 PG。worker 或通道逾時會以失敗退出，由一次性容器清理剩餘程序，避免在仍有收據操作時先關 pool。既有模式不啟動這個通知通道。
 
+## 選用合成席次任務工具 smoke
+
+使用已建好的同一個固定 runtime 映像（不需要 `preview` target 或場景檔）。
+
+```sh
+docker run --rm --pull never --network none --read-only --init \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:size=16m,mode=0700,uid=999,gid=999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --cpus 2 --memory 768m --pids-limit 128 \
+  --stop-timeout 22 ai-office-portable-runtime-test:local --synthetic --smoke --office-task-mcp
+```
+
+只有完整的 `--synthetic --smoke --office-task-mcp` 會啟用，不能和其他模式組合；其他模式不載入 `office-task-mcp.mjs`，也不多任何 schema、工具或 listener。走完既有 task／MCP 會議 smoke 後，在同一個臨時 PostgreSQL 的獨立合成房 `room-syn-c`（不在背景 worker 的 registry 內）：
+
+- 測試 fixture 為 Dot、Claude、Grok 各建一個自己的 agent grant，並以 fixture issuer 各發一張隨機假憑證；沒有 operator grant，也沒有工具能發或撤銷 grant。
+- 既有 loopback `/mcp` binding 另開一個 127.0.0.1 臨時埠實例，明確傳入 `officeTasks`；官方 SDK client 透過它呼叫五個任務工具。
+- Dot 建兩個任務分派給 Claude、Grok；兩席各讀自己的 inbox、acknowledge、ACK、start、report。合成推送讓每份 report 只開始一次 acceptance，Dot 讀取、核對、關閉。
+- 拒絕：跨席讀寫、主管自行核對、別席 cursor、工具輸入含憑證內容、缺 scope 的唯讀憑證（看不到寫入／ACK 工具）、換發後的舊憑證與 session、別席憑證沿用 session、舊會議憑證呼叫任務工具、席次 session 呼叫會議工具。被拒的請求不改變任務主資料流。
+- 撤銷 Claude 的憑證（它仍持有 cursor）後，以 immediate 停止同一個 PG 再啟動（同一 data 目錄、同一 system identifier，不是從備份還原），重建 pool、gate、issuer、會議服務、listener 和 client session。舊 bearer 與舊 session 回 401；換發的新憑證不能用舊 cursor；兩席從最後一次 ACK 接續；推送、recovery、acceptance start 與重送的核對都不重複。
+
+預期依序出現 `runtime_synthetic_ready`、`synthetic_smoke_ready`、`synthetic_mcp_meeting_9_of_9`、`synthetic_office_task_mcp_two_leads_verified`、`synthetic_office_task_mcp_restart_resumed`、`runtime_stopped`，退出碼 0。日誌只有固定狀態，不含 bearer、digest 或 grant 名稱；房間只存 digest。這個 PG 重啟期間，同程序的 API／worker pool 會短暫斷線後重連，和通知 smoke 相同。
+
+不用 Docker 的同一情境（需要 `ROOM_PG_BIN`、非 root 使用者和鎖定的 MCP SDK）：
+
+```sh
+ROOM_PG_BIN=/usr/lib/postgresql/17/bin node --test tests/portable-runtime/office-task-mcp.test.mjs       # 2
+ROOM_PG_BIN=/usr/lib/postgresql/17/bin ROOM_PG_CLIENT=pg node --test tests/portable-runtime/office-task-mcp.test.mjs  # 2
+node --test tests/portable-runtime/office-task-mcp-mode.test.mjs                                          # 4（沒有 pg 套件時 3 + 1 skip）
+```
+
 ## 邊界
 
 - 首次建置需要取得已鎖定 digest 的 Node 與 PostgreSQL 映像，以及 runtime lockfile 的 npm 套件。Lockfile 只收錄既有 PG runner 的 14 個鎖定套件與 Cloudflare lockfile 的 15 個 MCP 相關套件，固定 SDK client/server 2.6.0 和 zod 4.6.7。沒有套件版本更新。執行期沒有網路。安裝使用 `npm ci --ignore-scripts --omit=optional --no-audit --no-fund`。

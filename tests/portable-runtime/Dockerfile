@@ -31,6 +31,8 @@ COPY cloudflare-room/src/portable-meeting-mcp-http.mjs cloudflare-room/src/porta
 COPY cloudflare-room/src/portable-meeting-mcp.mjs cloudflare-room/src/portable-meeting-mcp.mjs
 COPY cloudflare-room/src/portable-office-task-mcp.mjs cloudflare-room/src/portable-office-task-mcp.mjs
 COPY tests/portable-runtime/meeting.mjs tests/portable-runtime/meeting.mjs
+COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
+COPY tests/portable-runtime/office-task-mcp.mjs tests/portable-runtime/office-task-mcp.mjs
 COPY cloudflare-room/src/portable-mcp-credential-pg.mjs cloudflare-room/src/portable-mcp-credential-pg.mjs
 COPY cloudflare-room/schema/portable-mcp-credential-postgres.sql cloudflare-room/schema/portable-mcp-credential-postgres.sql
 ENV HOME=/tmp TMPDIR=/tmp

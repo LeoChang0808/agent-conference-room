@@ -1,6 +1,6 @@
 # 合成任務 MCP 工具（loopback、預設關閉）
 
-`src/portable-office-task-mcp.mjs` 把 [seat 憑證 gate](ROOM-SEAT-CREDENTIAL.md) 的五個操作做成 MCP 工具。只掛在既有的 loopback `/mcp` binding（`createPortableMeetingMcpHttp`）上，而且只有呼叫端明確傳入 `officeTasks: { gate }` 時才會用到；沒傳時 binding 行為不變。沒有新的 HTTP 端點、listener、runtime 模式、真憑證、provider 或通知。
+`src/portable-office-task-mcp.mjs` 把 [seat 憑證 gate](ROOM-SEAT-CREDENTIAL.md) 的五個操作做成 MCP 工具。只掛在既有的 loopback `/mcp` binding（`createPortableMeetingMcpHttp`）上，而且只有呼叫端明確傳入 `officeTasks: { gate }` 時才會用到；沒傳時 binding 行為不變。沒有新的 HTTP 端點、真憑證、provider 或通知；唯一使用它的 runtime 模式是明確 opt-in 的合成 smoke（見下方限制）。
 
 | 工具 | scope | 輸入 |
 |---|---|---|
@@ -31,4 +31,4 @@ ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
 
 - 只有合成 Test；fake bearer 只存在測試 client 記憶體與 server 的 session 記憶體。
 - 沒有 operator、grant 發放／撤銷、audit 讀取工具；owner 唯讀看板不變。
-- 沒有接入任何 runtime 模式或 Docker smoke；接線另行核准。
+- 只接入一個明確 opt-in 的合成 smoke：`--synthetic --smoke --office-task-mcp`（見 [Portable runtime README](../tests/portable-runtime/README.md)），在獨立合成房另開一個 loopback binding 實例。預設 runtime 與其他模式不載入、不掛這些工具。

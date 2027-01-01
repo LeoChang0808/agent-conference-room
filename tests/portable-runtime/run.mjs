@@ -68,11 +68,11 @@ async function smoke(origin, pool, signal) {
 }
 
 async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCredentialEnabled, accountShellEnabled, accountLoginEnabled = false,
-  emailLoginEnabled = false) {
+  emailLoginEnabled = false, officeTaskEnabled = false) {
   const pools = [];
   const stop = new AbortController();
   let directory, runtime, meeting, preview, previewInstance, previewTimer, previewQuotaPool, assertRuntimeQuota, startAttempted = false, originWritten = false, mcpWritten = false;
-  let notification, reportHint, notificationTimer, accountLogin, accountLoginOrigin, accountRelay;
+  let notification, reportHint, notificationTimer, accountLogin, accountLoginOrigin, accountRelay, officeTaskTimer;
   const requestStop = () => {
     if (stop.signal.aborted) return;
     stop.abort();
@@ -91,10 +91,15 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
   }, 20000).unref();
   const checkStopping = () => stop.signal.throwIfAborted();
 
-  function pool(database, max) {
+  // An untracked pool, for a smoke that ends its own pools before a restart and at its end.
+  function openPool(database, max) {
     const value = new pg.Pool({ host: directory, port: 5432, database, user: "synthetic",
       password: "", ssl: false, max, connectionTimeoutMillis: 750, query_timeout: 6500 });
     value.on("error", () => {});
+    return value;
+  }
+  function pool(database, max) {
+    const value = openPool(database, max);
     pools.push(value);
     return value;
   }
@@ -236,6 +241,13 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
         requestStop();
       }, 35000).unref();
     }
+    if (officeTaskEnabled) {
+      officeTaskTimer = setTimeout(() => {
+        console.error("runtime_office_task_smoke_timeout");
+        process.exitCode = 1;
+        requestStop();
+      }, 35000).unref();
+    }
     if (smokeEnabled) {
       await smoke(origin, apiPool, stop.signal);
       checkStopping();
@@ -255,6 +267,18 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
           checkStopping();
           console.log("synthetic_email_login_pending_403_owner_denied_logout");
         }
+      }
+      if (officeTaskEnabled) {
+        // Its own room, grants, credentials, pools and loopback listener; it restarts this same PG once.
+        const { smokeOfficeTaskMcp } = await import("./office-task-mcp.mjs");
+        await smokeOfficeTaskMcp({ signal: stop.signal, openPool: max => openPool(DB, max), restartPostgres: async () => {
+          await postgres("pg_ctl", ["-D", join(directory, "data"), "-w", "-t", "6", "-m", "immediate", "stop"]);
+          startAttempted = false;
+          if (!stop.signal.aborted) await startPostgres();
+        } });
+        checkStopping();
+        console.log("synthetic_office_task_mcp_two_leads_verified");
+        console.log("synthetic_office_task_mcp_restart_resumed");
       }
       if (accountShellEnabled) {
         const { smokeAccountShell } = await import("./account-shell.mjs");
@@ -313,6 +337,7 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
     clearTimeout(bootTimer);
     clearTimeout(previewTimer);
     clearTimeout(notificationTimer);
+    clearTimeout(officeTaskTimer);
     requestStop();
     async function cleanup(work) {
       try { await work(); return true; }
@@ -352,10 +377,11 @@ async function run(enabled, smokeEnabled, previewEnabled, notifyEnabled, mcpCred
 const args = process.argv.slice(2).join(" ");
 if (args === "--healthcheck") {
   process.exitCode = await healthcheck().catch(() => false) ? 0 : 1;
-} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell", "--synthetic --smoke --account-login", "--synthetic --account-login", "--synthetic --account-login --email-login", "--synthetic --smoke --account-login --email-login"].includes(args)) {
+} else if (["", "--health-only", "--synthetic", "--synthetic --smoke", "--synthetic --smoke --preview", "--synthetic --smoke --notify", "--synthetic --smoke --mcp-credentials", "--synthetic --smoke --account-shell", "--synthetic --smoke --account-login", "--synthetic --account-login", "--synthetic --account-login --email-login", "--synthetic --smoke --account-login --email-login", "--synthetic --smoke --office-task-mcp"].includes(args)) {
   // The synthetic Email login is off unless one of the two named Email modes is given.
+  // The seat task tools smoke runs only as the exact `--synthetic --smoke --office-task-mcp`, combined with nothing else.
   await run(args.startsWith("--synthetic"), args.includes("--smoke"), args.endsWith("--preview"), args.endsWith("--notify"), args.endsWith("--mcp-credentials"), args.endsWith("--account-shell"), args.endsWith("--account-login") || args.endsWith("--email-login"),
-    args.endsWith("--account-login --email-login"));
+    args.endsWith("--account-login --email-login"), args === "--synthetic --smoke --office-task-mcp");
 } else {
   console.error("runtime_invalid_mode");
   process.exitCode = 1;
