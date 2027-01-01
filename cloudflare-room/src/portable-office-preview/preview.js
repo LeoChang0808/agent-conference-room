@@ -40,6 +40,9 @@ const catalog = {
     "preview.chipKnown": "DOCKER TEST · 合成", "preview.chipUnknown": "DOCKER TEST · 未確認",
     "preview.topic": "合成會議：不顯示議題或討論內容", "preview.refreshHint": "重新讀取這個合成預覽的快照",
     "preview.task": "任務與通知", "preview.quota": "合成額度讀數", "preview.accountLink": "帳號與登出",
+    "preview.conn.simulated": "Agent 連線：模擬（合成會議，不是真實連線）", "preview.conn.unknown": "Agent 連線：未知（沒有在線資料）",
+    "board.source.real": "資料來源：真實座席紀錄（只讀，非在線證明）", "board.source.simulated": "資料來源：模擬（合成資料）",
+    "board.source.unknown": "資料來源：未知（目前沒有有效讀取）",
     "preview.boundary": "真實 Agent 連線與額度未知。動畫只示意合成會議階段。",
     "preview.testSeat.badge": "Test · 真實座席 · 只讀", "preview.testSeat.description": "會議狀態未接入這個 Test · 只讀任務區",
     "preview.testSeat.chip": "TEST · 會議未接入", "preview.testSeat.topic": "不顯示會議議題或討論內容",
@@ -95,6 +98,9 @@ const catalog = {
     "preview.chipKnown": "DOCKER TEST · SYNTHETIC", "preview.chipUnknown": "DOCKER TEST · UNVERIFIED",
     "preview.topic": "Synthetic meeting: topic and discussion are not shown", "preview.refreshHint": "Read this synthetic preview's snapshot again",
     "preview.task": "Task and notification", "preview.quota": "Synthetic quota readings", "preview.accountLink": "Account and sign-out",
+    "preview.conn.simulated": "Agent connection: simulated (synthetic meeting, not a real connection)", "preview.conn.unknown": "Agent connection: unknown (no presence data)",
+    "board.source.real": "Source: real-seat records (read-only, not proof of presence)", "board.source.simulated": "Source: simulated (synthetic data)",
+    "board.source.unknown": "Source: unknown (no valid read right now)",
     "preview.boundary": "Real agent connections and quotas are unknown. Animation illustrates the synthetic meeting phase.",
     "preview.testSeat.badge": "Test · Real seats · Read-only", "preview.testSeat.description": "Meeting status isn't connected to this Test · Read-only task board",
     "preview.testSeat.chip": "TEST · MEETING NOT CONNECTED", "preview.testSeat.topic": "Meeting topic and discussion are not shown",
@@ -292,6 +298,11 @@ function renderBoard() {
   }
   status.textContent = message;
   status.setAttribute("data-state", state);
+  // One of three sources, never inferred: a valid read on the real-seat page is "real", a valid
+  // read on the synthetic page is "simulated", anything else (loading, failed, stale, damaged) is "unknown".
+  const source = state === "ready" || state === "empty" ? testSeat ? "real" : "simulated" : "unknown";
+  const sourceNode = byId("board-source");
+  if (sourceNode) { sourceNode.textContent = tr("board.source." + source); sourceNode.setAttribute("data-source", source); }
   time.textContent = current ? tr("board.readAt", { time: when(current.checkedAt) }) : "";
   const ready = state === "ready";
   grid.hidden = !ready;
@@ -386,12 +397,18 @@ function render() {
   const button = byId("refresh");
   button.disabled = checking;
   button.setAttribute("aria-busy", String(checking));
-  if (source.dataset) source.dataset.source = room ? "cloud" : "unavailable";
+  // The preview's meeting is always synthetic, so a read is "synthetic", never "cloud" or real.
+  if (source.dataset) source.dataset.source = room ? "synthetic" : "unavailable";
   for (const [agent, seat] of agents) {
     const state = room?.seats?.[seat] ?? "unknown";
     const row = byId("seat-" + agent);
     if (row.dataset) row.dataset.state = state;
     byId("state-" + agent).textContent = tr(seatLabels[state] ?? "common.unknown");
+    // No source reports live presence, so a seat is never shown as really connected:
+    // simulated only while a synthetic meeting read is current, otherwise unknown.
+    const connection = room && !testSeat ? "simulated" : "unknown";
+    const conn = byId("conn-" + agent);
+    if (conn) { conn.textContent = tr("preview.conn." + connection); conn.setAttribute("data-source", connection); }
     try { motion?.setAvatarState?.(agent, state); }
     catch { stopMotion(); }
   }
