@@ -1,4 +1,8 @@
-# N7-C2: meeting-decision-linked N3 dispatch — plan v2
+# N7-C2/C3: meeting-decision-linked N3 dispatch — plan v2
+
+> **C3 (current) replaces sections 2 to 4 and the task-creation step of section 5.** See "C3" at the end. The
+> dual-task rule below (execution plus separate verification task) is kept only as the C2 record; it is incompatible
+> with the final task model.
 
 Status: source-only, default off, no runtime wiring. Base `85afe38` (N7 durable storage `f42a19b`, authority pin
 `090c0a1`, Dot workstreams and the dispatch proof helper `b8c5c10`). Replaces the C1 plan (`0dc9fc7`, on `975d603`), whose stale-seat and Dot-workstream suggestions are out of
@@ -95,3 +99,39 @@ No new database grant: core needs only N3's existing decide function, the room s
 2. Should verifier Dot on a lead's workstream stay refused in dispatch (as here), or be rejected earlier at the N7
    decision?
 3. After a reviewed cap raise, which cap (2 tasks per workstream, up to 6 workstreams)?
+
+## C3: one task per workstream (current; against Dot's N7-WORK gate interface)
+
+Leo's answers (17:12 Taipei, relayed 11:17 UTC):
+
+- Exactly **one durable task per meeting workstream**, Dot-owned included. The designated independent verifier attests
+  the current report **in that same task** (`verificationEventId`), so verification takes no task of its own.
+- Dot may verify a lead-owned workstream only when the decision names Dot and Dot is not its owner; never a Dot or
+  Codex workstream. Dot's final close is separate and never stands in for the verifier's evidence.
+- No migration or cap increase yet; unsupported plans are refused whole, with no partial writes.
+
+**Rule.** Workstream `i` (decision order) → task `tr-<requestId>-<i>`, `ordinal = i`, `1 ≤ n ≤ 3`. Owner, verifier,
+title, acceptance and Codex `delegate` all come from the decision; Dot's input (`{ requestId, tasks: [{ workstreamId,
+assignee, verifier, title, acceptance }] }`) must equal that list exactly (`E_PLAN_MISMATCH`). More than 3 workstreams:
+`E_PLAN_TOO_LARGE`, nothing written. Codex is never an owner, verifier, evidence seat or assignee.
+
+**Task creation.** For each ordinal, `gate.createMeetingTask(bearer, { requestId, ordinal }, roomTx)` (internal only,
+injected until N7-WORK lands): the gate re-validates Dot's write and the whole decided plan, derives every field from
+the proof and writes an `ai-office.task.v2` record with its immutable `meeting` block, in the same `roomTx`, with no
+nested commit. The caller passes no owner or verifier. Any exception propagates and rolls back the N3 decision row and
+every earlier task. After the last task, `readCurrentMeetingDecisionForDispatch(..., expected: first)` proves the whole
+plan again before the single commit.
+
+**First real demo (inside the 3-task cap, one workstream per seat, cross-verified).**
+
+| Ordinal | Workstream | Owner | Verifier |
+|---|---|---|---|
+| 1 | `ws-build` | Claude | Grok |
+| 2 | `ws-data` | Grok | Dot (named in the decision) |
+| 3 | `ws-fixture` (`delegate: "codex"`) | Dot | Claude |
+
+Dot closes each task only after its verifier has attested the current report.
+
+**Limits.** The cap is N3's existing 3 tasks (no migration). The N3 `meetingMode` guard stays; Dot's direct ordinary
+task creation in strict mode is guarded by the gate (N7-WORK) and the runtime wiring (A2). Old `tr-` v1 records and
+N3 replays are unchanged.

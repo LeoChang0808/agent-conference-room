@@ -1,7 +1,7 @@
 // N7-C2 draft, default off: turn one decided meeting of the three seats into the owner request's tasks, exactly once.
-// Design: docs/n7-decision-linked-dispatch-plan-v2.md.
+// Design: docs/n7-decision-linked-dispatch-plan-v2.md (section "C3").
 //
-// With meeting mode on, this is the only way an owner request gets tasks: the request's meeting thread must be
+// With meeting mode on, this is the only way an owner request gets tasks (one per decided workstream): the request's meeting thread must be
 // decided with a current all-seat authority pin (proved by the N7 helper, never by a response's
 // authorityStatus), and Dot's tasks must equal the plan derived from the decision by one fixed rule. N3's decision
 // row and every task commit in the caller's one room transaction, or nothing does. A replay returns the same task
@@ -14,8 +14,12 @@
 //   decideRequest(input)      N3's reviewed decide function (binds and locks the pending owner request):
 //                             { outcome: "decided" | "replayed" | "conflict" | "not_found", taskIds, decidedAt },
 //                             input { requestId, planHash, taskIds }
-//   createTask(bearer, task)  one task.created as Dot through the P1 gate (attempt 1, eventId tr-created,
-//                             expectedVersion 0), task { taskId, payload }
+//   roomTx                    the already-held scoped room port transaction handle (openStore with
+//                             meetingTaskRecords and meetingRecordCheck, then .transaction), for the gate below
+// gate.createMeetingTask(bearer, { requestId, ordinal }, roomTx) is the P1 gate's internal-only meeting task creation
+// (N7-WORK, injected until it lands): it re-validates Dot's write and the whole decided plan, derives every task field
+// from the proof (owner, verifier, acceptance, delegate; the caller chooses none) and writes tr-<requestId>-<ordinal>
+// in the same roomTx, without committing. Any error it throws is passed on and rolls everything back.
 // The proof is the N7 server-only helper readCurrentMeetingDecisionForDispatch({ scope, requestId, bearer, tx,
 // expected? }) -> { requestId, version, decision }, called inside this transaction: it authenticates Dot's current
 // write, validates the exact request-keyed decided v2 thread and a fresh all-seat pin, and creates nothing. It is called before any task is created and again before commit with expected: the first
@@ -33,7 +37,6 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TEST_OFFICE = /^office-test-[A-Za-z0-9][A-Za-z0-9._-]{0,115}$/;
 const TEST_ROOM = /^room-test-[A-Za-z0-9][A-Za-z0-9._-]{0,117}$/;
-const VERIFY_PREFIX = "Verify: ";
 
 export class DispatchError extends Error {
   constructor(code, status) { super(code); this.name = "DispatchError"; this.code = code; this.status = status; }
@@ -50,8 +53,9 @@ function plain(value) {
 const taskIdOf = (requestId, n) => `tr-${requestId}-${n}`;
 
 /**
- * The decided plan, checked again here (fail closed): every workstream has a verifier that is another seat, never
- * Codex; Codex appears only as `delegate` on Dot's workstreams. Throws E_UNEXPECTED_STATE or E_PLAN_UNSUPPORTED.
+ * The decided plan, checked again here (fail closed): every workstream has a designated verifier that is another seat
+ * than its owner, never Codex (so Dot may verify a lead's workstream only when the decision names Dot, and never a Dot
+ * or Codex workstream); Codex appears only as `delegate` on Dot's workstreams. Throws E_UNEXPECTED_STATE.
  */
 function checkedWorkstreams(decision) {
   const bad = () => fail("E_UNEXPECTED_STATE", 500);
@@ -71,33 +75,28 @@ function checkedWorkstreams(decision) {
     return item;
   });
   if (new Set(workstreams.map(item => item.id)).size !== workstreams.length || !workstreams.some(item => LEADS.includes(item.owner))) bad();
-  // Until the reviewed task-model contract for Dot-owned execution and a designated verifier exists, a Dot workstream
-  // is refused, not represented another way; so is Dot verifying a lead, which would make Dot's final acceptance the
-  // artifact's verification too.
-  if (workstreams.some(item => item.owner === "dot" || item.verifier === "dot")) fail("E_PLAN_UNSUPPORTED", 409);
   return workstreams;
 }
 
 /**
- * The tasks a decision dispatches, in a fixed order, so the same decision always gives the same task IDs
- * (tr-<requestId>-1..n): for each workstream in the decision's order (owner Claude or Grok, verifier the other lead),
- * an execution task for the owner, then a verification task for the verifier. Throws E_PLAN_TOO_LARGE above N3's cap,
+ * The tasks a decision dispatches: one per workstream, in the decision's order, so the same decision always gives the
+ * same task IDs (tr-<requestId>-<ordinal>, ordinal 1..n). Each task keeps its workstream's owner (Claude, Grok or Dot),
+ * designated verifier and acceptance; the verifier attests the current report on that same task, and Dot's final close
+ * is a separate act that never stands in for it. Throws E_PLAN_TOO_LARGE above N3's cap,
  * and the checks of checkedWorkstreams.
  */
 export function dispatchPlanFor(requestId, decision) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) fail("E_INVALID_REQUEST", 400);
-  const entries = [];
-  for (const item of checkedWorkstreams(plain(decision))) {
-    const acceptance = item.acceptance.map(({ id, check, evidence }) => ({ id, check, evidence }));
-    entries.push({ role: "execution", workstreamId: item.id, assignee: item.owner, title: item.title, acceptance });
-    entries.push({ role: "verification", workstreamId: item.id, assignee: item.verifier, title: VERIFY_PREFIX + item.title, acceptance });
-  }
-  if (entries.length > DISPATCH_TASK_CAP) fail("E_PLAN_TOO_LARGE", 409);
-  return entries.map((entry, i) => ({ taskId: taskIdOf(requestId, i + 1), ...entry }));
+  const workstreams = checkedWorkstreams(plain(decision));
+  if (workstreams.length > DISPATCH_TASK_CAP) fail("E_PLAN_TOO_LARGE", 409);
+  return workstreams.map((item, i) => ({ taskId: taskIdOf(requestId, i + 1), ordinal: i + 1, workstreamId: item.id, assignee: item.owner,
+    verifier: item.verifier, title: item.title, acceptance: item.acceptance.map(({ id, check, evidence }) => ({ id, check, evidence })),
+    delegate: item.delegate === "codex" ? "codex" : null }));
 }
 
-/** What Dot sends for these tasks (N3's accept shape): [{ assignee, title, acceptance }], in order. */
-export const dispatchTasksOf = plan => plan.map(({ assignee, title, acceptance }) => ({ assignee, title, acceptance }));
+/** What Dot sends for these tasks: [{ workstreamId, assignee, verifier, title, acceptance }], in order. */
+export const dispatchTasksOf = plan => plan.map(({ workstreamId, assignee, verifier, title, acceptance }) =>
+  ({ workstreamId, assignee, verifier, title, acceptance }));
 
 /** Binds N3's decision row to this one decision: request, thread version, decision time and the whole plan. */
 export function dispatchPlanHash(requestId, version, decision, plan) {
@@ -121,10 +120,10 @@ function helperResult(value, requestId) {
 }
 
 /** One room's dispatch. Off unless enabled is exactly true. */
-export function createMeetingDispatch({ runInRoom, environment, officeId, roomId, enabled = false, faults } = {}) {
-  if (typeof runInRoom !== "function" || environment !== "test" || typeof officeId !== "string" ||
+export function createMeetingDispatch({ runInRoom, gate, environment, officeId, roomId, enabled = false, faults } = {}) {
+  if (typeof runInRoom !== "function" || typeof gate?.createMeetingTask !== "function" || environment !== "test" || typeof officeId !== "string" ||
     !TEST_OFFICE.test(officeId) || typeof roomId !== "string" || !TEST_ROOM.test(roomId)) {
-    throw new TypeError("An explicit real-seat Test room and its transaction are required");
+    throw new TypeError("An explicit real-seat Test room, its transaction and the gate's meeting task creation are required");
   }
   const scope = Object.freeze({ environment, officeId, roomId });
   async function dot(tx, bearer) {
@@ -144,9 +143,9 @@ export function createMeetingDispatch({ runInRoom, environment, officeId, roomId
   return Object.freeze({
     scope,
     /**
-     * Dispatch the decided plan. { status: "dispatched", requestId, tasks: [{ taskId, role, workstreamId, assignee }],
+     * Dispatch the decided plan. { status: "dispatched", requestId, tasks: [{ taskId, ordinal, workstreamId, assignee, verifier }],
      * decidedAt, replayed }. Errors: E_FORBIDDEN 403, E_INVALID_REQUEST 400, E_MEETING_REQUIRED 409, E_PLAN_MISMATCH 409,
-     * E_PLAN_TOO_LARGE 409, E_PLAN_UNSUPPORTED 409, E_DECISION_CONFLICT 409, E_REQUEST_NOT_FOUND 404,
+     * E_PLAN_TOO_LARGE 409, E_DECISION_CONFLICT 409, E_REQUEST_NOT_FOUND 404,
      * E_UNEXPECTED_STATE 500; the helper's and the gate's errors pass through. Any error rolls everything back.
      */
     async dispatch(bearer, value) {
@@ -156,7 +155,8 @@ export function createMeetingDispatch({ runInRoom, environment, officeId, roomId
       return runInRoom(async tx => {
         await dot(tx, bearer);
         const answer = (plan, decidedAt, replayed) => ({ status: "dispatched", requestId,
-          tasks: plan.map(({ taskId, role, workstreamId, assignee }) => ({ taskId, role, workstreamId, assignee })), decidedAt, replayed });
+          tasks: plan.map(({ taskId, ordinal, workstreamId, assignee, verifier }) => ({ taskId, ordinal, workstreamId, assignee, verifier })),
+          decidedAt, replayed });
         // The plan from the stored decided thread (history only, no authority), compared with Dot's tasks.
         const stored = await history(tx, requestId);
         const plan = dispatchPlanFor(requestId, stored.decision);
@@ -178,12 +178,12 @@ export function createMeetingDispatch({ runInRoom, environment, officeId, roomId
         // all-seat pin before any task is created; its decision must be the one the plan came from.
         const first = helperResult(await readCurrentMeetingDecisionForDispatch({ scope, requestId, bearer, tx }), requestId);
         if (first.version !== stored.version || !same(first.decision, stored.decision)) fail("E_UNEXPECTED_STATE", 500);
-        for (const [i, entry] of plan.entries()) {
-          await tx.createTask(bearer, { taskId: entry.taskId, payload: { title: entry.title, assignee: entry.assignee,
-            acceptance: entry.acceptance, dependsOn: [] } });
-          await faults?.afterTask?.(i + 1);
+        // The gate derives each task from the proof; only the request and the ordinal are passed. Errors propagate.
+        for (const entry of plan) {
+          await gate.createMeetingTask(bearer, { requestId, ordinal: entry.ordinal }, tx.roomTx);
+          await faults?.afterTask?.(entry.ordinal);
         }
-        // Before commit, under the same lock: the same decision and a still-current pin, or everything rolls back.
+        // Before the single commit, under the same lock: the whole plan proved again (same decision, current pin).
         const again = helperResult(await readCurrentMeetingDecisionForDispatch({ scope, requestId, bearer, tx, expected: first }), requestId);
         if (!same(again, first)) fail("E_UNEXPECTED_STATE", 500);
         await dot(tx, bearer);

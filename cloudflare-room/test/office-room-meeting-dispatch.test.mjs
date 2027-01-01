@@ -1,14 +1,15 @@
 // N7-C2 draft: meeting-decision-linked N3 dispatch (office-room-meeting-dispatch.mjs), offline. A real decided v2
 // meeting thread is made by the real N7 core over an in-memory transactional store (rolled back when the work
 // throws), and the real N7 helper readCurrentMeetingDecisionForDispatch proves it inside the same call. Seats and the
-// all-seat authority snapshot, N3's decide function and the gate's task creation are in-memory stand-ins with the
-// same outcomes. Fictional data only; no network, database or secret.
+// all-seat authority snapshot, N3's decide function and the gate's internal createMeetingTask (N7-WORK, signature
+// createMeetingTask(bearer, { requestId, ordinal }, roomTx), deriving every field from the real helper's proof) are
+// in-memory stand-ins with the same outcomes. Fictional data only; no network, database or secret.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { OfficeAuthError } from "../src/office-auth-fixture.mjs";
 import { createMeetingDispatch, DISPATCH_TASK_CAP, DispatchError, dispatchPlanFor, dispatchPlanHash, dispatchTasksOf }
   from "../src/office-room-meeting-dispatch.mjs";
-import { createRoomMeetingThreads } from "../src/office-room-meeting-thread.mjs";
+import { createRoomMeetingThreads, readCurrentMeetingDecisionForDispatch } from "../src/office-room-meeting-thread.mjs";
 
 const ROOM = { environment: "test", officeId: "office-test-c2", roomId: "room-test-c2" };
 const REQUEST = "77777777-7777-4777-8777-777777777777";
@@ -18,8 +19,8 @@ const BEARER = { dot: "b-dot", claude: "b-claude", grok: "b-grok" };
 const code = promise => promise.then(() => "ok", error => error.code);
 const ws = (id, owner, verifier, extra = {}) => ({ id, owner, title: `Fictional ${id}`, verifier,
   acceptance: [{ id: "c1", check: "A fictional check", evidence: "A fictional evidence" }], ...extra });
-// The first demo plan inside N3's 3-task cap: Claude builds, Grok verifies (2 tasks).
-const DEMO = [ws("ws-build", "claude", "grok")];
+// The first demo plan inside N3's 3-task cap: three workstreams, one per seat, each verified by another seat.
+const DEMO = [ws("ws-build", "claude", "grok"), ws("ws-data", "grok", "dot"), ws("ws-fixture", "dot", "claude", { delegate: "codex" })];
 
 /** One room: a store, seats, the all-seat authority snapshot, N3 rows, and the room lock (one call at a time). */
 function world() {
@@ -43,6 +44,7 @@ function world() {
       const copy = new Map([...data].map(([key, value]) => [key, structuredClone(value)]));
       const tx = { get: async key => structuredClone(copy.get(key)), put: async (key, value) => { copy.set(key, structuredClone(value)); },
         inspect, authority, requestOpen: async id => pending.has(id) && !copy.has("decision:" + id), ...extra(copy) };
+      tx.roomTx = tx;
       const result = await work(tx);
       data = copy;
       return result;
@@ -60,15 +62,25 @@ function world() {
       copy.set("decision:" + requestId, { decision: "accepted", planHash, taskIds, decidedAt: state.clock });
       return { outcome: "decided", taskIds, decidedAt: state.clock };
     },
-    createTask: async (bearer, { taskId, payload }) => {
-      const who = await inspect(bearer);
-      if (who.seat !== "dot") throw new OfficeAuthError("E_FORBIDDEN", 403);
-      if (copy.has("task:" + taskId)) throw Object.assign(new Error("E_VERSION_CONFLICT"), { code: "E_VERSION_CONFLICT" });
-      copy.set("task:" + taskId, { taskId, attempt: 1, version: 1, state: "assigned", actor: "dot", eventId: "tr-created", ...payload });
-    },
   });
   let hooks = {};
-  const dispatch = createMeetingDispatch({ runInRoom: work => runInRoom(work, copy => ({ ...n3(copy), ...hooks.tx?.(copy) })), ...ROOM, enabled: true,
+  // The gate's internal meeting task creation: re-proves the decided plan on the same roomTx and derives every field.
+  const gate = { createMeetingTask: async (bearer, input, roomTx) => {
+    assert.deepEqual(Object.keys(input).sort(), ["ordinal", "requestId"], "the caller passes no owner or verifier");
+    const { requestId, ordinal } = input;
+    await hooks.gateFail?.(ordinal);
+    const proof = await readCurrentMeetingDecisionForDispatch({ scope: ROOM, requestId, bearer, tx: roomTx });
+    const item = proof.decision.workstreams[ordinal - 1];
+    if (!item || proof.decision.workstreams.length > 3) throw Object.assign(new Error("E_PLAN"), { code: "E_PLAN" });
+    const taskId = `tr-${requestId}-${ordinal}`;
+    if (await roomTx.get("task:" + taskId) !== undefined) throw Object.assign(new Error("E_VERSION_CONFLICT"), { code: "E_VERSION_CONFLICT" });
+    await roomTx.put("task:" + taskId, { schema: "ai-office.task.v2", taskId, attempt: 1, version: 1, state: "assigned", actor: "dot",
+      assignee: item.owner, title: item.title, acceptance: item.acceptance, verificationEventId: null,
+      meeting: { requestId, workstreamId: item.id, ordinal, decisionVersion: proof.version, verifier: item.verifier,
+        ...(item.delegate ? { delegate: item.delegate } : {}) } });
+    return { taskId };
+  } };
+  const dispatch = createMeetingDispatch({ runInRoom: work => runInRoom(work, copy => ({ ...n3(copy), ...hooks.tx?.(copy) })), gate, ...ROOM, enabled: true,
     faults: { afterTask: n => hooks.afterTask?.(n) } });
   return { threads, dispatch, seats, state, pending, data: () => data, set hooks(value) { hooks = value; } };
 }
@@ -83,7 +95,7 @@ async function decided(w, workstreams = DEMO, requestId = REQUEST) {
   for (const phase of ["proposal", "review", "revision"]) for (const seat of ["claude", "grok", "dot"]) {
     await w.threads.contribute(BEARER[seat], { requestId, phase, content: content[phase](seat) });
   }
-  return w.threads.decide(BEARER.dot, { requestId, summary: "Claude builds, Grok verifies",
+  return w.threads.decide(BEARER.dot, { requestId, summary: "Claude builds, Dot's Codex makes the fixture",
     evidence: [{ seat: "dot", phase: "proposal" }, { seat: "claude", phase: "revision" }, { seat: "grok", phase: "review" }], workstreams });
 }
 const tasksFor = (w, requestId = REQUEST) => {
@@ -92,29 +104,31 @@ const tasksFor = (w, requestId = REQUEST) => {
 };
 const written = w => [...w.data().keys()].filter(key => key.startsWith("task:") || key.startsWith("decision:")).sort();
 
-test("off unless enabled; an explicit Test room and its transaction are required", async () => {
-  const off = createMeetingDispatch({ runInRoom: () => assert.fail("no transaction"), ...ROOM });
+test("off unless enabled; an explicit Test room, its transaction and the gate's meeting task creation are required", async () => {
+  const off = createMeetingDispatch({ runInRoom: () => assert.fail("no transaction"), gate: { createMeetingTask() {} }, ...ROOM });
   assert.equal(await code(off.dispatch(BEARER.dot, { requestId: REQUEST, tasks: [] })), "E_FEATURE_DISABLED");
-  for (const options of [{ officeId: "office-syn-a" }, { roomId: "room-syn-a" }, { environment: "production" }, { runInRoom: undefined }]) {
-    assert.throws(() => createMeetingDispatch({ runInRoom: () => {}, ...ROOM, enabled: true, ...options }), TypeError);
+  for (const options of [{ officeId: "office-syn-a" }, { roomId: "room-syn-a" }, { environment: "production" }, { runInRoom: undefined },
+    { gate: {} }]) {
+    assert.throws(() => createMeetingDispatch({ runInRoom: () => {}, gate: { createMeetingTask() {} }, ...ROOM, enabled: true, ...options }), TypeError);
   }
 });
 
-test("the plan rule: fixed order, stable IDs, an independent lead verifier, the 3-task cap; Dot-owned work refused for now", () => {
+test("the plan rule: one task per workstream in order, stable IDs, owner and verifier kept, the 3-task cap", () => {
   const base = { decidedBy: "dot", decidedAt: 1, evidence: [{ seat: "dot" }, { seat: "claude" }, { seat: "grok" }] };
   const plan = dispatchPlanFor(REQUEST, { ...base, workstreams: DEMO });
-  assert.deepEqual(plan.map(({ taskId, role, workstreamId, assignee }) => [taskId, role, workstreamId, assignee]), [
-    [`tr-${REQUEST}-1`, "execution", "ws-build", "claude"], [`tr-${REQUEST}-2`, "verification", "ws-build", "grok"]]);
-  assert.equal(plan[1].title, "Verify: Fictional ws-build");
-  assert.deepEqual(plan[0].acceptance, plan[1].acceptance, "the verifier checks the same acceptance");
+  assert.deepEqual(plan.map(({ taskId, ordinal, workstreamId, assignee, verifier, delegate }) =>
+    [taskId, ordinal, workstreamId, assignee, verifier, delegate]), [
+    [`tr-${REQUEST}-1`, 1, "ws-build", "claude", "grok", null], [`tr-${REQUEST}-2`, 2, "ws-data", "grok", "dot", null],
+    [`tr-${REQUEST}-3`, 3, "ws-fixture", "dot", "claude", "codex"]]);
+  assert.deepEqual(dispatchPlanFor(REQUEST, { ...base, workstreams: [ws("a", "claude", "grok"), ws("b", "dot", "grok"),
+    ws("c", "dot", "claude", { delegate: "codex" })] }).map(e => [e.assignee, e.verifier, e.delegate]),
+    [["claude", "grok", null], ["dot", "grok", null], ["dot", "claude", "codex"]], "several Dot workstreams, coordination-only included");
   assert.equal(DISPATCH_TASK_CAP, 3);
-  assert.throws(() => dispatchPlanFor(REQUEST, { ...base, workstreams: [ws("a", "claude", "grok"), ws("b", "grok", "claude")] }),
-    error => error.code === "E_PLAN_TOO_LARGE", "two lead workstreams need 4 tasks");
+  assert.throws(() => dispatchPlanFor(REQUEST, { ...base, workstreams: [ws("a", "claude", "grok"), ws("b", "grok", "claude"),
+    ws("c", "dot", "grok"), ws("d", "dot", "claude")] }), error => error.code === "E_PLAN_TOO_LARGE", "4 workstreams");
   for (const [name, workstreams, expected] of [
-    ["Dot's Codex workstream", [ws("a", "claude", "grok"), ws("b", "dot", "claude", { delegate: "codex" })], "E_PLAN_UNSUPPORTED"],
-    ["Dot's coordination workstream", [ws("a", "claude", "grok"), ws("b", "dot", "grok")], "E_PLAN_UNSUPPORTED"],
-    ["Dot verifies a lead", [ws("a", "claude", "dot")], "E_PLAN_UNSUPPORTED"],
     ["self verification", [ws("a", "claude", "claude")], "E_UNEXPECTED_STATE"],
+    ["Dot verifies Dot", [ws("a", "claude", "grok"), ws("b", "dot", "dot")], "E_UNEXPECTED_STATE"],
     ["Codex verifies", [ws("a", "claude", "codex")], "E_UNEXPECTED_STATE"],
     ["Codex owns", [ws("a", "codex", "claude")], "E_UNEXPECTED_STATE"],
     ["delegate on a lead", [ws("a", "claude", "grok", { delegate: "codex" })], "E_UNEXPECTED_STATE"],
@@ -128,7 +142,7 @@ test("the plan rule: fixed order, stable IDs, an independent lead verifier, the 
 
 test("no tasks before the meeting is decided; a decided plan dispatches once, with the same IDs on every replay", async () => {
   const w = world();
-  const tasks = [{ assignee: "claude", title: "Fictional ws-build", acceptance: DEMO[0].acceptance }];
+  const tasks = [{ workstreamId: "ws-build", assignee: "claude", verifier: "grok", title: "Fictional ws-build", acceptance: DEMO[0].acceptance }];
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_MEETING_REQUIRED", "no thread");
   await w.threads.open(BEARER.dot, { requestId: REQUEST, agenda: "Plan the fictional request" });
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_MEETING_REQUIRED", "discussion still open");
@@ -138,13 +152,15 @@ test("no tasks before the meeting is decided; a decided plan dispatches once, wi
   const planned = tasksFor(w2);
   w2.state.authorityCalls = 0;
   const first = await w2.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned });
-  assert.deepEqual(first.tasks.map(t => [t.taskId, t.role, t.assignee]), [[`tr-${REQUEST}-1`, "execution", "claude"],
-    [`tr-${REQUEST}-2`, "verification", "grok"]]);
+  assert.deepEqual(first.tasks.map(t => [t.taskId, t.assignee, t.verifier]), [[`tr-${REQUEST}-1`, "claude", "grok"],
+    [`tr-${REQUEST}-2`, "grok", "dot"], [`tr-${REQUEST}-3`, "dot", "claude"]]);
   assert.equal(first.replayed, false);
-  assert.equal(w2.state.authorityCalls, 2, "the real helper's all-seat proof before task creation and again before commit");
-  assert.deepEqual(written(w2), [`decision:${REQUEST}`, `task:tr-${REQUEST}-1`, `task:tr-${REQUEST}-2`]);
-  const task = w2.data().get(`task:tr-${REQUEST}-2`);
-  assert.deepEqual([task.actor, task.assignee, task.eventId, task.dependsOn], ["dot", "grok", "tr-created", []]);
+  assert.equal(w2.state.authorityCalls, 5, "the proof before the tasks, once per task in the gate, and the whole plan again before commit");
+  assert.deepEqual(written(w2), [`decision:${REQUEST}`, `task:tr-${REQUEST}-1`, `task:tr-${REQUEST}-2`, `task:tr-${REQUEST}-3`]);
+  const task = w2.data().get(`task:tr-${REQUEST}-3`);
+  assert.deepEqual([task.schema, task.actor, task.assignee, task.meeting], ["ai-office.task.v2", "dot", "dot",
+    { requestId: REQUEST, workstreamId: "ws-fixture", ordinal: 3, decisionVersion: w2.data().get("meeting-thread:" + REQUEST).version,
+      verifier: "claude", delegate: "codex" }]);
   const before = structuredClone([...w2.data()]);
   for (let i = 0; i < 5; i++) {
     const again = await w2.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned });
@@ -161,9 +177,11 @@ test("a changed plan, a lead seat, a read-only Dot or another request is refused
   const w = world();
   await decided(w);
   const planned = tasksFor(w);
-  for (const [name, tasks] of [["dropped", planned.slice(0, 1)], ["reordered", [planned[1], planned[0]]], ["added", [...planned, planned[0]]],
+  for (const [name, tasks] of [["dropped", planned.slice(0, 2)], ["reordered", [planned[1], planned[0], planned[2]]],
     ["renamed", planned.map((t, i) => i === 0 ? { ...t, title: "Something else" } : t)],
-    ["reassigned", planned.map((t, i) => i === 1 ? { ...t, assignee: "claude" } : t)],
+    ["reassigned", planned.map((t, i) => i === 0 ? { ...t, assignee: "grok" } : t)],
+    ["another verifier", planned.map((t, i) => i === 0 ? { ...t, verifier: "dot" } : t)],
+    ["assignment invented", planned.map((t, i) => i === 2 ? { ...t, assignee: "claude", verifier: "grok" } : t)],
     ["acceptance", planned.map((t, i) => i === 1 ? { ...t, acceptance: [{ id: "c1", check: "Other", evidence: "Other" }] } : t)]]) {
     assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_PLAN_MISMATCH", name);
   }
@@ -195,13 +213,13 @@ test("authority lost between the first proof and commit rolls back the decision 
   const w = world();
   await decided(w);
   const planned = tasksFor(w);
-  w.hooks = { afterTask: n => { if (n === 1) w.state.epochs.grok = 2; } };
+  w.hooks = { afterTask: n => { if (n === 3) w.state.epochs.grok = 2; } };
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned })), "E_MEETING_AUTHORITY_STALE");
   assert.deepEqual(written(w), [], "nothing committed");
   // Dot's own credential expiring during the writes is refused by the final checks too.
   const v = world();
   await decided(v);
-  v.hooks = { afterTask: n => { if (n === 2) v.seats["b-dot"].expiresAt = v.state.clock; } };
+  v.hooks = { afterTask: n => { if (n === 3) v.seats["b-dot"].expiresAt = v.state.clock; } };
   assert.equal(await code(v.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: tasksFor(v) })), "E_UNAUTHENTICATED");
   assert.deepEqual(written(v), []);
 });
@@ -220,12 +238,27 @@ test("the stored thread changing between the two proofs fails closed and writes 
   assert.deepEqual(written(w), []);
 });
 
-test("a decided plan with a Dot workstream is refused with nothing written, until Dot's task contract exists", async () => {
+test("an error from the gate's meeting task creation is passed on and rolls back the decision and earlier tasks", async () => {
   const w = world();
-  await decided(w, [ws("a", "claude", "grok"), ws("b", "dot", "claude", { delegate: "codex" })]);
-  const tasks = [{ assignee: "claude", title: "Fictional a", acceptance: DEMO[0].acceptance }];
-  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_PLAN_UNSUPPORTED");
+  await decided(w);
+  // A seat revoked after the first task: the gate's own proof for the second task refuses, and it propagates.
+  w.hooks = { afterTask: n => { if (n === 1) w.seats["b-grok"].revoked = true; } };
+  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: tasksFor(w) })), "E_MEETING_AUTHORITY_STALE");
+  assert.deepEqual(written(w), []);  // Any other refusal by the gate (here a fictional one for the third task) is passed on unchanged too.
+  w.seats["b-grok"].revoked = false;
+  w.hooks = { gateFail: n => { if (n === 3) throw Object.assign(new Error("E_GATE_REFUSED"), { code: "E_GATE_REFUSED" }); } };
+  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: tasksFor(w) })), "E_GATE_REFUSED");
   assert.deepEqual(written(w), []);
+});
+
+test("Dot verifies a lead's workstream only when the decision names Dot; never a Dot or Codex workstream", async () => {
+  const w = world();
+  await decided(w, [ws("a", "claude", "dot"), ws("b", "dot", "grok", { delegate: "codex" })]);
+  const result = await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: tasksFor(w) });
+  assert.deepEqual(result.tasks.map(t => [t.assignee, t.verifier]), [["claude", "dot"], ["dot", "grok"]]);
+  const base = { decidedBy: "dot", decidedAt: 1, evidence: [{ seat: "dot" }, { seat: "claude" }, { seat: "grok" }] };
+  assert.throws(() => dispatchPlanFor(REQUEST, { ...base, workstreams: [ws("a", "claude", "grok"), ws("b", "dot", "dot", { delegate: "codex" })] }),
+    error => error.code === "E_UNEXPECTED_STATE");
 });
 
 test("a crash after a task write leaves nothing; the retry completes exactly once", async () => {
@@ -237,7 +270,7 @@ test("a crash after a task write leaves nothing; the retry completes exactly onc
   assert.deepEqual(written(w), []);
   w.hooks = {};
   assert.equal((await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned })).replayed, false);
-  assert.equal(written(w).length, 3);
+  assert.equal(written(w).length, 4, "the decision and three tasks");
 });
 
 test("history: after dispatch, a stale meeting still answers the exact replay but nothing new is written", async () => {
@@ -250,7 +283,7 @@ test("history: after dispatch, a stale meeting still answers the exact replay bu
   const again = await w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned });
   assert.deepEqual([again.replayed, again.tasks], [true, first.tasks]);
   assert.deepEqual([...w.data()], before);
-  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned.slice(0, 1) })), "E_PLAN_MISMATCH");
+  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned.slice(0, 2) })), "E_PLAN_MISMATCH");
   w.seats["b-dot"].revoked = true;
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: planned })), "E_UNAUTHENTICATED", "Dot must be current");
 });
@@ -259,16 +292,16 @@ test("a request already decided on the flag-off N3 path stays historical: no mee
   const w = world();
   w.hooks = { tx: copy => { copy.set("decision:" + REQUEST, { decision: "accepted", planHash: "a".repeat(64), taskIds: [`tr-${REQUEST}-1`],
     decidedAt: 1 }); return {}; } };
-  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: [{ assignee: "claude", title: "x",
-    acceptance: DEMO[0].acceptance }] })), "E_MEETING_REQUIRED");
+  assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks: [{ workstreamId: "x", assignee: "claude",
+    verifier: "grok", title: "x", acceptance: DEMO[0].acceptance }] })), "E_MEETING_REQUIRED");
 });
 
 test("a decision that needs more than 3 tasks is refused before any write", async () => {
   const w = world();
-  await decided(w, [ws("a", "claude", "grok"), ws("b", "grok", "claude")]);
+  await decided(w, [ws("a", "claude", "grok"), ws("b", "grok", "claude"), ws("c", "dot", "grok"), ws("d", "dot", "claude")]);
   const stored = w.data().get("meeting-thread:" + REQUEST);
   assert.throws(() => dispatchPlanFor(REQUEST, stored.decision), error => error instanceof DispatchError && error.code === "E_PLAN_TOO_LARGE");
-  const tasks = [{ assignee: "claude", title: "Fictional a", acceptance: DEMO[0].acceptance }];
+  const tasks = [{ workstreamId: "a", assignee: "claude", verifier: "grok", title: "Fictional a", acceptance: DEMO[0].acceptance }];
   assert.equal(await code(w.dispatch.dispatch(BEARER.dot, { requestId: REQUEST, tasks })), "E_PLAN_TOO_LARGE");
   assert.deepEqual(written(w), []);
 });
