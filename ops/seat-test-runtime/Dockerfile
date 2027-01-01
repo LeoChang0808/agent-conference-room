@@ -16,12 +16,31 @@ RUN mkdir -p /state /secrets/db /secrets/link /control /link /backup/from /backu
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
+COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
+COPY cloudflare-room/schema/office-account-test-seat-board-postgres.sql cloudflare-room/schema/office-account-test-seat-board-postgres.sql
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
+COPY cloudflare-room/src/account-login-admission.mjs cloudflare-room/src/account-login-admission.mjs
+COPY cloudflare-room/src/account-ui.mjs cloudflare-room/src/account-ui.mjs
+COPY cloudflare-room/src/account-workspace-read.mjs cloudflare-room/src/account-workspace-read.mjs
+COPY cloudflare-room/src/core.mjs cloudflare-room/src/core.mjs
+COPY cloudflare-room/src/office-account-login-admission.mjs cloudflare-room/src/office-account-login-admission.mjs
+COPY cloudflare-room/src/office-account-logout-pg.mjs cloudflare-room/src/office-account-logout-pg.mjs
+COPY cloudflare-room/src/office-account-logout.mjs cloudflare-room/src/office-account-logout.mjs
+COPY cloudflare-room/src/office-account-oidc.mjs cloudflare-room/src/office-account-oidc.mjs
+COPY cloudflare-room/src/office-account-read-pg.mjs cloudflare-room/src/office-account-read-pg.mjs
+COPY cloudflare-room/src/office-account-read.mjs cloudflare-room/src/office-account-read.mjs
+COPY cloudflare-room/src/office-account-refresh-pg.mjs cloudflare-room/src/office-account-refresh-pg.mjs
+COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-account-refresh.mjs
+COPY cloudflare-room/src/office-account-task-board.mjs cloudflare-room/src/office-account-task-board.mjs
+COPY cloudflare-room/src/office-account-test-seat-board.mjs cloudflare-room/src/office-account-test-seat-board.mjs
+COPY cloudflare-room/src/office-account-test-seat-setup.mjs cloudflare-room/src/office-account-test-seat-setup.mjs
 COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
 COPY cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-seat-gate-client.mjs
 COPY cloudflare-room/src/office-core-seat-gate.mjs cloudflare-room/src/office-core-seat-gate.mjs
 COPY cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/office-core-service-identity.mjs
 COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
+COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
+COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs
 COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs
 COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
 COPY cloudflare-room/src/office-room-seat-operator-cli.mjs cloudflare-room/src/office-room-seat-operator-cli.mjs
@@ -29,6 +48,13 @@ COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-r
 COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs
 COPY cloudflare-room/src/office-room-task-service.mjs cloudflare-room/src/office-room-task-service.mjs
 COPY cloudflare-room/src/office-task-model.mjs cloudflare-room/src/office-task-model.mjs
+COPY cloudflare-room/src/portable-account-server.mjs cloudflare-room/src/portable-account-server.mjs
+COPY cloudflare-room/src/portable-google-synthetic-provider.mjs cloudflare-room/src/portable-google-synthetic-provider.mjs
+COPY cloudflare-room/src/portable-office-preview.mjs cloudflare-room/src/portable-office-preview.mjs
+COPY cloudflare-room/src/portable-office-preview/index.html cloudflare-room/src/portable-office-preview/index.html
+COPY cloudflare-room/src/portable-office-preview/preview.js cloudflare-room/src/portable-office-preview/preview.js
+COPY office_motion.js office_motion.js
+COPY ops/seat-test-runtime/account.mjs ops/seat-test-runtime/account.mjs
 COPY ops/seat-test-runtime/copy-data.mjs ops/seat-test-runtime/copy-data.mjs
 COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
 COPY ops/seat-test-runtime/layout.mjs ops/seat-test-runtime/layout.mjs

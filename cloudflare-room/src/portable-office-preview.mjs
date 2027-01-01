@@ -8,8 +8,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PHASES, SEATS } from "./core.mjs";
 
-const ROOT = new URL("../../", import.meta.url);
-const ASSETS = new URL("./portable-office-preview/", import.meta.url);
+// The one repository-root file the page reads; the scene generator (only without
+// a supplied scene) runs from the directory that holds it.
+const MOTION = new URL("../../office_motion.js", import.meta.url);
+const ROOT = new URL(".", MOTION);
+const PAGE = new URL("./portable-office-preview/index.html", import.meta.url);
+const SCRIPT = new URL("./portable-office-preview/preview.js", import.meta.url);
 const ASSET_LIMIT = 2 * 1024 * 1024;
 const DOT_PNG = "/avatars/dot.png";
 const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -177,8 +181,8 @@ export async function loadPortableOfficeAssets({ sceneSvg, dot, accountLink = fa
   if (boardSource !== undefined && boardSource !== "test-seat") throw new TypeError("Unknown board source");
   const assets = new Map();
   const [html, script, motion, scene] = await Promise.all([
-    readFile(new URL("index.html", ASSETS), "utf8"), readFile(new URL("preview.js", ASSETS), "utf8"),
-    readFile(new URL("office_motion.js", ROOT), "utf8"),
+    readFile(PAGE, "utf8"), readFile(SCRIPT, "utf8"),
+    readFile(MOTION, "utf8"),
     sceneSvg === undefined ? renderScene() : sceneSvg,
   ]);
   if (typeof scene !== "string" || Buffer.byteLength(scene) > ASSET_LIMIT ||

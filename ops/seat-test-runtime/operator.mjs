@@ -9,6 +9,9 @@
 //   seat issue <dot|claude|grok> <hours 1-24> | seat revoke <seat> | reconcile | reset-all
 //       The seat operator of the real-seat Test authority, with the running
 //       database. issue prints the bearer once; nothing stores it.
+//   account migrate | account bind --account-office <id> --account-room <id>
+//       The opt-in Account service's explicit steps (account.mjs), with the
+//       running database. Neither creates an account, membership, session or grant.
 //
 // Output is one line per result; errors print their code only.
 import { lstat } from "node:fs/promises";
@@ -22,7 +25,8 @@ import { initCluster, socketQuery, startCluster } from "./pg-cluster.mjs";
 import { DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
 
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
-  "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all";
+  "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
+  "account migrate | account bind --account-office <id> --account-room <id>";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
 
@@ -83,6 +87,29 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
       if (rest[0] !== "status") await setKill(paths.control, rest[0] === "on");
       out("kill switch " + (killSwitchAt(paths.control)() ? "on" : "off"));
       return 0;
+    }
+    if (command === "account") {
+      const migrate = rest.length === 1 && rest[0] === "migrate";
+      const bind = rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room";
+      if (!migrate && !bind) return usage();
+      const room = await readConfig(paths.config);
+      Pool ??= (await import("pg")).default.Pool;
+      const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
+      pool.on?.("error", () => {});
+      try {
+        const { bindAccount, migrateAccount } = await import("./account.mjs");
+        if (migrate) {
+          const result = await migrateAccount({ pool });
+          out(`account schema ${result.account}; binding table ${result.board}`);
+        } else {
+          const result = await bindAccount({ pool, room, paths, account: { accountOfficeId: rest[2], accountRoomId: rest[4] } });
+          out(`account ${rest[2]} ${result.status === "bound" ? "bound to" : "already bound to"} ${room.officeId} ${room.roomId}; ` +
+            "no account, session or grant created");
+        }
+        return 0;
+      } finally {
+        await pool.end();
+      }
     }
     const seatArgs = command === "seat" ? rest : [command, ...rest];
     const valid = (seatArgs[0] === "issue" && seatArgs.length === 3) || (seatArgs[0] === "revoke" && seatArgs.length === 2) ||

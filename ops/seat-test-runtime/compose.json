@@ -241,6 +241,61 @@
       "logging": {
         "driver": "none"
       }
+    },
+    "account": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "image": "ai-office-seat-test-runtime:local",
+      "pull_policy": "never",
+      "profiles": [
+        "account"
+      ],
+      "environment": {
+        "AI_OFFICE_ACCOUNT_ENABLED": "false"
+      },
+      "networks": [
+        "db"
+      ],
+      "volumes": [
+        "checkpoint:/state:ro",
+        "db-secret:/secrets/db:ro"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "256m",
+      "pids_limit": 64,
+      "restart": "no",
+      "stop_grace_period": "20s",
+      "command": [
+        "account"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/usr/local/bin/node",
+          "/runner/ops/seat-test-runtime/role.mjs",
+          "ready",
+          "account"
+        ],
+        "interval": "3s",
+        "timeout": "3s",
+        "retries": 20,
+        "start_period": "10s"
+      },
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy"
+        }
+      }
     }
   },
   "networks": {

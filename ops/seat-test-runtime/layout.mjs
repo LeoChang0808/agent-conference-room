@@ -19,6 +19,8 @@ export function layout(root = "/") {
     ready: role => join(root, "tmp/seat-run", "ready-" + role),
     copyFrom: join(root, "backup/from"),             // copy-data: a stopped pgdata (or backup) volume, mounted read-only
     copyTo: join(root, "backup/to"),                 // copy-data: a new volume; the image's 999-owned 0700 mount point seeds it
+    accountConfig: join(root, "state/account.json"),  // the bound Account office and its workspace room (account bind)
+    scene: join(root, "run/ai-office-scene/scene.svg"), // optional read-only mount: the pre-rendered office scene
   });
 }
 
@@ -27,6 +29,8 @@ export const DB_USER = "seat_test";
 export const DB_HOST = Object.freeze({ host: "postgres", port: 5432 });
 export const LINK_HOST = "core.link";       // the Host the gateway sends over the socket; no network has this name
 export const GATEWAY = Object.freeze({ alias: "mcp-edge", port: 8080 });
+// The opt-in Account service listens on the container's own 127.0.0.1 here; no port is published.
+export const ACCOUNT_PORT = 8090;
 
 // Values for this Test runtime, not approved production limits.
 export const TASK_LIMITS = Object.freeze({ maxIdLength: 64, maxTextLength: 400, maxListItems: 8, maxRequestLength: 6000,

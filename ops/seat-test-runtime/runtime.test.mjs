@@ -115,6 +115,18 @@ test("the host operator maps each command to one fixed docker argv and nothing e
   assert.deepEqual([...issue], [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", "seat", "issue", "grok", "24"]]);
   assert.equal(issue.out, "/home/o/grok");
   assert.equal(composeArgs(["restart"], { composeFile: file }).length, 2);
+  const operatorRun = [...base, "--profile", "operator", "run", "--rm", "-T", "operator"];
+  assert.deepEqual(composeArgs(["account", "migrate"], { composeFile: file }), [[...operatorRun, "account", "migrate"]]);
+  assert.deepEqual(composeArgs(["account", "bind", "--account-office", "office-acct-a", "--account-room", "room-acct-a"], { composeFile: file }),
+    [[...operatorRun, "account", "bind", "--account-office", "office-acct-a", "--account-room", "room-acct-a"]]);
+  // The plain compose file keeps the Account service disabled; this tool never applies the enable override.
+  assert.deepEqual(composeArgs(["account", "start"], { composeFile: file }), [[...base, "--profile", "account", "up", "-d", "--wait", "account"]]);
+  assert.deepEqual(composeArgs(["account", "stop"], { composeFile: file }), [[...base, "--profile", "account", "stop", "account"]]);
+  for (const bad of [["account"], ["account", "enable"], ["account", "bind", "--account-office", "office-acct-a"],
+    ["account", "bind", "--account-office", "-x", "--account-room", "room-acct-a"], ["account", "start", "-f"], ["account", "session"]]) {
+    assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
+  }
+  assert.equal(JSON.stringify(composeArgs(["account", "start"], { composeFile: file })).includes("account-enabled"), false);
   for (const bad of [[], ["down"], ["down", "-v"], ["start", "-v"], ["seat", "issue", "dot", "25", "--out", "/o"], ["seat", "issue", "eve", "1", "--out", "/o"],
     ["seat", "issue", "dot", "2"], ["seat", "issue", "dot", "2", "--out", "relative"],
     ["kill", "maybe"], ["init", "--office", "x"], ["--project", "Bad Name", "start"], ["--project"], ["exec", "core", "sh"]]) {
@@ -128,7 +140,7 @@ test("the host operator maps each command to one fixed docker argv and nothing e
 });
 
 test("compose: no host ports, internal networks, gateway off by default, explicit starts only", () => {
-  assert.deepEqual(Object.keys(services).sort(), ["core", "mcp-gateway", "operator", "postgres", "probe"]);
+  assert.deepEqual(Object.keys(services).sort(), ["account", "core", "mcp-gateway", "operator", "postgres", "probe"]);
   for (const [name, service] of Object.entries(services)) {
     for (const key of ["ports", "expose", "network_mode", "privileged", "devices", "extra_hosts", "env_file", "secrets", "pid", "ipc"]) {
       assert.equal(service[key], undefined, `${name}.${key}`);
@@ -142,9 +154,11 @@ test("compose: no host ports, internal networks, gateway off by default, explici
     assert.equal(service.restart, "no", name);
     assert.ok(Array.isArray(service.profiles) && service.profiles.length === 1, name);
     const env = service.environment ?? {};
-    assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED"] : [], name);
+    assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED"]
+      : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED"] : [], name);
   }
   assert.equal(services["mcp-gateway"].environment.AI_OFFICE_GATEWAY_ENABLED, "false");
+  assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_ENABLED, "false");
   for (const network of Object.values(compose.networks)) assert.equal(network.internal, true);
   const nets = name => Array.isArray(services[name].networks) ? services[name].networks : Object.keys(services[name].networks);
   assert.deepEqual(nets("postgres"), ["db"]);
@@ -152,11 +166,15 @@ test("compose: no host ports, internal networks, gateway off by default, explici
   assert.deepEqual(nets("mcp-gateway"), ["edge"]);
   assert.deepEqual(nets("operator"), ["db"]);
   assert.deepEqual(nets("probe"), ["edge"]);
+  assert.deepEqual(nets("account"), ["db"]);
+  assert.deepEqual(services.account.profiles, ["account"]);
   assert.deepEqual(services.operator.profiles, ["operator"]);
   assert.deepEqual(services.probe.profiles, ["probe"]);
   for (const name of ["operator", "probe"]) assert.deepEqual(services[name].logging, { driver: "none" }, name);
   const override = JSON.parse(readFileSync(join(here, "compose.gateway-enabled.json"), "utf8"));
   assert.deepEqual(override, { services: { "mcp-gateway": { environment: { AI_OFFICE_GATEWAY_ENABLED: "true" } } } });
+  const accountOverride = JSON.parse(readFileSync(join(here, "compose.account-enabled.json"), "utf8"));
+  assert.deepEqual(accountOverride, { services: { account: { environment: { AI_OFFICE_ACCOUNT_ENABLED: "true" } } } });
 });
 
 test("compose: each secret boundary is its own volume, mounted read-only where only read", () => {
@@ -171,6 +189,7 @@ test("compose: each secret boundary is its own volume, mounted read-only where o
   assert.deepEqual(mounts("operator"), { pgdata: "/var/lib/postgresql/data:rw", checkpoint: "/state:rw",
     "db-secret": "/secrets/db:rw", "link-secret": "/secrets/link:rw", control: "/control:rw" });
   assert.deepEqual(mounts("probe"), {});
+  assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-secret": "/secrets/db:ro" });
   for (const name of ["pgdata", "checkpoint", "db-secret", "link-secret", "control"]) {
     assert.equal(compose.volumes[name].driver_opts, undefined, name);
   }
@@ -365,4 +384,42 @@ test("seat issue writes a (fake) bearer once to a new owner-only file and never 
     assert.equal(printed.text().includes("aot_"), false);
   }
   assert.deepEqual(readdirSync(dir), ["dot.bearer"]);
+});
+
+test("account service: off unless enabled and bound, scene mount read safely, config written once", async () => {
+  const { accountText, readAccountConfig, readScene, startAccount } = await import("./account.mjs");
+  const root = scratch();
+  const paths = layout(root);
+  const room = checkRoom({ officeId: "office-test-a", roomId: "room-test-a" });
+  const NoPool = class { constructor() { throw new Error("no database may be opened"); } };
+  for (const env of [{}, { AI_OFFICE_ACCOUNT_ENABLED: "false" }, { AI_OFFICE_ACCOUNT_ENABLED: "TRUE" }, { AI_OFFICE_ACCOUNT_ENABLED: "1" }]) {
+    assert.equal(await code(startAccount({ paths, room, Pool: NoPool, env })), "E_ACCOUNT_DISABLED", JSON.stringify(env));
+  }
+  assert.equal(await code(startAccount({ paths, room, Pool: NoPool, env: { AI_OFFICE_ACCOUNT_ENABLED: "true" } })), "E_NOT_BOUND");
+  await ownerDirectory(paths.state);
+  await writeOwnerFile(paths.accountConfig, accountText({ accountOfficeId: "office-acct-a", accountRoomId: "room-acct-a" }));
+  assert.deepEqual(readAccountConfig(paths.accountConfig), { accountOfficeId: "office-acct-a", accountRoomId: "room-acct-a" });
+  for (const bad of [{ accountOfficeId: "office-test-a", accountRoomId: "room-acct-a" }, { accountOfficeId: "office-syn-a", accountRoomId: "room-a" },
+    { accountOfficeId: "", accountRoomId: "room-a" }]) {
+    assert.throws(() => accountText(bad), { code: "E_ACCOUNT_INVALID" });
+  }
+  const loose = join(root, "loose.json");
+  writeFileSync(loose, accountText({ accountOfficeId: "office-acct-a", accountRoomId: "room-acct-a" }), { mode: 0o644 });
+  assert.throws(() => readAccountConfig(loose), { code: "E_CONFIG_UNSAFE" });
+  // The optional scene: absent means no Office page; a link, a shared-writable or an oversized file is refused.
+  assert.equal(readScene(paths.scene), undefined);
+  mkdirSync(dirname(paths.scene), { recursive: true });
+  writeFileSync(join(root, "real.svg"), "<svg></svg>");
+  symlinkSync(join(root, "real.svg"), paths.scene);
+  assert.throws(() => readScene(paths.scene), { code: "E_SCENE_UNSAFE" });
+  const shared = join(root, "shared.svg");
+  writeFileSync(shared, "<svg></svg>");
+  chmodSync(shared, 0o666);
+  assert.throws(() => readScene(shared), { code: "E_SCENE_UNSAFE" });
+  const big = join(root, "big.svg");
+  writeFileSync(big, Buffer.alloc(2 * 1024 * 1024 + 1, 32));
+  chmodSync(big, 0o644);
+  assert.throws(() => readScene(big), { code: "E_SCENE_UNSAFE" });
+  chmodSync(join(root, "real.svg"), 0o644);
+  assert.equal(readScene(join(root, "real.svg")), "<svg></svg>");
 });

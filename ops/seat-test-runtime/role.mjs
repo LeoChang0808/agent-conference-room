@@ -1,10 +1,10 @@
 // Entry point of the operational Test runtime image. One role per container:
-// postgres, core, gateway, the one-off operator, the test-only probe, and
+// postgres, core, gateway, the opt-in account service, the one-off operator, the test-only probe, and
 // "ready <role>" for health checks, and "copy-data" for backups. Nothing starts with no argument.
 import { readyAt } from "./files.mjs";
 import { layout } from "./layout.mjs";
 
-const ROLES = ["postgres", "core", "gateway"];
+const ROLES = ["postgres", "core", "gateway", "account"];
 const paths = layout("/");
 const say = line => process.stdout.write(line + "\n");
 const [role, ...rest] = process.argv.slice(2);
@@ -38,7 +38,7 @@ async function main() {
     }
   }
   if (!ROLES.includes(role) || rest.length) {
-    process.stderr.write("usage: postgres | core | gateway | operator <command> | probe <off|refused|flow|reads> [task] | ready <role> | copy-data\n");
+    process.stderr.write("usage: postgres | core | gateway | account | operator <command> | probe <off|refused|flow|reads> [task] | ready <role> | copy-data\n");
     return 2;
   }
   const controller = new AbortController();
@@ -48,6 +48,7 @@ async function main() {
     if (role === "postgres") await roles.runPostgres({ signal: controller.signal, say, paths });
     if (role === "core") await roles.runCore({ signal: controller.signal, say, paths });
     if (role === "gateway") await roles.runGateway({ signal: controller.signal, say, paths });
+    if (role === "account") await (await import("./account.mjs")).runAccount({ signal: controller.signal, say, paths });
     say(`seat_runtime_${role}_stopped`);
     return 0;
   } catch (error) {

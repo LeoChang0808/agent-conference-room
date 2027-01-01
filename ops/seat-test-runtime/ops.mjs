@@ -7,6 +7,12 @@
 //   node ops/seat-test-runtime/ops.mjs [--project <name>] <command>
 //     build | init --office office-test-<n> --room room-test-<n> | start | stop | restart | status
 //     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
+//     account migrate | account bind --account-office <id> --account-room <id> | account start | account stop
+//
+// The Account service (account.mjs) is its own profile. `account start` uses the
+// plain compose file, where AI_OFFICE_ACCOUNT_ENABLED is "false", so the service
+// refuses to run (E_ACCOUNT_DISABLED) until a person approves and applies
+// compose.account-enabled.json themselves; this tool never does.
 //
 // `seat issue` never prints the bearer: the operator container runs with Docker
 // logging off, its output is read here in memory, and the bearer is written once
@@ -21,6 +27,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_PROJECT = "ai-office-seat-test";
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SERVICES = ["postgres", "core", "mcp-gateway"];
+const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** The docker argv for one command, or null for anything else. Pure, so it is tested without Docker. */
 export function composeArgs(argv, { composeFile = join(here, "compose.json") } = {}) {
@@ -51,6 +58,13 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json") } =
       if (rest[0] === "revoke" && rest.length === 2 && ["dot", "claude", "grok"].includes(rest[1])) return operator(["seat", ...rest]);
       return null;
     case "reconcile": case "reset-all": return rest.length ? null : operator([command]);
+    case "account":
+      if (rest.length === 1 && rest[0] === "migrate") return operator(["account", "migrate"]);
+      if (rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
+        ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4])) return operator(["account", ...rest]);
+      if (rest.length === 1 && rest[0] === "start") return [[...base, "--profile", "account", "up", "-d", "--wait", "account"]];
+      if (rest.length === 1 && rest[0] === "stop") return [[...base, "--profile", "account", "stop", "account"]];
+      return null;
     default: return null;
   }
 }
@@ -128,7 +142,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!steps) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
       "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
-      "reconcile | reset-all\n");
+      "reconcile | reset-all | account migrate | account bind --account-office <id> --account-room <id> | account start | account stop\n");
     process.exitCode = 2;
   } else {
     process.exitCode = runSteps(steps);

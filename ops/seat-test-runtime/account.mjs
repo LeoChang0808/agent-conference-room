@@ -1,0 +1,169 @@
+// The opt-in local Account service of the operational Test runtime: the
+// real-seat Test owner board (cloudflare-room/ACCOUNT-TEST-SEAT-BOARD.md) on the
+// same PostgreSQL database as the room. Off by default in three ways: it is in
+// its own compose profile, it refuses to start unless AI_OFFICE_ACCOUNT_ENABLED
+// is exactly "true" (compose sets "false"), and it refuses unless the operator
+// bound this runtime's room to an Account office. It has no sign-in route of any
+// kind, publishes no port and listens on the container's own 127.0.0.1 only.
+//
+// Operator steps (operator.mjs), each explicit:
+//   account migrate   the Account read schema, if absent, and the binding table
+//   account bind --account-office <id> --account-room <id>
+//                     binds an existing Account office to this runtime's room and
+//                     records the pair in the owner-only account config. It
+//                     creates no account, membership, session or grant.
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { createPgAccountLogoutStore } from "../../cloudflare-room/src/office-account-logout-pg.mjs";
+import { createAccountLogout } from "../../cloudflare-room/src/office-account-logout.mjs";
+import { createPgAccountReadSource } from "../../cloudflare-room/src/office-account-read-pg.mjs";
+import { createAccountReadRepository, scopeId } from "../../cloudflare-room/src/office-account-read.mjs";
+import { createPgAccountRefreshStore } from "../../cloudflare-room/src/office-account-refresh-pg.mjs";
+import { createAccountSessionRefresh } from "../../cloudflare-room/src/office-account-refresh.mjs";
+import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-account-test-seat-board.mjs";
+import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
+import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
+import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
+import { ACCOUNT_PORT, DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
+
+const coded = code => Object.assign(new Error(code), { code });
+const SCHEMA = "ai-office.seat-test-account.v1";
+const SCENE_LIMIT = 2 * 1024 * 1024;
+
+function checkAccount({ accountOfficeId, accountRoomId }) {
+  if (scopeId(accountOfficeId) === null || scopeId(accountRoomId) === null || /^(?:office|room)-(?:test|syn)-/.test(accountOfficeId)) {
+    throw coded("E_ACCOUNT_INVALID");
+  }
+  return { accountOfficeId, accountRoomId };
+}
+export const accountText = account => JSON.stringify({ schema: SCHEMA, ...checkAccount(account) });
+
+/** The account config the operator wrote at bind time, or E_NOT_BOUND. */
+export function readAccountConfig(path) {
+  let value;
+  try {
+    value = JSON.parse(readOwnerFile(path));
+  } catch (error) {
+    throw coded(error.code === "E_SECRET_MISSING" ? "E_NOT_BOUND" : "E_CONFIG_UNSAFE");
+  }
+  const keys = ["schema", "accountOfficeId", "accountRoomId"];
+  if (value === null || typeof value !== "object" || Object.keys(value).length !== keys.length ||
+      !keys.every(key => Object.hasOwn(value, key)) || value.schema !== SCHEMA) throw coded("E_CONFIG_UNSAFE");
+  return checkAccount(value);
+}
+
+/**
+ * The optional pre-rendered office scene, a read-only mount at a fixed path: a
+ * regular file, opened without following a link, not writable by others, at
+ * most 2 MiB. Absent: no Office page (the image has no scene generator).
+ */
+export function readScene(path) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw coded("E_SCENE_UNSAFE");
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size < 1 || info.size > SCENE_LIMIT || (info.mode & 0o022) !== 0) throw coded("E_SCENE_UNSAFE");
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function within(pool, work) {
+  const client = await pool.connect();
+  let broken = false;
+  try {
+    return await work(client);
+  } catch (error) {
+    broken = true;
+    throw error;
+  } finally {
+    client.release(broken);
+  }
+}
+
+/** The Account read schema when absent (one transaction), then the binding table. */
+export async function migrateAccount({ pool }) {
+  const account = await within(pool, async client => {
+    await client.query("BEGIN");
+    try {
+      await client.query("SET LOCAL lock_timeout = '5s'");
+      await client.query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ai-office:account-schema'))");
+      const { rows: [row] } = await client.query(
+        "SELECT (pg_catalog.to_regclass('account_synthetic.account_offices') IS NOT NULL)::text AS present");
+      if (row.present === "true") { await client.query("ROLLBACK"); return "present"; }
+      const schema = readFileSync(new URL("../../cloudflare-room/schema/office-account-read-postgres.sql", import.meta.url), "utf8");
+      for (const sql of schema.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) await client.query(sql);
+      await client.query("COMMIT");
+      return "created";
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    }
+  });
+  const board = await migrateTestSeatBoard({ pool });
+  return { account, board: board.status };
+}
+
+/** Binds the Account office to this runtime's room, then records the pair (written once). */
+export async function bindAccount({ pool, room, account, paths }) {
+  const pair = checkAccount(account);
+  let recorded;
+  try {
+    recorded = readAccountConfig(paths.accountConfig);
+  } catch (error) {
+    if (error.code !== "E_NOT_BOUND") throw error;
+  }
+  if (recorded && (recorded.accountOfficeId !== pair.accountOfficeId || recorded.accountRoomId !== pair.accountRoomId)) {
+    throw coded("E_ACCOUNT_CONFIGURED");
+  }
+  const result = await bindTestSeatRoom({ pool, environment: "test", accountOfficeId: pair.accountOfficeId,
+    officeId: room.officeId, roomId: room.roomId });
+  if (!recorded) await writeOwnerFile(paths.accountConfig, accountText(pair));
+  return result;
+}
+
+/** Starts the Account server, or refuses: disabled, not bound, binding or room gone. */
+export async function startAccount({ paths, room, Pool, db = DB_HOST, env = process.env, now = Date.now, listenPort = ACCOUNT_PORT }) {
+  if (env.AI_OFFICE_ACCOUNT_ENABLED !== "true") throw coded("E_ACCOUNT_DISABLED");
+  const account = readAccountConfig(paths.accountConfig);
+  const sceneSvg = readScene(paths.scene);
+  Pool ??= (await import("pg")).default.Pool;
+  const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 4 });
+  pool.on?.("error", () => {});
+  try {
+    const scope = { environment: "test", accountOfficeId: account.accountOfficeId, officeId: room.officeId, roomId: room.roomId };
+    if ((await checkTestSeatBinding({ pool, ...scope })).bound !== true) throw coded("E_NOT_BOUND");
+    const common = { environment: "test", now, enabled: true };
+    const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: sceneSvg !== undefined, sceneSvg,
+      scope: { officeId: account.accountOfficeId, roomId: account.accountRoomId }, listenPort,
+      testSeatBoard: createPgTestSeatBoardReader({ pool, ...scope, now, enabled: true }),
+      reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
+      refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
+      logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }) });
+    const origin = await server.start();
+    return { origin, officePage: sceneSvg !== undefined, close: async () => { await server.close(); await pool.end(); } };
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
+}
+
+const untilAborted = signal => new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true }));
+
+export async function runAccount({ signal, say, paths, env = process.env }) {
+  const room = await readConfig(paths.config);
+  await ownerDirectory(paths.run);
+  const account = await startAccount({ paths, room, env });
+  try {
+    await markReady(paths.run, paths.ready("account"));
+    say(account.officePage ? "seat_runtime_account_ready" : "seat_runtime_account_ready_no_office_page");
+    await untilAborted(signal);
+  } finally {
+    await account.close();
+  }
+}
