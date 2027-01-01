@@ -16,7 +16,8 @@ import { createPgAccountReadSource } from "../src/office-account-read-pg.mjs";
 import { createAccountReadRepository } from "../src/office-account-read.mjs";
 import { createPgAccountRefreshStore } from "../src/office-account-refresh-pg.mjs";
 import { createAccountSessionRefresh } from "../src/office-account-refresh.mjs";
-import { bootstrapOwner, consumeOwnerClaim, issueOwnerClaim, migrateOwnerBootstrap, revokeOwnerSessions }
+import { bootstrapOwner, checkConsumeFunction, consumeFunctionState, consumeOwnerClaim, issueOwnerClaim, migrateOwnerBootstrap,
+  revokeOwnerSessions }
   from "../src/office-account-owner-bootstrap.mjs";
 import { runOwnerCommand } from "../src/office-account-owner-cli.mjs";
 import { createPgTestSeatBoardReader } from "../src/office-account-test-seat-board.mjs";
@@ -87,22 +88,42 @@ test("owner-only local bootstrap on a real PostgreSQL", async t => {
 
   await t.test("the migration needs the Account tables and checks the exact table and function", async () => {
     const bare = await database("bare", ["office-room-storage-postgres.sql"]);
+    assert.deepEqual(await checkConsumeFunction({ pool: bare }), { state: "absent" }, "No claims table");
     await assert.rejects(migrateOwnerBootstrap({ pool: bare }), { code: "E_PREREQUISITE" });
     const odd = await database("odd", BOTH);
     await query(odd, `CREATE TABLE account_synthetic.account_session_claims (environment text, claim_hash text PRIMARY KEY)`);
     await assert.rejects(migrateOwnerBootstrap({ pool: odd }), { code: "E_UNEXPECTED_SHAPE" });
     // A table made before the function gets the function.
     const older = await database("older", [...BOTH, "office-account-owner-bootstrap-postgres.sql"]);
+    assert.deepEqual(await checkConsumeFunction({ pool: older }), { state: "absent" }, "Table, no function");
     assert.deepEqual(await migrateOwnerBootstrap({ pool: older }), { status: "upgraded" });
+    assert.deepEqual(await checkConsumeFunction({ pool: older }), { state: "current" });
     assert.deepEqual(await migrateOwnerBootstrap({ pool: older }), { status: "present" });
-    // A changed function, or EXECUTE for PUBLIC, is refused rather than repaired.
+    // A changed function, or EXECUTE for PUBLIC, is refused rather than repaired, and the
+    // check-only helper reports it as unexpected without changing anything.
+    const dummy = `CREATE FUNCTION account_synthetic.consume_owner_claim(p_environment text, p_office_id text, p_claim_hash text,
+      p_token_hash text, p_csrf_hash text) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+      AS $f$ BEGIN RETURN 1; END $f$`;
     for (const [name, change] of [["invoker", `ALTER FUNCTION ${FN} SECURITY INVOKER`],
       ["public_execute", `GRANT EXECUTE ON FUNCTION ${FN} TO PUBLIC`],
       ["search_path", `ALTER FUNCTION ${FN} SET search_path = public`],
+      ["search_path_extra", `ALTER FUNCTION ${FN} SET search_path = pg_catalog, pg_temp, public`],
+      ["owner", `ALTER FUNCTION ${FN} OWNER TO other_owner`],
+      ["stable", `ALTER FUNCTION ${FN} STABLE`],
+      ["body", [`DROP FUNCTION ${FN}`, dummy, `REVOKE ALL ON FUNCTION ${FN} FROM PUBLIC`]],
       ["overload", `CREATE FUNCTION account_synthetic.consume_owner_claim(text) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint'`]]) {
       const db = await database(name, BOTH);
+      if (name === "owner") await query(db, "CREATE ROLE other_owner NOLOGIN").catch(() => {});
       assert.deepEqual(await migrateOwnerBootstrap({ pool: db }), { status: "created" });
-      await query(db, change);
+      assert.deepEqual(await checkConsumeFunction({ pool: db }), { state: "current" }, name);
+      for (const statement of [].concat(change)) await query(db, statement);
+      const catalog = async () => (await query(db, `SELECT pg_catalog.string_agg(p.oid::text || p.prosrc || coalesce(pg_catalog.array_to_string(p.proacl, ','), ''), '|')
+        AS v FROM pg_catalog.pg_proc p WHERE p.proname = 'consume_owner_claim'`)).rows[0].v;
+      const before = await catalog();
+      assert.deepEqual(await checkConsumeFunction({ pool: db }), { state: "unexpected" }, name);
+      const client = await db.connect();
+      try { assert.equal(await consumeFunctionState(client), "unexpected", name); } finally { client.release(); }
+      assert.equal(await catalog(), before, "The check changed nothing");
       await assert.rejects(migrateOwnerBootstrap({ pool: db }), { code: "E_UNEXPECTED_SHAPE" }, name);
     }
   });

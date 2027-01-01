@@ -165,6 +165,40 @@ async function functionShape(client) {
     row.args === "p_environment text, p_office_id text, p_claim_hash text, p_token_hash text, p_csrf_hash text" &&
     row.same_owner === "true" && row.public_execute === "false" ? "current" : "unexpected";
 }
+/**
+ * Check only, no side effects: the state of account_synthetic.consume_owner_claim on the
+ * caller's client, against the reviewed shape (exact signature and body, SECURITY DEFINER,
+ * search_path exactly "pg_catalog, pg_temp", owned by the claims table's owner, returning
+ * bigint, plpgsql, no PUBLIC EXECUTE, no other function of that name in the schema).
+ * Returns "current", "absent" (no such function, or no claims table) or "unexpected".
+ * It only reads the catalog; it takes no lock and runs no statement that changes anything.
+ */
+export async function consumeFunctionState(client) {
+  if (typeof client?.query !== "function") throw new TypeError("A PostgreSQL client is required");
+  const { rows: [found] } = await client.query(`SELECT (pg_catalog.to_regclass('${TABLE}') IS NOT NULL)::text AS claims`);
+  if (found?.claims !== "true") return "absent";
+  return functionShape(client);
+}
+
+/** The same check in its own READ ONLY transaction on a pool connection. Returns { state }. */
+export async function checkConsumeFunction({ pool } = {}) {
+  validPool(pool);
+  const client = await pool.connect();
+  let broken = false;
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+    await client.query("SET LOCAL statement_timeout = '5s'");
+    const state = await consumeFunctionState(client);
+    await client.query("ROLLBACK");
+    return { state };
+  } catch (error) {
+    broken = true;
+    throw error;
+  } finally {
+    client.release(broken);
+  }
+}
+
 async function ensureFunction(client) {
   const state = await functionShape(client);
   if (state === "unexpected") fail("E_UNEXPECTED_SHAPE");
