@@ -48,6 +48,8 @@ const OBSERVED_RULES={
 };
 export const OBSERVED_HANDOFF_TYPES=Object.freeze(Object.keys(OBSERVED_RULES));
 const RECEIPT_ID=/^rcpt-[A-Za-z0-9][A-Za-z0-9._-]*$/,SHA256=/^[0-9a-f]{64}$/;
+// handoff.accepted uses "acc-" + receiptId as its event ID, so a receipt leaves room for it.
+const ACCEPTANCE_PREFIX="acc-";
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
 function plain(value,depth=0){
@@ -153,7 +155,7 @@ function payloadValidators(limits){
   "next_step.set":shape({action:text,owner:oneOf("operator",...AGENTS),trigger:text},label),
   "event.corrected":shape({corrects:shape({attempt:value=>need(integer(value,1)),eventId:id}),text},label),
   // The provenance literals are fixed: an observation is never an authenticated seat.
-  "handoff.observed":shape({schema:oneOf("ai-office.observed-handoff.v1"),receiptId:value=>{id(value);need(RECEIPT_ID.test(value))},
+  "handoff.observed":shape({schema:oneOf("ai-office.observed-handoff.v1"),receiptId:value=>{id(value);need(RECEIPT_ID.test(value)&&value.length<=limits.maxIdLength-ACCEPTANCE_PREFIX.length)},
    provenance:shape({method:oneOf("operator_observed"),channel:oneOf("agent_app"),authenticated:oneOf(false),observer:oneOf("operator","dot")}),
    reportedBy:oneOf(...LEADS),role:oneOf("delivery","review"),reportedStatus:oneOf("completed","pass","fail","blocked"),
    reportedAt:text,artifact:shape({sha256,description:text}),summary:text,limitations:list(text)}),
@@ -283,7 +285,7 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   }
   if(type==="handoff.accepted"){
    // One decision per observation, in the observation's own attempt.
-   need(request.eventId==="acc-"+payload.observation.eventId,"E_RECEIPT_MISMATCH",409);
+   need(request.eventId===ACCEPTANCE_PREFIX+payload.observation.eventId,"E_RECEIPT_MISMATCH",409);
    need(payload.observation.attempt===request.attempt,"E_RECEIPT_SCOPE",409);
    const observed=await relatedEvent(tx,request.taskId,payload.observation);
    need(observed.type==="handoff.observed"&&observed.payload.artifact.sha256===payload.artifactSha256,"E_RECEIPT_MISMATCH",409);

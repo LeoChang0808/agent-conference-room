@@ -171,6 +171,48 @@ export function observedHandoffCases(driver) {
       assert.deepEqual([second.task.attempt, second.task.state], [2, "needs_work"]);
     },
 
+    async "a receipt ID leaves room for its acceptance ID: exact length limits"() {
+      const { room, who } = await driver.open({ observedHandoffs: true });
+      const imports = createObservedHandoffImport({ room });
+      await room.write(who.dot, created("t"));
+      const idOf = length => "rcpt-" + "a".repeat(length - "rcpt-".length);
+      const longest = idOf(LIMITS.maxIdLength - "acc-".length);
+      assert.equal(longest.length, 60);
+      for (const length of [LIMITS.maxIdLength - 3, LIMITS.maxIdLength]) {
+        await refused(driver, imports.record(who.dot, delivery({ receiptId: idOf(length) })), "E_INVALID_REQUEST", 400);
+      }
+      // One past the event ID limit is refused by the same check.
+      await refused(driver, imports.record(who.dot, delivery({ receiptId: idOf(LIMITS.maxIdLength + 1) })), "E_INVALID_REQUEST", 400);
+      const recorded = await imports.record(who.dot, delivery({ receiptId: longest }));
+      assert.equal(recorded.receipt.receiptId, longest);
+      const accepted = await imports.accept(who.dot, acceptance({ receiptId: longest }));
+      assert.equal(accepted.event.eventId, "acc-" + longest);
+      assert.equal(accepted.event.eventId.length, LIMITS.maxIdLength);
+      assert.deepEqual([accepted.task.state, accepted.task.version], ["assigned", 3]);
+      assert.deepEqual(await imports.accept(who.dot, acceptance({ receiptId: longest })), accepted);
+    },
+
+    async "ordinary event IDs in the receipt namespace: only that ID is blocked, and a new receipt recovers"() {
+      const { room, who } = await driver.open({ observedHandoffs: true });
+      const imports = createObservedHandoffImport({ room });
+      await room.write(who.dot, created("t"));
+      const progress = (expectedVersion, eventId) => write("t", "progress.posted", expectedVersion, eventId,
+        { done: "a", current: "b", nextCheckpoint: "c" });
+      // An ordinary event already holds rcpt-squat: that receipt ID cannot be used in this task and attempt.
+      await room.write(who.claude, progress(1, "rcpt-squat"));
+      await refused(driver, imports.record(who.dot, delivery({ receiptId: "rcpt-squat" })), "E_IDEMPOTENCY_MISMATCH", 409);
+      await imports.record(who.dot, delivery());
+      // An ordinary event can take the acceptance ID first; that one observation then cannot be accepted.
+      await room.write(who.claude, progress(3, "acc-rcpt-duet-1"));
+      await refused(driver, imports.accept(who.dot, acceptance()), "E_IDEMPOTENCY_MISMATCH", 409);
+      // A stored receipt is never overwritten by an ordinary event with its ID.
+      await refused(driver, room.write(who.claude, progress(4, "rcpt-duet-1")), "E_IDEMPOTENCY_MISMATCH", 409);
+      // Recovery: record the same observed handoff under a new receipt ID and decide on that one.
+      await imports.record(who.dot, delivery({ receiptId: "rcpt-duet-1b" }));
+      const accepted = await imports.accept(who.dot, acceptance({ receiptId: "rcpt-duet-1b" }));
+      assert.deepEqual([accepted.event.eventId, accepted.task.state], ["acc-rcpt-duet-1b", "assigned"]);
+    },
+
     async "identical replays after a restart return the stored results"() {
       if (!driver.restart) return;
       const { room, who } = await driver.open({ observedHandoffs: true });
