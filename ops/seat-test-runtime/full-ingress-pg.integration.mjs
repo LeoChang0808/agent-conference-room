@@ -76,6 +76,7 @@ function gatewayFor(paths, options) {
   };
 }
 
+const DIRECT=process.env.ROOM_DIRECT_DOT==="true";
 const EDGE_GID = process.getgroups().find(gid => gid !== process.getgid() && gid !== 0);
 test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispatch/work, signed C7, owner status and restart",
   { skip: !EDGE_GID && "needs a supplementary group for the private edge link" }, async t => {
@@ -187,7 +188,7 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
   const key=newEdgeLinkKeyText(binding);
   await mkdir(ep.dir);await chown(ep.dir,process.getuid(),edgeGid);await chmod(ep.dir,0o2710);
   await mkdir(join(root,"secrets/edge-link"),{recursive:true,mode:0o700});await writeFile(ep.key,key,{mode:0o600});
-  const dirs={};for(const name of ["s","control","key","dotpair"]){dirs[name]=join(root,"edge",name);await mkdir(dirs[name],{recursive:true,mode:0o700});}
+  const dirs={};for(const name of ["s","control","key","dotpair","direct","claudepair"]){dirs[name]=join(root,"edge",name);await mkdir(dirs[name],{recursive:true,mode:0o700});}
   await chmod(join(root,"edge"),0o700);await writeFile(join(dirs.key,"key.json"),key,{mode:0o600});await writeFile(join(dirs.control,"run"),"");
   const ON = { AI_OFFICE_MEETING: "true", AI_OFFICE_TASK_TRIAGE: "true", AI_OFFICE_EVENTS_ENABLED:"true",AI_OFFICE_MEETING_DISPATCH:"true",
     AI_OFFICE_EDGE_LINK_ENABLED:"true",AI_OFFICE_EDGE_LINK_GID:String(edgeGid),AI_OFFICE_EDGE_LINK_TENANT:binding.tenant,
@@ -197,12 +198,17 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
     CONNECTOR_EDGE_SERVICE_KEY:join(dirs.key,"key.json"),CONNECTOR_EDGE_DOT_OAUTH:"true",CONNECTOR_EDGE_DOT_CLIENT_ID:"aioffice-dot-fictional",CONNECTOR_EDGE_DOT_REDIRECT_URI:"https://chatgpt.com/aioffice-fictional-test-callback",
     CONNECTOR_EDGE_DOT_PAIRING:join(dirs.dotpair,"pairing.json"),CONNECTOR_EDGE_TENANT:binding.tenant,CONNECTOR_EDGE_OFFICE_ID:binding.officeId,CONNECTOR_EDGE_ROOM_ID:binding.roomId,
     CONNECTOR_EDGE_TASK_TRIAGE:"true",CONNECTOR_EDGE_MEETING:"true",CONNECTOR_EDGE_MEETING_DISPATCH:"true"};
+  if(DIRECT){
+    for(const key of ["CONNECTOR_EDGE_DOT_OAUTH","CONNECTOR_EDGE_DOT_CLIENT_ID","CONNECTOR_EDGE_DOT_REDIRECT_URI","CONNECTOR_EDGE_DOT_PAIRING"])delete edgeEnv[key];
+    Object.assign(edgeEnv,{CONNECTOR_EDGE_DOT_DIRECT:"true",CONNECTOR_EDGE_DOT_DIRECT_SOCKET:join(dirs.direct,"dot.sock"),
+      CONNECTOR_EDGE_DUET_OAUTH:"true",CONNECTOR_EDGE_CLIENT_ID:"aioffice-claude-fictional",CONNECTOR_EDGE_PAIRING:join(dirs.claudepair,"pairing.json")});
+  }
   const startEdge=async()=>{edge=await startConnectorEdge(loadEdgeConfig(edgeEnv));};
-  const edgeOpen=async bearer=>{
+  const edgeOpen=async (bearer,socketPath=DIRECT&&bearer===bearers.dot?edgeEnv.CONNECTOR_EDGE_DOT_DIRECT_SOCKET:edgeEnv.CONNECTOR_EDGE_SOCKET)=>{
     let next=1;
     const send=(message,session)=>new Promise((resolve,reject)=>{
       const body=JSON.stringify(message);
-      const req=request({socketPath:edgeEnv.CONNECTOR_EDGE_SOCKET,method:"POST",path:"/mcp",headers:{host:edgeEnv.CONNECTOR_EDGE_PUBLIC_HOST,"x-forwarded-proto":"https",authorization:"Bearer "+bearer,"content-type":"application/json",accept:"application/json, text/event-stream","content-length":Buffer.byteLength(body),...(session?{"mcp-session-id":session.id,"mcp-protocol-version":session.version}:{})}},res=>{
+      const req=request({socketPath,method:"POST",path:"/mcp",headers:{host:edgeEnv.CONNECTOR_EDGE_PUBLIC_HOST,"x-forwarded-proto":"https",authorization:"Bearer "+bearer,"content-type":"application/json",accept:"application/json, text/event-stream","content-length":Buffer.byteLength(body),...(session?{"mcp-session-id":session.id,"mcp-protocol-version":session.version}:{})}},res=>{
         const chunks=[];res.on("data",x=>chunks.push(x));res.on("end",()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks).toString("utf8")}));
       });req.on("error",reject);req.end(body);
     });
@@ -237,6 +243,15 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
     await startEdge();
   });
 
+  if(DIRECT) await t.test("direct Dot local socket rejects external seats, relay socket rejects Dot, mismatched key room refuses both",async()=>{
+    const local=edgeEnv.CONNECTOR_EDGE_DOT_DIRECT_SOCKET,remote=edgeEnv.CONNECTOR_EDGE_SOCKET;
+    assert.equal((await stat(local)).mode&0o777,0o600);assert.equal((await stat(remote)).mode&0o777,0o600);
+    for(const seat of ["claude","grok"])await assert.rejects(edgeOpen(bearers[seat],local),{actual:401});
+    await assert.rejects(edgeOpen(bearers.dot,remote),{actual:401});
+    await edge.close();edge=null;
+    await assert.rejects(startConnectorEdge(loadEdgeConfig({...edgeEnv,CONNECTOR_EDGE_ROOM_ID:"room-test-other"})),{reason:"service_key_room"});
+    await startEdge();
+  });
   const open = edgeOpen;
   // One session per seat on this gateway (the gateway bounds sessions per credential).
   let dot, claude, grok;
@@ -341,6 +356,7 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
       const payload={jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:GATEWAY_PROTOCOL_VERSIONS.at(-1),capabilities:{},clientInfo:{name:"local-fictional-vpc",version:"1"}}};
       const accept={accept:"application/json, text/event-stream"};
       res=await send("/mcp",{method:"POST",payload,headers:accept});assert.equal(res.status,401);assert.match(res.headers.get("www-authenticate"),/resource_metadata/);
+      if(DIRECT){res=await send("/mcp",{method:"POST",payload,headers:{...accept,authorization:"Bearer "+bearers.dot}});assert.equal(res.status,401);}
       const auth={...accept,authorization:"Bearer "+bearers.grok};
       res=await send("/mcp",{method:"POST",payload,headers:auth});assert.equal(res.status,200);
       const session=res.headers.get("mcp-session-id"),version=(await res.json()).result.protocolVersion;

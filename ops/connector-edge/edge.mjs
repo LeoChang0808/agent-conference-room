@@ -1,5 +1,6 @@
 // The external Test connector edge as a runnable process, default off and
-// offline until an operator turns it on. It listens on one Unix socket only,
+// offline until an operator turns it on. It listens on one public-edge Unix socket, plus a separate
+// local-only Unix socket only in explicit direct Dot mode,
 // never on a TCP port, so the only peer that can reach it is a process running
 // as the same user with the socket volume mounted: the tunnel connector
 // (cloudflared, `service: unix:/run/connector-edge/edge.sock`). Nothing is
@@ -27,6 +28,8 @@
 //   CONNECTOR_EDGE_DUET_OAUTH  exactly "true" to add the Claude Duet pairing front; then also
 //   CONNECTOR_EDGE_CLIENT_ID   the pre-registered client ID, and
 //   CONNECTOR_EDGE_PAIRING     absolute pairing file path (owner 0600, owner-only directory)
+//   CONNECTOR_EDGE_DOT_DIRECT exactly "true" for local-only Dot on a separate Unix socket, mutually exclusive with Dot OAuth.
+//   CONNECTOR_EDGE_DOT_DIRECT_SOCKET absolute path in its own owner-only directory/volume, never mounted by relay.
 //   CONNECTOR_EDGE_DOT_OAUTH   exactly "true" to add the Dot (ChatGPT) client; then also
 //   CONNECTOR_EDGE_DOT_CLIENT_ID     its pre-registered client ID (not the Claude one)
 //   CONNECTOR_EDGE_DOT_REDIRECT_URI  the exact callback from that client's registration (https, on chatgpt.com or openai.com)
@@ -77,12 +80,12 @@ const CLIENT_ID = /^[A-Za-z0-9._-]{8,64}$/;
 const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTOR_EDGE_SOCKET", "CONNECTOR_EDGE_CONTROL",
   "CONNECTOR_EDGE_CORE_SOCKET", "CONNECTOR_EDGE_CORE_UID", "CONNECTOR_EDGE_CORE_GID", "CONNECTOR_EDGE_CORE_VOLUME",
   "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
-  "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
+  "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_DIRECT", "CONNECTOR_EDGE_DOT_DIRECT_SOCKET", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
   "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE", "CONNECTOR_EDGE_MEETING",
   "CONNECTOR_EDGE_MEETING_DISPATCH"];
-const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
-  "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
+const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
+const ROOM_NAMES = ["CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
 const absolute = value => typeof value === "string" && isAbsolute(value) && resolve(value) === value && !value.includes("\0");
 const usage = reason => Object.assign(new TypeError("E_EDGE_CONFIG"), { code: "E_EDGE_CONFIG", reason });
@@ -113,13 +116,14 @@ export function loadEdgeConfig(env) {
   });
   if (ids[1] === 0) throw usage("core_gid");
   if (!/^ai-office-edge-link-[a-z0-9][a-z0-9-]{7,47}$/.test(env.CONNECTOR_EDGE_CORE_VOLUME ?? "")) throw usage("core_volume");
-  const { oauth, dot } = oauthSettings(env);
+  const { oauth, dot, direct } = oauthSettings(env);
+  const dotRoom = dot?.room ?? direct?.room;
   // N5: Dot's triage tools, only beside the Dot client (its key is bound to the Dot room); the gateway lists them to Dot only.
   if (env.CONNECTOR_EDGE_TASK_TRIAGE !== undefined && env.CONNECTOR_EDGE_TASK_TRIAGE !== "true") throw usage("task_triage");
-  if (env.CONNECTOR_EDGE_TASK_TRIAGE === "true" && !dot) throw usage("task_triage_dot");
+  if (env.CONNECTOR_EDGE_TASK_TRIAGE === "true" && !dotRoom) throw usage("task_triage_dot");
   // N7-A4: the meeting tools, likewise only beside the Dot client; the gateway lists open and decide to Dot only.
   if (env.CONNECTOR_EDGE_MEETING !== undefined && env.CONNECTOR_EDGE_MEETING !== "true") throw usage("meeting");
-  if (env.CONNECTOR_EDGE_MEETING === "true" && !dot) throw usage("meeting_dot");
+  if (env.CONNECTOR_EDGE_MEETING === "true" && !dotRoom) throw usage("meeting_dot");
   // N7-A4 part 2: Dot's dispatch tool, only beside the meeting and triage tools (as the gateway itself requires).
   if (env.CONNECTOR_EDGE_MEETING_DISPATCH !== undefined && (env.CONNECTOR_EDGE_MEETING_DISPATCH !== "true" ||
     env.CONNECTOR_EDGE_MEETING !== "true" || env.CONNECTOR_EDGE_TASK_TRIAGE !== "true")) throw usage("meeting_dispatch");
@@ -131,10 +135,11 @@ export function loadEdgeConfig(env) {
   }
   // Core's socket directory is core's alone: never inside or around one of this edge's own directories.
   const ownDirs = [...edgeDirs, ...[oauth, dot].filter(Boolean).flatMap(item => [item.pairingPath, item.codePath].filter(Boolean).map(dirname))];
+  if (direct && [...ownDirs, dirname(coreSocket)].some(dir => overlapDirs(dir, dirname(direct.socketPath)))) throw usage("direct_socket_shared");
   if (ownDirs.some(dir => overlapDirs(dir, dirname(coreSocket)))) throw usage("core_socket_shared");
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreSocket, coreUid: ids[0], coreGid: ids[1], serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
-    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true", meeting: env.CONNECTOR_EDGE_MEETING === "true",
+    oauth, dot, direct, dotRoom, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true", meeting: env.CONNECTOR_EDGE_MEETING === "true",
     meetingDispatch: env.CONNECTOR_EDGE_MEETING_DISPATCH === "true" });
 }
 
@@ -145,7 +150,7 @@ export function loadEdgeConfig(env) {
  * directory of its own (never Claude's), and the server's Test room. Nothing here registers a client.
  */
 export function oauthSettings(env) {
-  let oauth = null, dot = null;
+  let oauth = null, dot = null, direct = null;
   if (env.CONNECTOR_EDGE_DUET_OAUTH !== undefined) {
     if (env.CONNECTOR_EDGE_DUET_OAUTH !== "true") throw usage("duet_oauth");
     if (!CLIENT_ID.test(env.CONNECTOR_EDGE_CLIENT_ID ?? "") || !absolute(env.CONNECTOR_EDGE_PAIRING)) throw usage("duet_oauth");
@@ -155,13 +160,17 @@ export function oauthSettings(env) {
     env.CONNECTOR_EDGE_PAIRING_CODE !== undefined) {
     throw usage("duet_oauth");
   }
+  if (env.CONNECTOR_EDGE_DOT_DIRECT !== undefined) {
+    if (env.CONNECTOR_EDGE_DOT_DIRECT !== "true" || env.CONNECTOR_EDGE_DOT_OAUTH !== undefined ||
+      DOT_NAMES.some(name => env[name] !== undefined) || !absolute(env.CONNECTOR_EDGE_DOT_DIRECT_SOCKET) ||
+      Buffer.byteLength(env.CONNECTOR_EDGE_DOT_DIRECT_SOCKET) > 100) throw usage("dot_direct");
+    direct = Object.freeze({ socketPath: env.CONNECTOR_EDGE_DOT_DIRECT_SOCKET, room: testRoom(env) });
+  } else if (env.CONNECTOR_EDGE_DOT_DIRECT_SOCKET !== undefined) throw usage("dot_direct");
   if (env.CONNECTOR_EDGE_DOT_OAUTH !== undefined) {
     if (env.CONNECTOR_EDGE_DOT_OAUTH !== "true" || !CLIENT_ID.test(env.CONNECTOR_EDGE_DOT_CLIENT_ID ?? "") ||
       !absolute(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_oauth");
     if (!openAiCallback(env.CONNECTOR_EDGE_DOT_REDIRECT_URI)) throw usage("dot_redirect");
-    const room = { tenant: env.CONNECTOR_EDGE_TENANT, officeId: env.CONNECTOR_EDGE_OFFICE_ID, roomId: env.CONNECTOR_EDGE_ROOM_ID };
-    if (!/^tenant-[a-z0-9-]{1,48}$/.test(room.tenant ?? "") || !/^office-test-[a-z0-9-]{1,48}$/.test(room.officeId ?? "") ||
-      !/^room-test-[a-z0-9-]{1,48}$/.test(room.roomId ?? "")) throw usage("dot_room");
+    const room = testRoom(env);
     if (oauth) {
       if (oauth.clientId === env.CONNECTOR_EDGE_DOT_CLIENT_ID) throw usage("dot_client_shared");
       if (dirname(oauth.pairingPath) === dirname(env.CONNECTOR_EDGE_DOT_PAIRING)) throw usage("dot_pairing_shared");
@@ -173,10 +182,17 @@ export function oauthSettings(env) {
     if (oauth?.codePath && overlapDirs(dirname(oauth.codePath), dirname(env.CONNECTOR_EDGE_DOT_PAIRING))) throw usage("code_dir_shared");
     dot = Object.freeze({ clientId: env.CONNECTOR_EDGE_DOT_CLIENT_ID, redirectUri: env.CONNECTOR_EDGE_DOT_REDIRECT_URI,
       pairingPath: env.CONNECTOR_EDGE_DOT_PAIRING, codePath, room: Object.freeze(room) });
-  } else if (DOT_NAMES.some(name => env[name] !== undefined)) {
+  } else if (!direct && [...DOT_NAMES, ...ROOM_NAMES].some(name => env[name] !== undefined)) {
     throw usage("dot_oauth");
   }
-  return { oauth, dot };
+  return { oauth, dot, direct };
+}
+
+function testRoom(env) {
+  const room = { tenant: env.CONNECTOR_EDGE_TENANT, officeId: env.CONNECTOR_EDGE_OFFICE_ID, roomId: env.CONNECTOR_EDGE_ROOM_ID };
+  if (!/^tenant-[a-z0-9-]{1,48}$/.test(room.tenant ?? "") || !/^office-test-[a-z0-9-]{1,48}$/.test(room.officeId ?? "") ||
+      !/^room-test-[a-z0-9-]{1,48}$/.test(room.roomId ?? "")) throw usage("dot_room");
+  return Object.freeze(room);
 }
 
 /** The operator-only code file path: absolute, in a directory other than the pairing file's; absent is allowed here. */
@@ -292,6 +308,31 @@ export function sleep(ms, signal) {
   });
 }
 
+async function prepareSocket(socketPath, probe) {
+  const socketDir = dirname(socketPath);
+  await ownerOnlyDirectory(socketDir);
+  // A leftover socket of ours may be replaced; anything else at the path stops the start.
+  const existing = await fs.lstat(socketPath).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+  if (existing) {
+    if (!existing.isSocket() || (uid() !== null && existing.uid !== uid())) throw usage("socket_path_taken");
+    // Only a dead socket (ECONNREFUSED) or one that has vanished may be replaced; a live one means another edge is
+    // already serving, and any other error or no answer leaves the socket alone.
+    const state = await probe(socketPath);
+    if (state === "live") throw usage("socket_in_use");
+    if (state === "dead") await fs.unlink(socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
+    else if (state !== "gone") throw usage("socket_probe");
+  }
+}
+
+const rejectSeat=()=>Object.assign(new Error("unauthenticated"),{code:"E_UNAUTHENTICATED"});
+function restrictSeat(gate, allowed) {
+  return {...gate, inspect:async (bearer, options)=>{
+    const seen=await gate.inspect(bearer,options);
+    if(!allowed.includes(seen?.seat))throw rejectSeat();
+    return seen;
+  }};
+}
+
 /**
  * Builds the gateway and edge and listens on the Unix socket. `gate` may be
  * injected (tests); otherwise the signed core client is built from the config.
@@ -299,18 +340,19 @@ export function sleep(ms, signal) {
  */
 export async function startConnectorEdge(config, { gate, events: injectedEvents, now = Date.now, log = () => {}, probe = probeSocket } = {}) {
   if (config?.enabled !== true) throw usage("disabled");
-  const socketDir = dirname(config.socketPath);
-  await ownerOnlyDirectory(socketDir);
-  // A leftover socket of ours may be replaced; anything else at the path stops the start.
-  const existing = await fs.lstat(config.socketPath).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
-  if (existing) {
-    if (!existing.isSocket() || (uid() !== null && existing.uid !== uid())) throw usage("socket_path_taken");
-    // Only a dead socket (ECONNREFUSED) or one that has vanished may be replaced; a live one means another edge is
-    // already serving, and any other error or no answer leaves the socket alone.
-    const state = await probe(config.socketPath);
-    if (state === "live") throw usage("socket_in_use");
-    if (state === "dead") await fs.unlink(config.socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
-    else if (state !== "gone") throw usage("socket_probe");
+  await prepareSocket(config.socketPath, probe);
+  if (config.direct) {
+    const directDir=dirname(config.direct.socketPath);
+    await ownerOnlyDirectory(directDir, "direct_socket_dir");
+    const real=await fs.realpath(directDir), st=await fs.stat(directDir);
+    if(real!==directDir) throw usage("direct_socket_shared");
+    for(const dir of [dirname(config.socketPath),config.controlDir,dirname(config.serviceKeyPath),dirname(config.coreSocket),
+      ...[config.oauth].filter(Boolean).map(x=>dirname(x.pairingPath))]){
+      const other=await fs.realpath(dir).catch(()=>null);
+      const info=await fs.stat(dir).catch(()=>null);
+      if((other&&overlapDirs(real,other))||(info&&info.dev===st.dev&&info.ino===st.ino))throw usage("direct_socket_shared");
+    }
+    await prepareSocket(config.direct.socketPath, probe);
   }
   // Each pairing directory must exist, be ours and be owner-only before anything listens.
   for (const settings of [config.oauth, config.dot].filter(Boolean)) await ownerOnlyDirectory(dirname(settings.pairingPath), "pairing_dir");
@@ -323,45 +365,60 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
   let seatGate = gate, events = injectedEvents, meetingOps = {};
   if (!seatGate) {
     await checkCoreSocket(config);
-    const identity = await readServiceIdentity(config.serviceKeyPath, config.dot ? { ...config.dot.room } : undefined);
+    const identity = await readServiceIdentity(config.serviceKeyPath, config.dotRoom ? { ...config.dotRoom } : undefined);
     const transport = coreSocketTransport(config.coreSocket);
     seatGate = createCoreSeatGateClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity, limits: EDGE_CLIENT_LIMITS, now,
       random: size => randomBytes(size), transport });
     // Core's MCP Events go over the same link for the Dot seat only (core checks the seat itself as well).
-    if (config.dot) events = createCoreEventsClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity,
+    if (config.dot || config.direct) events = createCoreEventsClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity,
       limits: EDGE_EVENTS_CLIENT_LIMITS, now, random: size => randomBytes(size), transport });
     // N7-A4: the meeting operations over the same link socket and key, for the Dot room (core refuses any other room).
     if (config.meeting) {
       const client = createMeetingLinkClient({ enabled: true, baseUrl: "http://" + EDGE_LINK_HOST, identity, limits: EDGE_MEETING_CLIENT_LIMITS,
-        room: { environment: "test", officeId: config.dot.room.officeId, roomId: config.dot.room.roomId }, now,
+        room: { environment: "test", officeId: config.dotRoom.officeId, roomId: config.dotRoom.roomId }, now,
         random: size => randomBytes(size), transport });
       const inspect = seatGate.inspect;
       meetingOps = meetingGateOperations({ client, inspect: (bearer, options) => inspect(bearer, options) });
     }
   }
-  const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: { ...seatGate, ...meetingOps }, allowedHost: config.publicHost,
+  const completeGate={...seatGate,...meetingOps};
+  const gatewayFor=(gate, local=false) => createOfficeMcpGateway({ enabled: true, killSwitch, gate, allowedHost: config.publicHost,
     bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
-    ...(events ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true,
+    ...(events && (!config.direct || local) ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true,
     meetingDispatchTool: config.meetingDispatch === true });
+  const gateway=gatewayFor(config.direct?restrictSeat(completeGate,["claude","grok"]):completeGate);
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),
       inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS } : undefined,
-    room: config.dot ? { ...config.dot.room } : undefined,
+    room: config.dotRoom ? { ...config.dotRoom } : undefined,
     dotOauth: config.dot ? { enabled: true, clientId: config.dot.clientId, redirectUri: config.dot.redirectUri,
       pairings: createFilePairingStore(config.dot.pairingPath), inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS,
       room: { ...config.dot.room } } : undefined });
-  const server = createServer({ requestTimeout: 15000, headersTimeout: 5000, maxHeaderSize: 8192 },
-    createGatewayNodeListener(edge, EDGE_LISTENER_LIMITS));
-  const previous = process.umask(0o177); // the socket is created 0600
-  try {
-    await new Promise((done, fail) => server.once("error", fail).listen({ path: config.socketPath, exclusive: true }, done));
-  } finally {
-    process.umask(previous);
-  }
-  await fs.chmod(config.socketPath, 0o600);
-  return Object.freeze({ server, socketPath: config.socketPath,
-    close: () => new Promise(done => { server.close(() => done()); server.closeAllConnections?.(); }) });
+  const listen=async (edge, socketPath)=>{
+    const server=createServer({requestTimeout:15000,headersTimeout:5000,maxHeaderSize:8192},createGatewayNodeListener(edge,EDGE_LISTENER_LIMITS));
+    const previous=process.umask(0o177);
+    try{
+      await new Promise((done,fail)=>server.once("error",fail).listen({path:socketPath,exclusive:true},done));
+      await fs.chmod(socketPath,0o600);
+      return server;
+    }catch(error){if(server.listening)await new Promise(done=>server.close(done));throw error;}
+    finally{process.umask(previous);}
+  };
+  const closeServer=server=>new Promise(done=>{server.close(done);server.closeAllConnections?.();});
+  const server=await listen(edge,config.socketPath);
+  let directServer;
+  try{
+    if(config.direct){
+      const localEdge=createConnectorEdge({enabled:true,killSwitch,publicHost:config.publicHost,
+        gateway:gatewayFor(restrictSeat(completeGate,["dot"]),true),now,sleep,
+        log:entry=>log({layer:"direct-dot",...entry})});
+      directServer=await listen(localEdge,config.direct.socketPath);
+    }
+  }catch(error){await closeServer(server);throw error;}
+  return Object.freeze({server,socketPath:config.socketPath,...(directServer?{directSocketPath:config.direct.socketPath}:{}),
+    close:()=>Promise.all([closeServer(server),...(directServer?[closeServer(directServer)]:[])])});
+
 }
 
 export async function main(env = process.env, { out = text => process.stdout.write(text) } = {}) {
@@ -371,7 +428,7 @@ export async function main(env = process.env, { out = text => process.stdout.wri
     return null;
   }
   const running = await startConnectorEdge(config, { log: entry => { if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`); } });
-  out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"} dot=${config.dot ? "on" : "off"}\n`);
+  out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"} dot=${config.dot ? "on" : "off"}${config.direct ? " direct=on" : ""}\n`);
   const stop = () => running.close().then(() => { out("connector_edge_stopped\n"); process.exit(0); });
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
