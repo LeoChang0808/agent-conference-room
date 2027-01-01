@@ -309,8 +309,9 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       if (!session.initialized) return [rpcError(message, -32600, "Not initialized"), "not_initialized"];
       let answer;
       try {
-        // The route gets this request's inspection and a recheck of the same bearer; it decides everything else.
-        answer = await bounded(signal => events.handle({ seen, method, params: message.params, signal,
+        // The route gets this request's inspection, a recheck of the same bearer, and the bearer itself for a route
+        // that forwards to core (office-mcp-events-core-client.mjs), as tool calls do; it decides everything else.
+        answer = await bounded(signal => events.handle({ seen, method, params: message.params, signal, bearer,
           revalidate: () => bounded(inner => gate.inspect(bearer, { signal: inner })) }));
       } catch (error) {
         if (error?.code === "E_GATE_TIMEOUT") refuse(504, "events_timeout", { unknown: true });
