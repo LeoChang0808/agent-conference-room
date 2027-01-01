@@ -229,3 +229,21 @@ test("with the real P1 real-seat gate: authentic seats, revocation and expiry de
     await room.cleanup();
   }
 });
+
+test("a persisted decision and log cannot be forged or copied under a different request", async () => {
+  const w = world();
+  await w.threads.open("b-dot", { requestId: REQUEST, agenda: "Plan" });
+  await discuss(w);
+  await w.threads.decide("b-dot", DECISION);
+  const stored = w.data().get("meeting-thread:" + REQUEST);
+  for (const damage of [t => { t.requestId = OTHER; }, t => { t.decision.decidedBy = "grok"; },
+    t => { t.decision.workstreams[0].verifier = t.decision.workstreams[0].owner; },
+    t => { t.decision.unresolved.pop(); }, t => { t.log[1].seat = "dot"; },
+    t => { t.log[2].phase = "decided"; }, t => { t.version += 1; },
+    t => { t.contributions.proposal.claude.content.evidence = "Bearer " + "a".repeat(24); },
+    t => { t.contributions.review.dot.content.reviews[0].of = "dot"; }]) {
+    const copy = structuredClone(stored);
+    damage(copy);
+    assert.throws(() => readMeetingThread(copy, ROOM, REQUEST), { code: "E_UNEXPECTED_STATE" });
+  }
+});

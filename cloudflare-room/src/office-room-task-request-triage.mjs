@@ -378,7 +378,7 @@ const SETUP = ["BEGIN ISOLATION LEVEL READ COMMITTED", "SET LOCAL synchronous_co
  * Runs work({ query, openStore }) in one room transaction: the same setup and room lock as the PostgreSQL room
  * storage, then every room store the work opens joins this same transaction (it never begins or commits itself).
  */
-async function inRoomTransaction(pool, room, work) {
+export async function inRoomTransaction(pool, room, work) {
   const client = await pool.connect();
   let destroy = false;
   const lost = () => { destroy = true; };

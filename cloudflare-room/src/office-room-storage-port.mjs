@@ -17,6 +17,8 @@ const POSITION = "[1-9][0-9]*";
 const RECORD = new RegExp(`^(?:${[
   "seq",
   "meeting-state",
+  "meeting-thread-index",
+  "meeting-thread:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
   "grant:grant-syn-[A-Za-z0-9._-]+",
   "grant:grant-seat-[A-Za-z0-9][A-Za-z0-9._-]*",
   `task:${ID}`,
@@ -107,7 +109,13 @@ function validTask(value, taskId) {
 }
 
 /** The value check for a record name, or null for records that are stored as given. */
-function checkFor(record) {
+const MEETING_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function checkFor(record, partition, meetingRecordCheck) {
+  if (record === "meeting-thread-index") return value => Array.isArray(value) && value.length <= 20 &&
+    Array.from(value).every(id => typeof id === "string" && MEETING_UUID.test(id)) && new Set(value).size === value.length;
+  if (record.startsWith("meeting-thread:")) return value => {
+    try { return meetingRecordCheck(value, partition, record.slice("meeting-thread:".length)) === true; } catch { return false; }
+  };
   if (record === "meeting-state") return value => hasShape(value, ["state"]) &&
     value.state !== null && typeof value.state === "object" && !Array.isArray(value.state);
   if (record.startsWith("grant:")) return validGrant;
@@ -141,7 +149,7 @@ export function openSyntheticTaskRecord(stored, { officeId, roomId }, record) {
  * `storage.transaction(work)` is the backend adapter. See ROOM-STORAGE-PORT.md
  * for what it must guarantee.
  */
-export function createRoomStoragePort({ storage, environment, officeId, roomId, enabled = false } = {}) {
+export function createRoomStoragePort({ storage, environment, officeId, roomId, enabled = false, meetingRecordCheck } = {}) {
   if (
     typeof storage?.transaction !== "function" ||
     environment !== "test" ||
@@ -175,7 +183,8 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
         function keyFor(record) {
           // All accepted characters are ASCII, so length is also the byte count.
           if (!matches(RECORD, record, MAX_KEY_BYTES - prefix.length) ||
-            record.startsWith("grant:") && !record.startsWith(grantPrefix)) {
+            record.startsWith("grant:") && !record.startsWith(grantPrefix) ||
+            record.startsWith("meeting-thread") && (!officeId.startsWith("office-test-") || typeof meetingRecordCheck !== "function")) {
             reject("Invalid record name for the room partition");
           }
           return prefix + record;
@@ -202,7 +211,7 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
         const handle = Object.freeze({
           get: record => run(async () => {
             const key = keyFor(record);
-            const check = checkFor(record);
+            const check = checkFor(record, partition, meetingRecordCheck);
             return check ? read(key, record, check) : tx.get(key);
           }),
           put: (record, value) => run(async () => {
@@ -211,7 +220,7 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
             const copy = structuredClone(value);
             // get() returns undefined for a missing record, so it cannot be stored.
             if (copy === undefined) reject("Invalid room record value");
-            const check = checkFor(record);
+            const check = checkFor(record, partition, meetingRecordCheck);
             if (!check) return tx.put(key, copy);
             if (!check(copy)) reject("Invalid room record value");
             // A damaged record stays as evidence instead of being replaced.

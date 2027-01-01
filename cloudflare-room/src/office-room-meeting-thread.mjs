@@ -36,7 +36,7 @@ const fail = (code, status) => { throw new MeetingError(code, status); };
 const invalid = () => fail("E_INVALID_REQUEST", 400);
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-const text = (value, max, min = 1) => typeof value === "string" && value.length >= min && value.length <= max && value.trim() === value &&
+const text = (value, max, min = 1) => typeof value === "string" && value.length >= min && value.length <= max && value.trim() === value && value.isWellFormed() &&
   !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value);
 const record = requestId => "meeting-thread:" + requestId;
 /** A plain JSON copy, so no getter, proxy or prototype of the caller's object runs later. */
@@ -106,27 +106,67 @@ function planFor(input, thread, limits) {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Checks a stored thread in full; anything else fails closed. */
-export function readMeetingThread(value, scope) {
+export function readMeetingThread(value, scope, requestId = value?.requestId) {
   const bad = () => fail("E_UNEXPECTED_STATE", 500);
   const keys = ["schema", "environment", "officeId", "roomId", "requestId", "agenda", "chair", "phase", "contributions", "decision",
     "openedAt", "version", "log"];
+  const time = at => Number.isSafeInteger(at) && at >= 0;
   if (!exact(value, keys) || value.schema !== SCHEMA || value.environment !== scope.environment || value.officeId !== scope.officeId ||
-    value.roomId !== scope.roomId || typeof value.requestId !== "string" || !UUID.test(value.requestId) || typeof value.agenda !== "string" ||
-    value.chair !== "dot" || !MEETING_STATES.includes(value.phase) || !Number.isSafeInteger(value.openedAt) ||
+    value.roomId !== scope.roomId || typeof value.requestId !== "string" || !UUID.test(value.requestId) || value.requestId !== requestId ||
+    !text(value.agenda, MEETING_LIMITS.agenda) || value.chair !== "dot" || !MEETING_STATES.includes(value.phase) || !time(value.openedAt) ||
     !Number.isSafeInteger(value.version) || value.version < 1 || !Array.isArray(value.log) || !exact(value.contributions, MEETING_PHASES)) bad();
-  // The phases fill in order: every earlier phase is complete, nothing after the current phase exists.
+  try { noMaterial(value); } catch { bad(); }
+  // Validate content and phase ordering, not just the outer shape.
   const current = MEETING_PHASES.indexOf(value.phase);
+  let total = 0;
   MEETING_PHASES.forEach((phase, index) => {
     const entries = value.contributions[phase];
     if (!object(entries) || !Object.keys(entries).every(seat => MEETING_SEATS.includes(seat) &&
-      exact(entries[seat], ["seat", "at", "content"]) && entries[seat].seat === seat && Number.isSafeInteger(entries[seat].at) &&
-      object(entries[seat].content))) bad();
+      exact(entries[seat], ["seat", "at", "content"]) && entries[seat].seat === seat && time(entries[seat].at))) bad();
     const count = Object.keys(entries).length;
+    total += count;
     const done = current === -1 || index < current;
     if (done ? count !== 3 : index === current ? count >= 3 : count !== 0) bad();
+    for (const seat of Object.keys(entries)) {
+      try {
+        if (!same(contentFor(phase, seat, entries[seat].content, MEETING_LIMITS), entries[seat].content)) bad();
+      } catch { bad(); }
+    }
   });
   if ((value.phase === "decided") !== (value.decision !== null)) bad();
-  if (value.decision !== null && !exact(value.decision, ["summary", "evidence", "workstreams", "unresolved", "decidedBy", "decidedAt"])) bad();
+  if (value.decision !== null) {
+    if (!exact(value.decision, ["summary", "evidence", "workstreams", "unresolved", "decidedBy", "decidedAt"]) ||
+      value.decision.decidedBy !== "dot" || !time(value.decision.decidedAt)) bad();
+    const { summary, evidence, workstreams, unresolved } = value.decision;
+    try {
+      if (!same(planFor({ requestId, summary, evidence, workstreams }, value, MEETING_LIMITS), { summary, evidence, workstreams })) bad();
+      const expected = MEETING_SEATS.map(seat => ({ seat, items: [...value.contributions.revision[seat].content.unresolved] }));
+      if (!same(unresolved, expected)) bad();
+    } catch { bad(); }
+  }
+  // Log entries must reconstruct the recorded progression one seat at a time.
+  const decided = value.decision !== null;
+  if (value.version !== 1 + total + Number(decided) || value.log.length !== value.version || value.log.length > MEETING_LIMITS.log) bad();
+  const seen = new Set();
+  let phaseIndex = 0;
+  for (let i = 0; i < value.log.length; i++) {
+    const item = value.log[i];
+    if (!exact(item, ["seq", "at", "seat", "action", "phase"]) || item.seq !== i + 1 || !time(item.at)) bad();
+    if (i === 0) {
+      if (!same(item, { seq: 1, at: value.openedAt, seat: "dot", action: "opened", phase: "proposal" })) bad();
+    } else if (decided && i === value.log.length - 1) {
+      if (phaseIndex !== MEETING_PHASES.length || item.seat !== "dot" || item.action !== "decided" ||
+        item.phase !== "decided" || item.at !== value.decision.decidedAt) bad();
+    } else {
+      const phase = MEETING_PHASES[phaseIndex];
+      const id = phase + ":" + item.seat;
+      if (!phase || !MEETING_SEATS.includes(item.seat) || seen.has(id) || item.action !== "contributed:" + phase ||
+        value.contributions[phase][item.seat]?.at !== item.at) bad();
+      seen.add(id);
+      if (MEETING_SEATS.every(seat => seen.has(phase + ":" + seat))) phaseIndex++;
+      if (item.phase !== MEETING_STATES[phaseIndex]) bad();
+    }
+  }
   return value;
 }
 
@@ -153,7 +193,7 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
   async function load(tx, requestId) {
     const stored = await tx.get(record(requestId));
     if (stored === undefined) fail("E_UNKNOWN_MEETING", 404);
-    return readMeetingThread(plain(stored), scope);
+    return readMeetingThread(plain(stored), scope, requestId);
   }
   function write(tx, thread, seat, action, at) {
     if (thread.log.length >= limits.log) fail("E_MEETING_LIMIT", 429);
@@ -184,13 +224,13 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       await who(tx, bearer, "office.task:write", true);
       const stored = await tx.get(record(input.requestId));
       if (stored !== undefined) {
-        const thread = readMeetingThread(plain(stored), scope);
+        const thread = readMeetingThread(plain(stored), scope, input.requestId);
         if (thread.agenda !== input.agenda) fail("E_MEETING_EXISTS", 409);
         return { ...view(thread), replayed: true };
       }
       if ((await tx.requestOpen(input.requestId)) !== true) fail("E_UNKNOWN_REQUEST", 404);
       const index = (await tx.get(INDEX)) ?? [];
-      if (!Array.isArray(index) || !index.every(id => typeof id === "string" && UUID.test(id)) || index.includes(input.requestId)) {
+      if (!Array.isArray(index) || !Array.from(index).every(id => typeof id === "string" && UUID.test(id)) || new Set(index).size !== index.length || index.includes(input.requestId)) {
         fail("E_UNEXPECTED_STATE", 500);
       }
       if (index.length >= limits.maxThreads) fail("E_MEETING_LIMIT", 429);
@@ -227,6 +267,7 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
         return { phase: thread.phase, version: thread.version, replayed: true };
       }
       if (thread.phase !== input.phase) fail("E_WRONG_PHASE", 409);
+      if ((await tx.requestOpen(input.requestId)) !== true) fail("E_REQUEST_NOT_PENDING", 409);
       const at = now();
       thread.contributions[input.phase][seat] = { seat, at, content };
       if (MEETING_SEATS.every(each => thread.contributions[input.phase][each])) {
@@ -251,6 +292,7 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
         if (!same(earlier, plan)) fail("E_DECISION_CONFLICT", 409);
         return { decision: structuredClone(thread.decision), version: thread.version, replayed: true };
       }
+      if ((await tx.requestOpen(input.requestId)) !== true) fail("E_REQUEST_NOT_PENDING", 409);
       const at = now();
       // Every seat's unresolved disagreements stay with the decision; none is dropped.
       const unresolved = MEETING_SEATS.map(seat => ({ seat, items: [...thread.contributions.revision[seat].content.unresolved] }));
