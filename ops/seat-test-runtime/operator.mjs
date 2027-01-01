@@ -23,6 +23,9 @@
 //       Dot's decisions table and its three reviewed functions (N3, office-room-task-request-triage.mjs),
 //       after account requests migrate; run roles migrate and account roles after it to grant them.
 //       Core and gateway still keep Dot's triage off unless AI_OFFICE_TASK_TRIAGE is "true".
+//   account meeting-status migrate
+//       N7 owner meeting projection; explicit migration only, no role grant or runtime activation.
+//       Run account roles afterwards for the reviewed function EXECUTE.
 //   owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
 //   owner claim issue <hours 1-8> | owner session revoke
 //       The owner bootstrap (cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md), run as the
@@ -67,7 +70,7 @@ async function rolePassword(path) {
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
   "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-  "account requests migrate | account triage migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
+  "account requests migrate | account triage migrate | account meeting-status migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
   "owner session revoke | events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
@@ -209,14 +212,19 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
       const bind = rest.length === 5 && rest[0] === "bind" && rest[1] === "--account-office" && rest[3] === "--account-room";
       const requests = rest.length === 2 && rest[0] === "requests" && rest[1] === "migrate";
       const triage = rest.length === 2 && rest[0] === "triage" && rest[1] === "migrate";
-      if (!migrate && !bind && !requests && !triage) return usage();
+      const meetingStatus = rest.length === 2 && rest[0] === "meeting-status" && rest[1] === "migrate";
+      if (!migrate && !bind && !requests && !triage && !meetingStatus) return usage();
       const room = await readConfig(paths.config);
       Pool ??= (await import("pg")).default.Pool;
       const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
       pool.on?.("error", () => {});
       try {
         const { bindAccount, migrateAccount } = await import("./account.mjs");
-        if (triage) {
+        if (meetingStatus) {
+          const { migrateOwnerMeetingStatus } = await import("../../cloudflare-room/src/office-account-meeting-status-pg.mjs");
+          const result = await migrateOwnerMeetingStatus({ pool });
+          out(`owner meeting status ${result.status}; nothing started, no seat or grant`);
+        } else if (triage) {
           // N3: Dot's decisions table and its three reviewed functions (default off in core, gateway and Account).
           const { migrateTaskRequestTriage } = await import("../../cloudflare-room/src/office-room-task-request-triage.mjs");
           const result = await migrateTaskRequestTriage({ pool });

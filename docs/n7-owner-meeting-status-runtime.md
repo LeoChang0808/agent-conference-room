@@ -61,3 +61,7 @@ needs it (the ops import-graph test reports it missing from the Dockerfile and `
   off service still starts; the exact role starts and serves again afterwards.
 - `ops/seat-test-runtime/account-meeting-status.test.mjs`: the override's exact content, the flag absent from
   `compose.json`, the exact comparison, and no migration or grant in `account.mjs`.
+
+## Operator wiring
+
+The explicit Test operator command is now `node ops/seat-test-runtime/ops.mjs --project <unique-test-project> account meeting-status migrate`. Run only after account binding, requests and triage migrations. This creates the reviewed function without granting it. A subsequent explicit `account roles` grants only the existing exact function entry; the service remains default off and cannot migrate/grant itself. Both absent and migrated-but-ungranted boot refusals, then actual successful operator grant/startup, are tested in the disposable PG17 full-ingress fixture.

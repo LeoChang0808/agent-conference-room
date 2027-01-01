@@ -28,6 +28,7 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DATABASE } from "./layout.mjs";
+import { OWNER_MEETING_STATUS_ROLE_ENTRY } from "../../cloudflare-room/src/office-account-meeting-status-pg.mjs";
 
 export const CORE_ROLE = "seat_core";
 export const ACCOUNT_ROLE = "seat_account";
@@ -65,7 +66,7 @@ export const ACCOUNT_FUNCTIONS = Object.freeze([Object.freeze({
   signature: "account_synthetic.read_task_request_decisions(text,text,text,text,text)",
   module: "../../cloudflare-room/src/office-room-task-request-triage.mjs",
   check: "ownerDecisionsFunctionState",
-})]);
+}), OWNER_MEETING_STATUS_ROLE_ENTRY]);
 /**
  * N3: the functions seat_core may EXECUTE once they exist and pass their reviewed check: Dot's triage list and
  * decide. Only with at least one of them does seat_core also get USAGE on schema account_synthetic, which alone

@@ -10,7 +10,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { OWNER_MEETING_STATUS_ROLE_ENTRY, OWNER_MEETING_STATUS_SIGNATURE, migrateOwnerMeetingStatus }
+import { OWNER_MEETING_STATUS_SIGNATURE, migrateOwnerMeetingStatus }
   from "../../cloudflare-room/src/office-account-meeting-status-pg.mjs";
 import { createPgTaskRequestService, migrateTaskRequests } from "../../cloudflare-room/src/office-account-task-request.mjs";
 import { bindTestSeatRoom, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
@@ -146,7 +146,7 @@ test("the Account service wires the owner meeting status only behind its flag an
   });
 
   await t.test("after the isolated grant step: starts, serves the owner's own request, never current; a changed shape refuses again", async () => {
-    await role([...ACCOUNT_FUNCTIONS, OWNER_MEETING_STATUS_ROLE_ENTRY]);
+    await role(ACCOUNT_FUNCTIONS);
     account = await start(ON);
     assert.equal(account.meetingStatus, true);
     const shown = await call(account.origin, `/api/task-requests/${mine}/meeting`, cookieOf("owner-a"));

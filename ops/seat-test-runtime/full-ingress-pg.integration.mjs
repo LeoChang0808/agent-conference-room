@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { signatureValid } from "../../cloudflare-room/test/contracts/mcp-events-delivery-cases.mjs";
 import { startAccount } from "./account.mjs";
-import { OWNER_MEETING_STATUS_ROLE_ENTRY,migrateOwnerMeetingStatus } from "../../cloudflare-room/src/office-account-meeting-status-pg.mjs";
 import { appendFile, chmod, chown, mkdir, mkdtemp, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -25,7 +24,7 @@ import { migrateMeetingRequests } from "../../cloudflare-room/src/office-room-me
 import { Pool as MinimalPool } from "../../cloudflare-room/test/support/pg-test-client.mjs";
 import { dispatchTasksOf, dispatchPlanFor } from "../../cloudflare-room/src/office-room-meeting-dispatch.mjs";
 const Pool = process.env.ROOM_PG_CLIENT === "pg" ? (await import("pg")).default.Pool : MinimalPool;
-import { ACCOUNT_FUNCTIONS,ACCOUNT_ROLE,CORE_ROLE, migrateRole } from "./db-roles.mjs";
+import { CORE_ROLE, migrateRole } from "./db-roles.mjs";
 import { readConfig, readOwnerFile } from "./files.mjs";
 import { GATEWAY, layout } from "./layout.mjs";
 import { createdFor } from "./probe.mjs";
@@ -135,12 +134,15 @@ test("N7 full synthetic product: Owner intake, mTLS ingress and Edge MCP, dispat
   }
   await sql("SELECT 1");
   await migrateRole({ pool: superuser, role: CORE_ROLE, password: readOwnerFile(paths.dbCoreSecret) });
-  // Valid-role fixture only. Reviewed migration and scoped grant are explicit here,
-  // in the throwaway database; not an operator activation or boot-drift acceptance.
+  // Actual operator migration and scoped role grant, no runtime self-elevation.
   assert.equal((await operator("account","roles")).code,0);
-  await migrateOwnerMeetingStatus({pool:superuser});
-  await migrateRole({pool:superuser,role:ACCOUNT_ROLE,password:readOwnerFile(paths.dbAccountSecret),functions:[...ACCOUNT_FUNCTIONS,OWNER_MEETING_STATUS_ROLE_ENTRY]});
   const accountEnv={AI_OFFICE_ACCOUNT_ENABLED:"true",AI_OFFICE_ACCOUNT_CLAIM:"true",AI_OFFICE_ACCOUNT_TASK_REQUESTS:"true",AI_OFFICE_TASK_TRIAGE:"true",AI_OFFICE_ACCOUNT_MEETING_STATUS:"true"};
+  const attemptOwner=()=>startAccount({paths,room,Pool,db,env:accountEnv,listenPort:0});
+  await assert.rejects(attemptOwner(), {code:"E_MEETING_STATUS_UNAVAILABLE"});
+  assert.equal((await operator("account","meeting-status","migrate")).code,0);
+  await assert.rejects(attemptOwner(), {code:"E_MEETING_STATUS_UNAVAILABLE"});
+  assert.equal((await operator("account","meeting-status","migrate")).code,0); // idempotent, still no grant
+  assert.equal((await operator("account","roles")).code,0);
   const startOwner=async()=>{account=await startAccount({paths,room,Pool,db,env:accountEnv,listenPort:0});assert.equal(account.meetingStatus,true);};
   await startOwner();
   const FETCH={"sec-fetch-site":"same-origin","sec-fetch-mode":"cors","sec-fetch-dest":"empty"};
