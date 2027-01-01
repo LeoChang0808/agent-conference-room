@@ -110,12 +110,26 @@ export function parseListen(value) {
 }
 
 /** A directory that only this user (or root) can change: a real directory (no link), not writable by group or others. */
+/**
+ * Every ancestor of a trusted path, up to /: a real directory (no link), owned by this user or root, and not writable by
+ * group or others unless its sticky bit is set (so nobody else can rename or replace an entry they do not own).
+ */
+async function trustedAncestors(dir, uid, reason) {
+  for (let current = dirname(dir); ; current = dirname(current)) {
+    const stat = await fs.lstat(current).catch(() => null);
+    if (!stat?.isDirectory() || !(stat.uid === uid || stat.uid === 0) ||
+      ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0)) throw usage(reason);
+    if (current === "/") return;
+  }
+}
+
 async function trustedDirectory(dir, uid, reason, { ownerOnly = false } = {}) {
   const stat = await fs.lstat(dir).catch(() => null);
   if (!stat?.isDirectory() || !(stat.uid === uid || (!ownerOnly && stat.uid === 0)) ||
     (stat.mode & (ownerOnly ? 0o077 : 0o022)) !== 0) throw usage(reason);
   // No link anywhere on the path: the resolved path must be the configured one.
   if ((await fs.realpath(dir).catch(() => null)) !== dir) throw usage(reason);
+  await trustedAncestors(dir, uid, reason);
 }
 
 /** Opens a file without following a link, checks the open file itself (type, owner, mode), and reads it. */
@@ -157,6 +171,29 @@ export async function checkEdgePaths({ edgeSocket, controlDir }, { uid = process
   const socket = await fs.lstat(edgeSocket).catch(() => null);
   if (!socket?.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600) throw usage("edge_socket_unsafe");
   await trustedDirectory(controlDir, uid, "control_dir");
+  return edgeIdentity(edgeSocket);
+}
+
+/**
+ * The socket's and its directory's identity (device, inode, owner, mode, and change and birth times, since an inode
+ * number can be reused at once for a new socket), for the check before each forward.
+ */
+async function edgeIdentity(edgeSocket) {
+  const [socket, dir] = await Promise.all([fs.lstat(edgeSocket, { bigint: true }), fs.lstat(dirname(edgeSocket), { bigint: true })]);
+  const of = stat => [stat.dev, stat.ino, stat.uid, stat.mode, stat.ctimeNs, stat.birthtimeNs, stat.isSocket(), stat.isDirectory()].join(":");
+  return of(socket) + "|" + of(dir);
+}
+
+/**
+ * Before each forward: the edge socket and its directory must still be the very ones checked at start (same device,
+ * inode, owner, mode, change and birth times). A rename or replacement, even by the same user, refuses the request with nothing sent.
+ */
+export function pinnedEdgeForward(edgeSocket, expected, forward) {
+  return async request => {
+    const now = await edgeIdentity(edgeSocket).catch(() => null);
+    if (now !== expected) throw Object.assign(new Error("edge rebound"), { code: "E_RELAY_EDGE_REBOUND" });
+    return forward(request);
+  };
 }
 
 /**
@@ -224,14 +261,18 @@ export function createRelayHandler({ publicHost, oauth = false, killSwitch, forw
         } catch (error) {
           // Nothing was sent when the edge socket is missing or refuses the connection; anything else may have reached
           // the edge, so a change's outcome is unknown (never a failure, never retried).
-          if (["ENOENT", "ECONNREFUSED"].includes(error?.code)) [reason, response] = ["edge_missing", fixed(503)];
+          if (error?.code === "E_RELAY_EDGE_REBOUND") [reason, response] = ["edge_rebound", fixed(503)];
+          else if (["ENOENT", "ECONNREFUSED"].includes(error?.code)) [reason, response] = ["edge_missing", fixed(503)];
           else if (mutating) [reason, response] = ["outcome_unknown", fixed(504)];
           else [reason, response] = [error?.code === "E_RELAY_TIMEOUT" ? "timeout" : "edge_failed", fixed(error?.code === "E_RELAY_TIMEOUT" ? 504 : 502)];
         } finally {
           inFlight--;
         }
         // An engaged kill switch withholds even a finished answer; for a change that answer's outcome is then unknown.
-        if (stopped()) [reason, response] = mutating && reason === "ok" ? ["off_outcome_unknown", fixed(504)] : ["off", fixed(503)];
+        // A sent change whose answer is already unknown stays unknown; a read, or a refusal before sending, is 503.
+        if (stopped() && reason !== "outcome_unknown") {
+          [reason, response] = mutating && reason === "ok" ? ["off_outcome_unknown", fixed(504)] : ["off", fixed(503)];
+        }
       }
     }
     try { log(Object.freeze({ request: number, status: response.status, reason })); } catch { /* logging never changes the answer */ }
@@ -335,14 +376,15 @@ export function createRelayServer({ key, cert, clientCa = null, handler, limits 
 
 /** Listens as configured: loopback TCP, or a Unix socket in an owner-only directory (0600 socket). */
 export async function startRelay(config, { log = () => {}, uid = process.getuid?.() } = {}) {
-  await checkEdgePaths(config, { uid });
+  const identity = await checkEdgePaths(config, { uid });
   const { key, cert, clientCa } = await readTlsFiles(config, { uid });
   const handler = createRelayHandler({ publicHost: config.publicHost, oauth: config.oauth, killSwitch: controlKillSwitch(config.controlDir),
-    forward: edgeForward(config.edgeSocket), log });
+    forward: pinnedEdgeForward(config.edgeSocket, identity, edgeForward(config.edgeSocket)), log });
   const server = createRelayServer({ key, cert, clientCa, handler });
   if (config.listen.path) {
     const dir = await fs.lstat(dirname(config.listen.path)).catch(() => null);
     if (!dir?.isDirectory() || dir.uid !== uid || (dir.mode & 0o777) !== 0o700) throw usage("listen_dir");
+    await trustedDirectory(dirname(config.listen.path), uid, "listen_dir", { ownerOnly: true });
     if (await fs.lstat(config.listen.path).catch(() => null)) throw usage("listen_exists");
     await new Promise((ok, fail) => server.once("error", fail).listen(config.listen.path, ok));
     await fs.chmod(config.listen.path, 0o600);

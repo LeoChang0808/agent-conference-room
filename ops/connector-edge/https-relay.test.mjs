@@ -3,7 +3,7 @@
 // reaches it. No network beyond loopback, no provider, no real credential.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -19,6 +19,8 @@ import { checkEdgePaths, createRelayHandler, createRelayServer, loadRelayConfig,
   from "./https-relay.mjs";
 
 const HOST = "office-test.example.invalid";
+/** A fresh temp directory by its canonical path (macOS: /var is a link to /private/var, which the relay refuses). */
+const tempDir = async prefix => realpath(await mkdtemp(join(tmpdir(), prefix)));
 const BEARER = "aot_" + "a".repeat(43);
 
 async function pki(dir) {
@@ -84,14 +86,27 @@ async function realEdge(dir) {
   return { seen: [], behaviour: {}, socketPath, close: () => new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); }) };
 }
 
-async function world({ oauth = false, unix = false, real = false, mutual = false } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), "relay-"));
+async function world(options = {}) {
+  const dir = await tempDir("relay-");
+  const opened = [];
+  try {
+    return await build(dir, opened, options);
+  } catch (error) {
+    // Close whatever setup opened, then remove the directory, even when setup fails part way.
+    for (const close of opened.reverse()) await close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function build(dir, opened, { oauth = false, unix = false, real = false, mutual = false }) {
   const tls = await pki(dir);
   const edgeDir = join(dir, "edge"), control = join(dir, "control"), listenDir = join(dir, "relay");
   for (const d of [edgeDir, control, listenDir]) await mkdir(d, { mode: 0o700 });
   await chmod(listenDir, 0o700);
   await writeFile(join(control, "run"), "");
   const edge = real ? await realEdge(edgeDir) : await fakeEdge(edgeDir);
+  opened.push(() => edge.close());
   const env = { CONNECTOR_RELAY_ENABLED: "true", CONNECTOR_RELAY_LISTEN: unix ? join(listenDir, "relay.sock") : "127.0.0.1:0",
     CONNECTOR_RELAY_TLS_CERT: tls.certPath, CONNECTOR_RELAY_TLS_KEY: tls.keyPath, CONNECTOR_RELAY_EDGE_SOCKET: edge.socketPath,
     CONNECTOR_RELAY_PUBLIC_HOST: HOST, CONNECTOR_RELAY_CONTROL: control, ...(oauth ? { CONNECTOR_RELAY_OAUTH: "true" } : {}),
@@ -101,6 +116,7 @@ async function world({ oauth = false, unix = false, real = false, mutual = false
     listen: { host: "127.0.0.1", port: 0 } };
   const log = [];
   const relay = await startRelay(config, { log: entry => log.push(entry) });
+  opened.push(() => relay.close());
   const target = unix ? { socketPath: config.listen.path } : { host: "127.0.0.1", port: relay.server.address().port };
   /** One HTTPS request to the relay, verifying the relay's certificate against the throwaway CA. */
   const send = ({ method = "POST", path = "/mcp", headers = {}, body = "{}", rawHeaders, tlsOptions = {} } = {}) =>
@@ -140,7 +156,7 @@ test("off by default; every setting is exact, the listener is loopback or a sock
 });
 
 test("the key must be this user's, mode 0600; the certificate not writable by others", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "relay-tls-"));
+  const dir = await tempDir("relay-tls-");
   try {
     const tls = await pki(dir);
     await readTlsFiles(tls);
@@ -347,7 +363,7 @@ test("QA: after sending, a reset, oversized answer, deadline or kill is an unkno
 });
 
 test("QA: TLS files through a linked parent, a world-writable directory, a hard link or a link are refused; so is an unsafe edge path", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "relay-paths-"));
+  const dir = await tempDir("relay-paths-");
   try {
     const tls = await pki(dir);
     await readTlsFiles(tls);
@@ -397,7 +413,7 @@ test("QA: TLS files through a linked parent, a world-writable directory, a hard 
 });
 
 test("QA: the server bounds admission before reading a body, times out a silent handshake, and frees an aborted request", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "relay-server-"));
+  const dir = await tempDir("relay-server-");
   const tls = await pki(dir);
   let hold;
   const waiting = new Promise(ok => { hold = ok; });
@@ -444,5 +460,93 @@ test("QA: the server bounds admission before reading a body, times out a silent 
   } finally {
     await new Promise(ok => { server.close(() => ok()); server.closeAllConnections?.(); });
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("A2.2: a sent change stays an unknown outcome when the kill switch engages after the failure", async () => {
+  for (const failure of ["reset", "too_large", "timeout"]) {
+    let kill = false;
+    const forward = async () => {
+      kill = true; // the kill lands while the request is at the edge
+      const code = { reset: "ECONNRESET", too_large: "E_RELAY_TOO_LARGE", timeout: "E_RELAY_TIMEOUT" }[failure];
+      throw Object.assign(new Error(failure), { code });
+    };
+    const handler = createRelayHandler({ publicHost: HOST, killSwitch: () => kill, forward });
+    const answer = await handler.handle({ method: "POST", path: "/mcp", rawHeaders: ["host", HOST, "content-length", "2"], body: Buffer.from("{}") });
+    assert.deepEqual([answer.status, JSON.parse(answer.body).error], [504, "Outcome unknown"], failure);
+  }
+  // Through the real listener too: the edge resets after receiving, and the kill file appears at the same moment.
+  const w = await world();
+  try {
+    w.edge.behaviour.reset = true;
+    const original = w.edge.seen.push.bind(w.edge.seen);
+    w.edge.seen.push = item => { writeFile(join(w.control, "kill"), "").catch(() => {}); return original(item); };
+    const answer = await w.send({ body: "{}" });
+    assert.equal(answer.status, 504);
+    assert.equal(w.edge.seen.length, 1, "forwarded once, no retry");
+  } finally { await w.close(); }
+});
+
+test("A2.2: an owner-only directory under a writable non-sticky ancestor is refused; a sticky one (like /tmp) is fine", async () => {
+  const dir = await tempDir("relay-ancestor-");
+  let edge;
+  try {
+    const open = join(dir, "open"), control = join(dir, "control");
+    await mkdir(open);
+    await chmod(open, 0o777); // writable by anyone, no sticky bit
+    await mkdir(join(open, "edge"), { mode: 0o700 });
+    await mkdir(control, { mode: 0o700 });
+    edge = await fakeEdge(join(open, "edge"));
+    await assert.rejects(checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }), { reason: "edge_socket_dir" });
+    await chmod(open, 0o1777); // the same, with the sticky bit: nobody else can rename our entry
+    assert.equal(typeof await checkEdgePaths({ edgeSocket: edge.socketPath, controlDir: control }), "string");
+    await chmod(open, 0o777);
+    const tls = await pki(join(dir, "control"));
+    await mkdir(join(open, "tls"), { mode: 0o700 });
+    await writeFile(join(open, "tls", "k.pem"), await readFile(tls.keyPath), { mode: 0o600 });
+    await assert.rejects(readTlsFiles({ ...tls, keyPath: join(open, "tls", "k.pem") }), { reason: "tls_key_unsafe" }, "TLS key under it");
+  } finally {
+    await edge?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("A2.2: replacing the edge socket or its directory after start, even as the same user, is refused with nothing sent", async () => {
+  const w = await world();
+  let replacement;
+  try {
+    assert.equal((await w.send({ body: "{}" })).status, 200);
+    const edgeDir = join(w.dir, "edge");
+    await rename(edgeDir, join(w.dir, "edge-old"));
+    await mkdir(edgeDir, { mode: 0o700 });
+    replacement = await fakeEdge(edgeDir); // same path, same user, 0600: only its identity differs
+    const answer = await w.send({ headers: { authorization: `Bearer ${BEARER}` } });
+    assert.deepEqual([answer.status, JSON.parse(answer.body).error], [503, "Unavailable"]);
+    assert.equal(replacement.seen.length, 0, "the bearer never reached the replacement");
+    assert.ok(w.log.some(entry => entry.reason === "edge_rebound"));
+  } finally {
+    await replacement?.close();
+    await w.close();
+  }
+  // The socket's own metadata changed after start (even a chmod to the same mode): refused.
+  const u = await world();
+  try {
+    await new Promise(r => setTimeout(r, 20));
+    await chmod(u.edge.socketPath, 0o600);
+    assert.equal((await u.send({ body: "{}" })).status, 503);
+    assert.equal(u.edge.seen.length, 0);
+  } finally { await u.close(); }
+  // Only the socket replaced, in the same directory: also refused.
+  const v = await world();
+  let second;
+  try {
+    const edgeDir = join(v.dir, "edge");
+    await v.edge.close(); // removes the socket file
+    second = await fakeEdge(edgeDir);
+    assert.equal((await v.send({ body: "{}" })).status, 503);
+    assert.equal(second.seen.length, 0);
+  } finally {
+    await second?.close();
+    await v.close().catch(() => {});
   }
 });
