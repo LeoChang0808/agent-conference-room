@@ -1,0 +1,9 @@
+{
+  "services": {
+    "connector-edge": {
+      "environment": {
+        "CONNECTOR_EDGE_MEETING_DISPATCH": "true"
+      }
+    }
+  }
+}

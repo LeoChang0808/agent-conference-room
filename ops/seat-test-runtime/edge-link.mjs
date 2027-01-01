@@ -20,6 +20,8 @@
 //     AI_OFFICE_EDGE_LINK_MEETING is also exactly "true" and core itself runs meetings (AI_OFFICE_MEETING): a second
 //     instance of A2's meeting link handler with this link's identity, Host, nonces and bounds, over core's own strict
 //     meetings and seat gate; core decides room, chair, seat, authority and phase again, as on the gateway's link.
+//     N7-A4 part 2: Dot's meetingDispatch on that path only when AI_OFFICE_EDGE_LINK_MEETING_DISPATCH is also exactly
+//     "true" beside core's own dispatch (AI_OFFICE_MEETING_DISPATCH, A3): the same createPgMeetingDispatch for this room.
 // Everything behind it is the core's existing handlers: the P1 "test-seat" gate with the room lock and checkpoint
 // decides every operation (revocation, expiry, epoch), and events keep their transaction recheck.
 import { createServer } from "node:http";
@@ -40,6 +42,8 @@ export const EDGE_LINK_TENANT = "AI_OFFICE_EDGE_LINK_TENANT";
 export const EDGE_LINK_VOLUME = "AI_OFFICE_EDGE_LINK_VOLUME";
 export const EDGE_LINK_TRIAGE = "AI_OFFICE_EDGE_LINK_TRIAGE"; // N5: absent (off) or exactly "true"; only with the edge link on
 export const EDGE_LINK_MEETING = "AI_OFFICE_EDGE_LINK_MEETING"; // N7-A4: absent (off) or exactly "true"; needs the edge link and AI_OFFICE_MEETING
+// N7-A4 part 2: absent (off) or exactly "true"; needs AI_OFFICE_EDGE_LINK_MEETING and core's AI_OFFICE_MEETING_DISPATCH (A3)
+export const EDGE_LINK_MEETING_DISPATCH = "AI_OFFICE_EDGE_LINK_MEETING_DISPATCH";
 // The shared socket volume of one Test deployment: an explicit name with its own suffix, never a fixed global name,
 // so two deployments on one host cannot share a socket volume by default. compose.edge-link.json and the edge's
 // compose file both take it from the same variable, and only the intended edge mounts it.
@@ -70,7 +74,7 @@ export function edgeLinkPaths(root = "/") {
  */
 export function edgeLinkSettings(env = {}) {
   if (env[EDGE_LINK_FLAG] === undefined) {
-    if ([EDGE_LINK_GID, EDGE_LINK_TENANT, EDGE_LINK_VOLUME, EDGE_LINK_TRIAGE, EDGE_LINK_MEETING].some(name => env[name] !== undefined)) {
+    if ([EDGE_LINK_GID, EDGE_LINK_TENANT, EDGE_LINK_VOLUME, EDGE_LINK_TRIAGE, EDGE_LINK_MEETING, EDGE_LINK_MEETING_DISPATCH].some(name => env[name] !== undefined)) {
       throw coded("E_EDGE_LINK_SETTINGS");
     }
     return null;
@@ -87,8 +91,13 @@ export function edgeLinkSettings(env = {}) {
   if (env[EDGE_LINK_MEETING] !== undefined && (env[EDGE_LINK_MEETING] !== "true" || env.AI_OFFICE_MEETING !== "true")) {
     throw coded("E_EDGE_LINK_MEETING");
   }
+  // N7-A4 part 2: Dot's dispatch on the edge link's meeting path, only beside core's own dispatch (whose prerequisites
+  // core's start checks: AI_OFFICE_MEETING, AI_OFFICE_TASK_TRIAGE and N3's reviewed decide function).
+  if (env[EDGE_LINK_MEETING_DISPATCH] !== undefined && (env[EDGE_LINK_MEETING_DISPATCH] !== "true" || env[EDGE_LINK_MEETING] !== "true" ||
+    env.AI_OFFICE_MEETING_DISPATCH !== "true")) throw coded("E_EDGE_LINK_MEETING");
   return Object.freeze({ gid: Number(text), tenant, volume, ...(env[EDGE_LINK_TRIAGE] === "true" ? { triage: true } : {}),
-    ...(env[EDGE_LINK_MEETING] === "true" ? { meeting: true } : {}) });
+    ...(env[EDGE_LINK_MEETING] === "true" ? { meeting: true } : {}),
+    ...(env[EDGE_LINK_MEETING_DISPATCH] === "true" ? { meetingDispatch: true } : {}) });
 }
 
 /**
@@ -196,7 +205,7 @@ export function createEdgeLinkHandler({ identity, killSwitch, openStore, checkpo
   if (meeting) {
     routes[MEETING_LINK_PATH] = createMeetingLinkHandler({ enabled: true, killSwitch, identity, allowedHost: EDGE_LINK_HOST,
       limits: EDGE_LINK_MEETING_LIMITS, room: { environment: room.environment, officeId: room.officeId, roomId: room.roomId },
-      threads: meeting.threads, inspect: meeting.inspect, now, sleep, log: entry => log({ link: "edge", path: "meeting", ...entry }) });
+      threads: meeting.threads, inspect: meeting.inspect, ...(meeting.dispatch !== undefined ? { dispatch: meeting.dispatch } : {}), now, sleep, log: entry => log({ link: "edge", path: "meeting", ...entry }) });
   }
   return createCoreLinkRouter(routes);
 }
@@ -215,7 +224,9 @@ export async function startEdgeLink({ settings, paths = edgeLinkPaths(), linkSoc
   // N7-A4: the meeting likewise, and only with core's meetings (threads and its seat gate inspection).
   if ((settings.meeting === true) !== (meeting !== null) ||
     meeting !== null && (typeof meeting?.inspect !== "function" || typeof meeting.threads !== "object") ||
-    typeof meetingLifecycle !== "boolean" || settings.meeting === true && meetingLifecycle !== true) throw coded("E_EDGE_LINK_MEETING");
+    typeof meetingLifecycle !== "boolean" || settings.meeting === true && meetingLifecycle !== true ||
+    // N7-A4 part 2: the dispatch goes with the meeting exactly when asked for.
+    (settings.meetingDispatch === true) !== (meeting?.dispatch !== undefined)) throw coded("E_EDGE_LINK_MEETING");
   if (typeof settings.tenant !== "string" || !/^tenant-[a-z0-9-]{1,48}$/.test(settings.tenant)) throw coded("E_EDGE_LINK_TENANT");
   if (eventsTenant !== null && eventsTenant !== settings.tenant) throw coded("E_EDGE_LINK_TENANT");
   if (dirname(paths.socket) === dirname(linkSocket) || paths.dir !== dirname(paths.socket)) throw coded("E_EDGE_LINK_SHARED");

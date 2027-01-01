@@ -42,6 +42,9 @@
 //                              read and contribute for each seat), only with the Dot client (its key is bound to the Dot
 //                              room); forwarded on the same edge link socket and key to core's meeting path
 //                              (AI_OFFICE_EDGE_LINK_MEETING), where core decides everything again
+//   CONNECTOR_EDGE_MEETING_DISPATCH absent (off) or exactly "true" (N7-A4 part 2): Dot's office_meeting_dispatch (A3),
+//                              only with CONNECTOR_EDGE_MEETING and CONNECTOR_EDGE_TASK_TRIAGE; core must run the dispatch
+//                              over its edge link (AI_OFFICE_EDGE_LINK_MEETING_DISPATCH)
 import { randomBytes } from "node:crypto";
 import { promises as fs, readdirSync } from "node:fs";
 import { createServer, request } from "node:http";
@@ -76,7 +79,8 @@ const KNOWN = ["CONNECTOR_EDGE_ENABLED", "CONNECTOR_EDGE_PUBLIC_HOST", "CONNECTO
   "CONNECTOR_EDGE_SERVICE_KEY", "CONNECTOR_EDGE_DUET_OAUTH", "CONNECTOR_EDGE_CLIENT_ID",
   "CONNECTOR_EDGE_PAIRING", "CONNECTOR_EDGE_DOT_OAUTH", "CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI",
   "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT", "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID",
-  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE", "CONNECTOR_EDGE_MEETING"];
+  "CONNECTOR_EDGE_PAIRING_CODE", "CONNECTOR_EDGE_DOT_PAIRING_CODE", "CONNECTOR_EDGE_TASK_TRIAGE", "CONNECTOR_EDGE_MEETING",
+  "CONNECTOR_EDGE_MEETING_DISPATCH"];
 const DOT_NAMES = ["CONNECTOR_EDGE_DOT_CLIENT_ID", "CONNECTOR_EDGE_DOT_REDIRECT_URI", "CONNECTOR_EDGE_DOT_PAIRING", "CONNECTOR_EDGE_TENANT",
   "CONNECTOR_EDGE_OFFICE_ID", "CONNECTOR_EDGE_ROOM_ID", "CONNECTOR_EDGE_DOT_PAIRING_CODE"];
 const uid = () => typeof process.getuid === "function" ? process.getuid() : null;
@@ -116,6 +120,9 @@ export function loadEdgeConfig(env) {
   // N7-A4: the meeting tools, likewise only beside the Dot client; the gateway lists open and decide to Dot only.
   if (env.CONNECTOR_EDGE_MEETING !== undefined && env.CONNECTOR_EDGE_MEETING !== "true") throw usage("meeting");
   if (env.CONNECTOR_EDGE_MEETING === "true" && !dot) throw usage("meeting_dot");
+  // N7-A4 part 2: Dot's dispatch tool, only beside the meeting and triage tools (as the gateway itself requires).
+  if (env.CONNECTOR_EDGE_MEETING_DISPATCH !== undefined && (env.CONNECTOR_EDGE_MEETING_DISPATCH !== "true" ||
+    env.CONNECTOR_EDGE_MEETING !== "true" || env.CONNECTOR_EDGE_TASK_TRIAGE !== "true")) throw usage("meeting_dispatch");
   // Each pairing store is dedicated: not in the socket, control or key directory; nor is a code directory.
   const edgeDirs = [dirname(env.CONNECTOR_EDGE_SOCKET), env.CONNECTOR_EDGE_CONTROL, dirname(env.CONNECTOR_EDGE_SERVICE_KEY)];
   for (const settings of [oauth, dot].filter(Boolean)) {
@@ -127,7 +134,8 @@ export function loadEdgeConfig(env) {
   if (ownDirs.some(dir => overlapDirs(dir, dirname(coreSocket)))) throw usage("core_socket_shared");
   return Object.freeze({ enabled: true, publicHost: host, socketPath: env.CONNECTOR_EDGE_SOCKET,
     controlDir: env.CONNECTOR_EDGE_CONTROL, coreSocket, coreUid: ids[0], coreGid: ids[1], serviceKeyPath: env.CONNECTOR_EDGE_SERVICE_KEY,
-    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true", meeting: env.CONNECTOR_EDGE_MEETING === "true" });
+    oauth, dot, triage: env.CONNECTOR_EDGE_TASK_TRIAGE === "true", meeting: env.CONNECTOR_EDGE_MEETING === "true",
+    meetingDispatch: env.CONNECTOR_EDGE_MEETING_DISPATCH === "true" });
 }
 
 /**
@@ -333,7 +341,8 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
   }
   const gateway = createOfficeMcpGateway({ enabled: true, killSwitch, gate: { ...seatGate, ...meetingOps }, allowedHost: config.publicHost,
     bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
-    ...(events ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true });
+    ...(events ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true,
+    meetingDispatchTool: config.meetingDispatch === true });
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
     oauth: config.oauth ? { enabled: true, clientId: config.oauth.clientId, pairings: createFilePairingStore(config.oauth.pairingPath),

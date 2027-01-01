@@ -68,7 +68,7 @@ function coreMeetings(room, now) {
   return { threads, inspect: bearer => room.gate.inspect(bearer), data: () => data };
 }
 
-async function world({ events = false, coreMeeting = true, edgeMeeting = true, coreMeetingsOn = coreMeeting } = {}) {
+async function world({ events = false, coreMeeting = true, edgeMeeting = true, coreMeetingsOn = coreMeeting, coreDispatch = null, edgeDispatch = false } = {}) {
   const room = await setup(driver);
   const now = () => room.clock.value;
   const root = await mkdtemp(join(tmpdir(), "n5-edge-triage-"));
@@ -94,7 +94,8 @@ async function world({ events = false, coreMeeting = true, edgeMeeting = true, c
     CONNECTOR_EDGE_SERVICE_KEY: join(dirs.key, "key.json"), CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: "aioffice-dot-fictional",
     CONNECTOR_EDGE_DOT_REDIRECT_URI: "https://chatgpt.com/aioffice-fictional-test-callback", CONNECTOR_EDGE_DOT_PAIRING: join(dirs.dotpair, "pairing.json"),
     CONNECTOR_EDGE_TENANT: BINDING.tenant, CONNECTOR_EDGE_OFFICE_ID: BINDING.officeId, CONNECTOR_EDGE_ROOM_ID: BINDING.roomId,
-    ...(edgeMeeting ? { CONNECTOR_EDGE_MEETING: "true" } : {}) };
+    ...(edgeMeeting ? { CONNECTOR_EDGE_MEETING: "true" } : {}),
+    ...(edgeDispatch ? { CONNECTOR_EDGE_MEETING_DISPATCH: "true", CONNECTOR_EDGE_TASK_TRIAGE: "true" } : {}) };
   const runtime = events ? (() => {
     const callback = createSyntheticCallback({ hosts: ["dot-callback.office-synthetic.net"] });
     return createOfficeMcpEventsRuntime({ enabled: true, killSwitch: () => false, tenant: TENANT, ...ROOM, openStore: room.openStore,
@@ -102,9 +103,10 @@ async function world({ events = false, coreMeeting = true, edgeMeeting = true, c
       resolve: callback.resolve, limits: { events: EVENT_LIMITS, delivery: DELIVERY_LIMITS, batchSize: 10, intervalMs: 60000 }, now, sleep });
   })() : null;
   const meetings = coreMeetings(room, now);
-  const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT, ...(coreMeeting ? { meeting: true } : {}) }, paths,
+  const core = await startEdgeLink({ settings: { gid: EDGE_GID, tenant: TENANT, ...(coreMeeting ? { meeting: true } : {}),
+    ...(coreDispatch ? { meetingDispatch: true } : {}) }, paths,
     linkSocket: join(root, "core/link/core.sock"), linkSecret, room: ROOM, eventsTenant: events ? TENANT : null, openStore: room.openStore,
-    checkpoint: room.checkpoint, eventsRoute: runtime?.route ?? null, meeting: coreMeeting ? { threads: meetings.threads, inspect: meetings.inspect } : null,
+    checkpoint: room.checkpoint, eventsRoute: runtime?.route ?? null, meeting: coreMeeting ? { threads: meetings.threads, inspect: meetings.inspect, ...(coreDispatch ? { dispatch: coreDispatch } : {}) } : null,
     meetingLifecycle: coreMeetingsOn,
     killSwitch: () => false, now, sleep: realSleep, ids: IDS });
   const edge = await startConnectorEdge(loadEdgeConfig(env), { now });
@@ -138,7 +140,7 @@ async function open(socketPath, bearer) {
   const rpc = async (method, params) => { const r = await mcp(socketPath, bearer, { jsonrpc: "2.0", id: next++, method, params }, session);
     return r.status === 200 ? JSON.parse(r.body) : { httpStatus: r.status }; };
   return { capabilities: JSON.parse(init.body).result.capabilities, rpc,
-    tools: async () => (await rpc("tools/list", {})).result.tools.map(tool => tool.name).filter(name => MEETING_TOOLS.includes(name)).sort(),
+    tools: async () => (await rpc("tools/list", {})).result.tools.map(tool => tool.name).filter(name => MEETING_TOOLS.includes(name) || name === "office_meeting_dispatch").sort(),
     call: (name, args) => rpc("tools/call", { name, arguments: args }) };
 }
 const payload = reply => {
@@ -330,4 +332,154 @@ test("startEdgeLink: the meeting path needs core's meeting lifecycle; the lifecy
   const roles = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../seat-test-runtime/roles.mjs"), "utf8");
   assert.match(roles, /meetingLifecycle: meetingOn,/);
   assert.match(roles, /startCoreEvents\(\{[^}]*meetingOn \}\)/, "Dot's events flag stays");
+});
+
+// N7-A4 part 2: Dot's dispatch through the edge. Core's dispatch here is a stand-in with A3's interface
+// ({ scope, dispatch(bearer, input) }) in place of createPgMeetingDispatch (PostgreSQL, N3's decide function), so this
+// shows the forwarding and the checks around it; the dispatcher itself is C4/C5/A3's, tested there.
+const DISPATCH_TASKS = DECISION.workstreams.map(({ id, owner, verifier, title, acceptance }) =>
+  ({ workstreamId: id, assignee: owner, verifier, title, acceptance }));
+function standInDispatch({ scope = ROOM, leak = false } = {}) {
+  const calls = [], at = { room: null };
+  let done = false;
+  return { calls, at, dispatch: { scope, dispatch: async (bearer, input) => {
+    calls.push({ seat: (await at.room.gate.inspect(bearer)).seat, input: structuredClone(input) });
+    const replayed = done;
+    done = true;
+    return { status: "dispatched", requestId: input.requestId, decidedAt: 1893456000000, replayed, ...(leak ? { grantRef: "grant-seat-dot-g2" } : {}),
+      tasks: input.tasks.map((task, index) => ({ taskId: `tr-${input.requestId}-${index + 1}`, ordinal: index + 1, workstreamId: task.workstreamId,
+        assignee: task.assignee, verifier: task.verifier })) };
+  } } };
+}
+
+async function dispatchWorld(options, stand = standInDispatch()) {
+  const w = await world({ coreDispatch: stand.dispatch, edgeDispatch: true, ...options });
+  stand.at.room = w.room;
+  return { w, stand };
+}
+const DISPATCH = { requestId: REQUEST_ID, tasks: DISPATCH_TASKS };
+const ALL_TOOLS = ["office_meeting_contribute", "office_meeting_decide", "office_meeting_dispatch", "office_meeting_open", "office_meeting_read"];
+
+test("dispatch: Dot's office_meeting_dispatch reaches core's dispatch over the edge link; replay passes through; Dot only", async () => {
+  const { w, stand } = await dispatchWorld({});
+  try {
+    const dot = await open(w.socket, w.bearer.dot), claude = await open(w.socket, w.bearer.claude);
+    assert.deepEqual(await dot.tools(), ALL_TOOLS);
+    assert.deepEqual(await claude.tools(), ["office_meeting_contribute", "office_meeting_read"], "dispatch is Dot's");
+    const first = payload(await dot.call("office_meeting_dispatch", DISPATCH));
+    assert.deepEqual([first.status, first.replayed, first.tasks.map(task => task.taskId)], ["dispatched", false, [`tr-${REQUEST_ID}-1`, `tr-${REQUEST_ID}-2`]]);
+    assert.deepEqual(stand.calls, [{ seat: "dot", input: DISPATCH }], "core's dispatch got Dot's bearer and the exact input");
+    assert.equal(payload(await dot.call("office_meeting_dispatch", DISPATCH)).replayed, true);
+    assert.ok(failed(await claude.call("office_meeting_dispatch", DISPATCH)));
+    assert.ok(failed(await dot.call("office_meeting_dispatch", { ...DISPATCH, taskIds: ["tr-x"] })), "no extra argument");
+    assert.ok(failed(await dot.call("office_meeting_dispatch", { ...DISPATCH, tasks: [{ ...DISPATCH_TASKS[0], ordinal: 1 }] })));
+    assert.equal(stand.calls.length, 2, "only Dot's two exact calls reached core's dispatch");
+  } finally { await w.cleanup(); }
+});
+
+test("dispatch: core's answer allowlist holds on the edge link (an extra field refuses the answer)", async () => {
+  const { w, stand } = await dispatchWorld({}, standInDispatch({ leak: true }));
+  try {
+    const reply = await (await open(w.socket, w.bearer.dot)).call("office_meeting_dispatch", DISPATCH);
+    assert.ok(failed(reply));
+    assert.equal(JSON.stringify(reply).includes("grant"), false);
+    assert.equal(stand.calls.length, 1);
+  } finally { await w.cleanup(); }
+});
+
+test("dispatch: both switches are needed; core without its dispatch answers E_FEATURE_DISABLED; edge off lists no tool", async () => {
+  const stand = standInDispatch();
+  const coreOff = await world({ edgeDispatch: true });
+  try {
+    const dot = await open(coreOff.socket, coreOff.bearer.dot);
+    assert.deepEqual(await dot.tools(), ALL_TOOLS);
+    const reply = await dot.call("office_meeting_dispatch", DISPATCH);
+    assert.equal(code(reply), "E_FEATURE_DISABLED");
+  } finally { await coreOff.cleanup(); }
+  const edgeOff = await world({ coreDispatch: stand.dispatch });
+  stand.at.room = edgeOff.room;
+  try {
+    const dot = await open(edgeOff.socket, edgeOff.bearer.dot);
+    assert.deepEqual(await dot.tools(), MEETING_TOOLS);
+    assert.ok(failed(await dot.call("office_meeting_dispatch", DISPATCH)));
+    assert.equal(stand.calls.length, 0);
+  } finally { await edgeOff.cleanup(); }
+});
+
+test("dispatch switches: each absent or exactly true; the edge's needs its meeting and triage tools; core's needs its edge meeting and core's dispatch", async () => {
+  const base = { CONNECTOR_EDGE_ENABLED: "true", CONNECTOR_EDGE_PUBLIC_HOST: HOST, CONNECTOR_EDGE_SOCKET: "/run/e/edge.sock",
+    CONNECTOR_EDGE_CONTROL: "/run/c", CONNECTOR_EDGE_CORE_SOCKET: "/run/l/core.sock", CONNECTOR_EDGE_CORE_UID: "999",
+    CONNECTOR_EDGE_CORE_GID: "64532", CONNECTOR_EDGE_CORE_VOLUME: "ai-office-edge-link-test-0a1b2c3d", CONNECTOR_EDGE_SERVICE_KEY: "/run/k/key.json",
+    CONNECTOR_EDGE_DOT_OAUTH: "true", CONNECTOR_EDGE_DOT_CLIENT_ID: "aioffice-dot-fictional",
+    CONNECTOR_EDGE_DOT_REDIRECT_URI: "https://chatgpt.com/aioffice-fictional-test-callback", CONNECTOR_EDGE_DOT_PAIRING: "/run/p/pairing.json",
+    CONNECTOR_EDGE_TENANT: TENANT, CONNECTOR_EDGE_OFFICE_ID: ROOM.officeId, CONNECTOR_EDGE_ROOM_ID: ROOM.roomId };
+  const both = { CONNECTOR_EDGE_MEETING: "true", CONNECTOR_EDGE_TASK_TRIAGE: "true" };
+  assert.equal(loadEdgeConfig({ ...base, ...both }).meetingDispatch, false, "off by default");
+  assert.equal(loadEdgeConfig({ ...base, ...both, CONNECTOR_EDGE_MEETING_DISPATCH: "true" }).meetingDispatch, true);
+  for (const value of ["TRUE", "1", "false", ""]) {
+    assert.throws(() => loadEdgeConfig({ ...base, ...both, CONNECTOR_EDGE_MEETING_DISPATCH: value }), { reason: "meeting_dispatch" }, value);
+  }
+  for (const missing of ["CONNECTOR_EDGE_MEETING", "CONNECTOR_EDGE_TASK_TRIAGE"]) {
+    const env = { ...base, ...both, CONNECTOR_EDGE_MEETING_DISPATCH: "true" };
+    delete env[missing];
+    assert.throws(() => loadEdgeConfig(env), { reason: "meeting_dispatch" }, missing);
+  }
+  const link = { AI_OFFICE_EDGE_LINK_ENABLED: "true", AI_OFFICE_EDGE_LINK_GID: "64532", AI_OFFICE_EDGE_LINK_TENANT: TENANT,
+    AI_OFFICE_EDGE_LINK_VOLUME: "ai-office-edge-link-test-0a1b2c3d", AI_OFFICE_MEETING: "true", AI_OFFICE_EDGE_LINK_MEETING: "true" };
+  assert.equal(edgeLinkSettings(link).meetingDispatch, undefined, "off by default");
+  const on = { ...link, AI_OFFICE_MEETING_DISPATCH: "true", AI_OFFICE_EDGE_LINK_MEETING_DISPATCH: "true" };
+  assert.equal(edgeLinkSettings(on).meetingDispatch, true);
+  for (const value of ["TRUE", "1", "false", ""]) {
+    assert.throws(() => edgeLinkSettings({ ...on, AI_OFFICE_EDGE_LINK_MEETING_DISPATCH: value }), { code: "E_EDGE_LINK_MEETING" }, value);
+  }
+  for (const missing of ["AI_OFFICE_EDGE_LINK_MEETING", "AI_OFFICE_MEETING_DISPATCH"]) {
+    const env = { ...on };
+    delete env[missing];
+    assert.throws(() => edgeLinkSettings(env), { code: "E_EDGE_LINK_MEETING" }, missing);
+  }
+  assert.throws(() => edgeLinkSettings({ AI_OFFICE_EDGE_LINK_MEETING_DISPATCH: "true" }), { code: "E_EDGE_LINK_SETTINGS" }, "needs the edge link");
+  const room = await setup(driver);
+  const root = await mkdtemp(join(tmpdir(), "a4-edge-dispatch-core-"));
+  try {
+    const common = { paths: edgeLinkPaths(join(root, "core")), linkSocket: join(root, "core/link/core.sock"), linkSecret: join(root, "none.json"),
+      room: ROOM, openStore: room.openStore, checkpoint: room.checkpoint, killSwitch: () => false, now: () => room.clock.value, sleep: realSleep, ids: IDS,
+      meetingLifecycle: true };
+    const meetings = coreMeetings(room, () => room.clock.value);
+    const meeting = { threads: meetings.threads, inspect: meetings.inspect };
+    const stand = standInDispatch();
+    const settings = { gid: EDGE_GID, tenant: TENANT, meeting: true };
+    await assert.rejects(startEdgeLink({ ...common, settings: { ...settings, meetingDispatch: true }, meeting }), { code: "E_EDGE_LINK_MEETING" });
+    await assert.rejects(startEdgeLink({ ...common, settings, meeting: { ...meeting, dispatch: stand.dispatch } }), { code: "E_EDGE_LINK_MEETING" });
+    const { createEdgeLinkHandler } = await import("../seat-test-runtime/edge-link.mjs");
+    const other = standInDispatch({ scope: { ...ROOM, roomId: "room-test-other" } });
+    assert.throws(() => createEdgeLinkHandler({ identity: { keyId: "k", verify: () => false }, killSwitch: () => false, openStore: room.openStore,
+      checkpoint: room.checkpoint, room: ROOM, now: common.now, sleep: realSleep, meetingLifecycle: true,
+      meeting: { ...meeting, dispatch: other.dispatch } }), TypeError, "only core's own room's dispatch");
+  } finally {
+    await room.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const json = path => JSON.parse(readFileSync(join(here, path), "utf8"));
+  assert.deepEqual(json("../seat-test-runtime/compose.edge-link-meeting-dispatch.json"),
+    { services: { core: { environment: { AI_OFFICE_EDGE_LINK_MEETING_DISPATCH: "true" } } } });
+  assert.deepEqual(json("compose.connector-edge-meeting-dispatch.json"), { services: { "connector-edge": { environment: { CONNECTOR_EDGE_MEETING_DISPATCH: "true" } } } });
+  const text = ["../seat-test-runtime/compose.json", "../seat-test-runtime/compose.edge-link.json", "../seat-test-runtime/compose.edge-link-meeting.json",
+    "../seat-test-runtime/compose.meeting-dispatch.json", "compose.connector-edge.json", "compose.connector-edge-meeting.json"]
+    .map(path => readFileSync(join(here, path), "utf8")).join("\n");
+  assert.equal(text.includes("EDGE_LINK_MEETING_DISPATCH"), false);
+  assert.equal(text.includes("CONNECTOR_EDGE_MEETING_DISPATCH"), false);
+  const roles = readFileSync(join(here, "../seat-test-runtime/roles.mjs"), "utf8");
+  assert.match(roles, /dispatch: edgeSettings\.meetingDispatch === true/);
+});
+
+test("core's edge meeting source builds A3's dispatch for its own room only when asked (nothing connects at build)", async () => {
+  const { edgeLinkMeetingSource } = await import("../seat-test-runtime/edge-link-meeting.mjs");
+  const pool = { connect: async () => { throw new Error("no connection at build"); } }, checkpoint = { read: async () => null };
+  const plain = edgeLinkMeetingSource({ pool, room: ROOM, checkpoint, now: Date.now });
+  assert.equal(Object.hasOwn(plain, "dispatch"), false);
+  const withDispatch = edgeLinkMeetingSource({ pool, room: ROOM, checkpoint, now: Date.now, dispatch: true });
+  assert.deepEqual(withDispatch.dispatch.scope, ROOM);
+  assert.equal(typeof withDispatch.dispatch.dispatch, "function");
+  assert.throws(() => edgeLinkMeetingSource({ pool, room: ROOM, checkpoint, now: Date.now, dispatch: "true" }), TypeError);
 });
