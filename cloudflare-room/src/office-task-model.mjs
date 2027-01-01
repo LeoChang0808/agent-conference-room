@@ -53,6 +53,14 @@ const ACCEPTANCE_PREFIX="acc-";
 // With observed handoffs on, new ordinary events may not take these event IDs. Records already
 // stored under them keep their exact replay; only the host learns that its receipt ID is taken.
 const RESERVED_EVENT_ID=/^(?:acc-)?rcpt-/;
+// Internal N7 creation owns this namespace only for NEW strict-mode task creation;
+// historical ordinary v1 IDs and exact replays are never rewritten.
+const MEETING_REQUEST=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const MEETING_TASK_ID=/^tr-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[1-3]$/;
+const MEETING_CREATED_EVENT="tr-created";
+export const MEETING_EXECUTION_LIMIT=3;
+const meetingTaskId=(requestId,ordinal)=>"tr-"+requestId+"-"+ordinal;
+const linkedTask=task=>task?.schema==="ai-office.task.v2";
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
 function plain(value,depth=0){
@@ -144,7 +152,12 @@ function payloadValidators(limits){
  const checks=unique(list(shape({criterionId:id,result:oneOf("pass","fail","unknown"),method:text},note),1),"criterionId");
  const sha256=value=>need(typeof value==="string"&&SHA256.test(value));
  const ref=shape({attempt:value=>need(integer(value,1)),eventId:id});
- return {id,types:{
+ const acceptance=unique(list(shape({id,check:text,evidence:text}),1),"id");
+ const linkedCreation=shape({title:text,assignee:oneOf(...AGENTS),acceptance,dependsOn:value=>need(Array.isArray(value)&&value.length===0),
+  meeting:shape({requestId:value=>need(typeof value==="string"&&MEETING_REQUEST.test(value)),
+   workstreamId:id,ordinal:value=>need(integer(value,1)&&value<=MEETING_EXECUTION_LIMIT),decisionVersion:value=>need(integer(value,1)),
+   verifier:oneOf(...AGENTS)},{delegate:oneOf("codex")})});
+ return {id,linkedCreation,types:{
   "task.created":shape({title:text,assignee:value=>need(LEADS.includes(value),"E_INVALID_ASSIGNEE"),
    acceptance:unique(list(shape({id,check:text,evidence:text}),1),"id"),
    dependsOn:unique(list(shape({taskId:id,needs:text})),"taskId")},{supersedes:id}),
@@ -180,7 +193,7 @@ function payloadValidators(limits){
  * is already bound to one server-chosen test room; it never reads or writes a v1 key.
  * observedHandoffs (room-v2 only, default false) adds the two host-only observed handoff types.
  */
-export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false,observedHandoffs=false,namespace="synthetic"}){
+export function createOfficeTaskModel({environment,officeId,store,now,limits,rateGate,staleAfterMs,contract="v1",roomId,enabled=false,observedHandoffs=false,namespace="synthetic",meetingTasks=false,meetingDecisionReader}){
  if(!ENVIRONMENTS.includes(environment)||typeof officeId!=="string"||!SAFE_ID.test(officeId)||typeof now!=="function"||typeof store?.transaction!=="function")throw new TypeError("Explicit environment, office, clock and store required");
  if(!isObject(limits)||LIMIT_NAMES.some(name=>!integer(limits[name],1)))throw new TypeError("Undecided limit: provide every limit explicitly");
  if(rateGate!==null&&typeof rateGate!=="function")throw new TypeError("Undecided rate gate: provide a function or null");
@@ -191,6 +204,9 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
  const space=NAMESPACES[namespace];
  if(scoped&&!(environment==="test"&&synthetic(space.office,officeId)&&synthetic(space.room,roomId)))throw new TypeError("room-v2 requires an explicit test office and room of its namespace");
  if(observedHandoffs!==false&&!(observedHandoffs===true&&scoped))throw new TypeError("Observed handoffs need the explicit room-v2 test contract");
+ if(typeof meetingTasks!=="boolean"||(meetingTasks&&!(scoped&&namespace==="test-seat"&&environment==="test"))||
+   (meetingDecisionReader!==undefined&&!(meetingTasks&&typeof meetingDecisionReader==="function")))
+  throw new TypeError("Meeting tasks require explicit real-seat Test storage and an internal decision reader");
  const rules=observedHandoffs?Object.freeze({...RULES,...OBSERVED_RULES}):RULES;
  limits=Object.freeze({...limits});
  const root=scoped?"":prefixOf(environment,officeId),validators=payloadValidators(limits);
@@ -253,8 +269,9 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
  }
  /** Leads learn nothing about tasks that are missing or assigned to somebody else. */
  function visibleTo(task,principal){
+  if(linkedTask(task))need(meetingTasks,"E_FEATURE_DISABLED",403);
   if(isHost(principal)){need(task,"E_TASK_NOT_FOUND",404);return}
-  need(task?.assignee===principal.seat,"E_FORBIDDEN",403);
+  need(task?.assignee===principal.seat || linkedTask(task)&&task.meeting.verifier===principal.seat,"E_FORBIDDEN",403);
  }
  async function relatedEvent(tx,taskId,ref){
   const found=await tx.get(keyOf({taskId,...ref}));need(found,"E_EVENT_NOT_FOUND",409);
@@ -276,10 +293,31 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   if(["task.verified","task.needs_work"].includes(type)){
    need(payload.reportEventId===task.reportEventId,"E_REPORT_MISMATCH",409);
    if(payload.checks)need(payload.checks.every(item=>task.acceptance.some(({id})=>id===item.criterionId)),"E_CHECKLIST_MISMATCH",409);
+   if(linkedTask(task)){
+    const report=await relatedEvent(tx,task.taskId,{attempt:request.attempt,eventId:task.reportEventId});
+    need(report.type==="task.reported"&&report.taskId===task.taskId&&report.attempt===task.attempt&&
+      report.eventId===task.reportEventId&&integer(report.version,1)&&report.version<=task.version&&report.actor?.kind==="agent"&&report.actor.seat===task.assignee&&covers(task,report.payload.checklist),"E_REPORT_MISMATCH",409);
+    if(type==="task.needs_work")need(Array.isArray(payload.checks)&&payload.checks.some(item=>item.result!=="pass"),"E_VERIFICATION_INCOMPLETE",409);
+   }
   }
+  if(linkedTask(task)&&type==="task.closed"){
+   need(typeof task.verificationEventId==="string"&&typeof task.reportEventId==="string","E_VERIFICATION_INCOMPLETE",409);
+   const verification=await relatedEvent(tx,task.taskId,{attempt:task.attempt,eventId:task.verificationEventId});
+   need(verification.type==="task.verified"&&verification.taskId===task.taskId&&verification.attempt===task.attempt&&
+     verification.eventId===task.verificationEventId&&integer(verification.version,1)&&verification.version<=task.version&&verification.actor?.kind==="agent"&&verification.actor.seat===task.meeting.verifier&&verification.actor.seat!==task.assignee&&
+     verification.payload.reportEventId===task.reportEventId&&covers(task,verification.payload.checks)&&
+     verification.payload.checks.every(item=>item.result==="pass"),"E_VERIFICATION_INCOMPLETE",409);
+   const report=await relatedEvent(tx,task.taskId,{attempt:task.attempt,eventId:task.reportEventId});
+   need(report.type==="task.reported"&&report.taskId===task.taskId&&report.attempt===task.attempt&&
+     report.eventId===task.reportEventId&&integer(report.version,1)&&report.version<verification.version&&report.actor?.kind==="agent"&&report.actor.seat===task.assignee&&covers(task,report.payload.checklist),"E_REPORT_MISMATCH",409);
+  }
+  // A Dot workstream's implementation delegate is fixed by the meeting, never
+  // an actor or a user-supplied replacement identity.
+  if(linkedTask(task)&&task.assignee==="dot"&&me==="dot"&&Object.hasOwn(payload,"subAgentLabel"))
+   need(task.meeting.delegate==="codex"&&payload.subAgentLabel==="codex","E_FORBIDDEN",403);
   if(type==="task.verified")need(covers(task,payload.checks)&&payload.checks.every(item=>item.result==="pass"),"E_VERIFICATION_INCOMPLETE",409);
   const target=type==="question.asked"?payload.to:type==="next_step.set"?payload.owner:null;
-  if(target)need(["dot","operator",task.assignee].includes(target)&&(type!=="question.asked"||target!==me),"E_FORBIDDEN",403);
+  if(target)need(["dot","operator",task.assignee,...(linkedTask(task)?[task.meeting.verifier]:[])].includes(target)&&(type!=="question.asked"||target!==me),"E_FORBIDDEN",403);
   if(type==="question.answered"){
    const question=await relatedEvent(tx,request.taskId,payload.question);
    need(question.type==="question.asked"&&question.payload.to===me,"E_FORBIDDEN",403);
@@ -312,16 +350,28 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   if(type==="question.asked")recipients=[payload.to];
   else if(type==="next_step.set")recipients=[payload.owner];
   else if(type==="question.answered")recipients=[recipientOf((await relatedEvent(tx,request.taskId,payload.question)).actor)];
+  else if(linkedTask(task)){
+   if(type==="task.created")recipients=[task.assignee,task.meeting.verifier];
+   else if(type==="task.reported")recipients=[task.meeting.verifier,"dot"];
+   else if(type==="task.verified"||type==="task.needs_work")recipients=[task.assignee,"dot"];
+   else if(type==="task.closed"||type==="task.cancelled")recipients=[task.assignee,task.meeting.verifier];
+   else recipients=[task.assignee,"dot"];
+  }
   else recipients=me===task.assignee?["dot"]:me==="dot"?[task.assignee]:[task.assignee,"dot"];
-  return recipients.filter(recipient=>recipient!==me);
+  return [...new Set(recipients)].filter(recipient=>recipient!==me);
  }
 
- function write(principal,input){return perform(principal,input,async(tx,actor,request,contentHash,setKey)=>{
+ async function applyWrite(tx,actor,request,contentHash,setKey,internalCreation=false){
   validateWrite(request);
   const {taskId,attempt,eventId,type,payload}=request,ref={taskId,attempt,eventId};
   setKey(ref);
   const taskKey=root+"task:"+taskId,task=await tx.get(taskKey),creating=type==="task.created"&&!task;
   if(creating)need(isHost(actor),"E_FORBIDDEN",403);else visibleTo(task,actor);
+  // Never use the ordinary write path to create/replay a linked task's creation.
+  if(type==="task.created"&&linkedTask(task)&&!internalCreation)fail("E_FORBIDDEN",403);
+  if(internalCreation&&task)need(linkedTask(task)&&canonical(task.meeting)===canonical(payload.meeting)&&
+    task.title===payload.title&&task.assignee===payload.assignee&&canonical(task.acceptance)===canonical(payload.acceptance),
+    "E_MEETING_TASK_CONFLICT",409);
   const previous=await tx.get(keyOf(ref));
   const observed=Object.hasOwn(OBSERVED_RULES,type);
   if(previous){
@@ -329,23 +379,36 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
    need(previous.contentHash===contentHash,"E_IDEMPOTENCY_MISMATCH",409);return previous.result;
   }
   if(observedHandoffs&&!observed)need(!RESERVED_EVENT_ID.test(eventId),"E_RESERVED_EVENT_ID");
-  validators.types[type](payload);
+  if(creating&&meetingTasks&&!internalCreation)need(!MEETING_TASK_ID.test(taskId),"E_MEETING_TASK_ID_RESERVED",409);
+  if(internalCreation){
+   need(meetingTasks&&actor.kind==="agent"&&actor.seat==="dot"&&type==="task.created"&&eventId===MEETING_CREATED_EVENT,"E_FORBIDDEN",403);
+   validators.linkedCreation(payload);
+   need(taskId===meetingTaskId(payload.meeting.requestId,payload.meeting.ordinal)&&payload.meeting.verifier!==payload.assignee&&
+     (payload.meeting.delegate===undefined||payload.assignee==="dot"),"E_INVALID_REQUEST");
+  }else validators.types[type](payload);
   need(!CREDENTIAL.test(JSON.stringify(payload)),"E_CREDENTIAL_CONTENT");
   need(!task||!TERMINAL.includes(task.state),"E_TASK_TERMINAL",409);
   need(attempt===(task?.attempt??1),"E_STALE_ATTEMPT",409);
   const currentVersion=task?.version??0;
   need(request.expectedVersion===currentVersion,"E_VERSION_CONFLICT",409,{currentVersion});
   const rule=rules[type],me=recipientOf(actor);
-  need(rule.by==="host"?isHost(actor):rule.by==="assignee"?me===task.assignee:true,"E_FORBIDDEN",403);
+  const linked=linkedTask(task);
+  let permitted=rule.by==="host"?isHost(actor):rule.by==="assignee"?me===task.assignee:true;
+  if(linked&&(type==="task.verified"||type==="task.needs_work"))
+   permitted=actor.kind==="agent"&&me===task.meeting.verifier&&me!==task.assignee;
+  if(linked&&(type==="task.closed"||type==="task.cancelled"))permitted=actor.kind==="agent"&&me==="dot";
+  need(permitted,"E_FORBIDDEN",403);
   need(creating||rule.from===null||rule.from.includes(task.state),"E_INVALID_TRANSITION",409);
   await checkReferences(tx,task,request,actor);
 
   const committedAt=new Date(now()).toISOString(),seq=(await tx.get(root+"seq")??0)+1;
-  const next=creating?{schema:"ai-office.task.v1",synthetic:true,taskId,attempt:1,...payload,reportEventId:null}:{...task};
+  const next=creating?{schema:internalCreation?"ai-office.task.v2":"ai-office.task.v1",synthetic:true,taskId,attempt:1,...payload,reportEventId:null,
+    ...(internalCreation?{verificationEventId:null}:{})}:{...task};
   next.version=currentVersion+1;next.lastEventAt=committedAt;
   if(rule.to)next.state=rule.to;
   if(type==="task.reported")next.reportEventId=eventId;
-  if(type==="task.needs_work"){next.attempt++;next.reportEventId=null}
+  if(linked&&type==="task.verified")next.verificationEventId=eventId;
+  if(type==="task.needs_work"){next.attempt++;next.reportEventId=null;if(linked)next.verificationEventId=null}
   const event={schema:"ai-office.event.v1",synthetic:true,seq,...ref,version:next.version,type,
    actor:{kind:actor.kind,seat:actor.seat,grantRef:actor.grantRef},committedAt,payload};
   const result={event,task:{taskId,state:next.state,attempt:next.attempt,version:next.version}};
@@ -363,12 +426,38 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
    box.last++;
    await tx.put(boxKey,box);
    // Dot's copy of an operator decision is for information; only the assignee must respond.
-   const requires=recipient==="dot"&&rule.by==="host"?null:rule.requires??null;
+   const requires=linkedTask(next)&&["task.created","task.needs_work"].includes(type)?(recipient===next.assignee?"acknowledgement":null):
+    linkedTask(next)&&type==="task.reported"?(recipient===next.meeting.verifier?"verification":null):
+    recipient==="dot"&&rule.by==="host"?null:rule.requires??null;
    await tx.put(boxKey+":"+box.last,{eventRef:ref,seq,requires});
    // A future wake transport may see only this opaque reference and recipient.
    await tx.put(root+"outbox:"+seq+":"+recipient,{outboxRef:mint("out"),recipient,status:"pending"});
   }
   return result;
+ }
+ function write(principal,input){return perform(principal,input,(tx,actor,request,contentHash,setKey)=>applyWrite(tx,actor,request,contentHash,setKey))}
+
+ // Internal-only factory method. The server-provided reader must return the
+ // current durable meeting proof from THIS transaction; request supplies only
+ // UUID and ordinal. No assignee, verifier, title or task ID can be chosen.
+ function createMeetingTask(principal,input){return perform(principal,input,async(tx,actor,request,_hash,setKey)=>{
+  need(meetingTasks&&typeof meetingDecisionReader==="function"&&actor.kind==="agent"&&actor.seat==="dot","E_FORBIDDEN",403);
+  need(isObject(request)&&Object.keys(request).length===2&&typeof request.requestId==="string"&&
+    MEETING_REQUEST.test(request.requestId)&&integer(request.ordinal,1)&&request.ordinal<=MEETING_EXECUTION_LIMIT);
+  const proof=await meetingDecisionReader(tx,request.requestId);
+  need(proof?.requestId===request.requestId&&integer(proof.version,1)&&Array.isArray(proof.decision?.workstreams),"E_MEETING_TASK_CONFLICT",409);
+  const streams=proof.decision.workstreams;
+  need(streams.length>=1&&streams.length<=MEETING_EXECUTION_LIMIT&&request.ordinal<=streams.length,"E_MEETING_PLAN_LIMIT",409);
+  const workstream=streams[request.ordinal-1];
+  need(isObject(workstream),"E_MEETING_TASK_CONFLICT",409);
+  const payload={title:workstream.title,assignee:workstream.owner,acceptance:workstream.acceptance,dependsOn:[],
+   meeting:{requestId:request.requestId,workstreamId:workstream.id,ordinal:request.ordinal,decisionVersion:proof.version,
+    verifier:workstream.verifier,...(workstream.delegate===undefined?{}:{delegate:workstream.delegate})}};
+  const writeRequest={schema:"ai-office.write.v1",synthetic:true,taskId:meetingTaskId(request.requestId,request.ordinal),
+   attempt:1,eventId:MEETING_CREATED_EVENT,expectedVersion:0,type:"task.created",payload};
+  need(JSON.stringify(writeRequest).length<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
+  const contentHash=await digest({principal:{kind:actor.kind,seat:actor.seat},type:writeRequest.type,payload});
+  return applyWrite(tx,actor,writeRequest,contentHash,setKey,true);
  })}
 
  async function resolveCursor(tx,recipient,cursor,kind){
@@ -422,5 +511,5 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   visibleTo(await tx.get(root+"task:"+request.taskId),actor);
   const {taskId,...ref}=request;return relatedEvent(tx,taskId,ref);
  })}
- return Object.freeze({write,readInbox,ackInbox,readTask,readEvent});
+ return Object.freeze({write,readInbox,ackInbox,readTask,readEvent,...(meetingTasks&&meetingDecisionReader?{createMeetingTask}:{})});
 }

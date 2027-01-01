@@ -89,28 +89,46 @@ function validGrant(value) {
       value.kind === "agent" && ["dot", "grok", "claude"].includes(value.seat));
 }
 
-function validTask(value, taskId) {
-  return hasShape(value, [
+function validTask(value, taskId, allowMeeting = false) {
+  const linked = value?.schema === "ai-office.task.v2";
+  const fields = [
     "schema", "synthetic", "taskId", "attempt", "title", "assignee", "acceptance",
     "dependsOn", "reportEventId", "version", "lastEventAt", "state",
-  ], ["supersedes"]) &&
-    value.schema === "ai-office.task.v1" && value.synthetic === true &&
+  ];
+  if (linked) fields.push("meeting", "verificationEventId");
+  const common = hasShape(value, fields, linked ? [] : ["supersedes"]) &&
+    (value.schema === "ai-office.task.v1" || linked && allowMeeting) && value.synthetic === true &&
     value.taskId === taskId &&
-    ["grok", "claude"].includes(value.assignee) &&
-    TASK_STATES.has(value.state) &&
-    isPositiveInteger(value.version) && isPositiveInteger(value.attempt) &&
+    (linked ? ["dot", "grok", "claude"] : ["grok", "claude"]).includes(value.assignee) &&
+    TASK_STATES.has(value.state) && isPositiveInteger(value.version) && isPositiveInteger(value.attempt) &&
     value.attempt <= value.version &&
     typeof value.lastEventAt === "string" && Number.isFinite(Date.parse(value.lastEventAt)) &&
     (value.reportEventId === null || isId(value.reportEventId)) &&
     (!Object.hasOwn(value, "supersedes") || isId(value.supersedes)) &&
-    isText(value.title) &&
-    isList(value.acceptance, "id", ["check", "evidence"]) && value.acceptance.length > 0 &&
+    isText(value.title) && isList(value.acceptance, "id", ["check", "evidence"]) && value.acceptance.length > 0 &&
     isList(value.dependsOn, "taskId", ["needs"]);
+  if (!common || !linked) return common;
+  const link = value.meeting;
+  if (!hasShape(link, ["requestId", "workstreamId", "ordinal", "decisionVersion", "verifier"], ["delegate"]) ||
+    typeof link.requestId !== "string" || !MEETING_UUID.test(link.requestId) ||
+    !isId(link.workstreamId) || !isPositiveInteger(link.decisionVersion) ||
+    !isPositiveInteger(link.ordinal) || link.ordinal > 3 ||
+    taskId !== "tr-" + link.requestId + "-" + link.ordinal ||
+    !["dot", "claude", "grok"].includes(link.verifier) || link.verifier === value.assignee ||
+    (Object.hasOwn(link, "delegate") && !(value.assignee === "dot" && link.delegate === "codex")) ||
+    value.dependsOn.length !== 0 || !(value.verificationEventId === null || isId(value.verificationEventId))) return false;
+  if (value.verificationEventId !== null && value.reportEventId === null) return false;
+  if (["assigned", "acknowledged", "in_progress", "blocked", "needs_work"].includes(value.state)) {
+    return value.reportEventId === null && value.verificationEventId === null;
+  }
+  if (value.state === "reported") return value.reportEventId !== null && value.verificationEventId === null;
+  if (value.state === "verified" || value.state === "closed") return value.reportEventId !== null && value.verificationEventId !== null;
+  return value.state === "cancelled";
 }
 
 /** The value check for a record name, or null for records that are stored as given. */
 const MEETING_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-function checkFor(record, partition, meetingRecordCheck) {
+function checkFor(record, partition, meetingRecordCheck, meetingTaskRecords = false) {
   if (record === "meeting-thread-index") return value => Array.isArray(value) && value.length <= 20 &&
     Array.from(value).every(id => typeof id === "string" && MEETING_UUID.test(id)) && new Set(value).size === value.length;
   if (record.startsWith("meeting-thread:")) return value => {
@@ -119,7 +137,9 @@ function checkFor(record, partition, meetingRecordCheck) {
   if (record === "meeting-state") return value => hasShape(value, ["state"]) &&
     value.state !== null && typeof value.state === "object" && !Array.isArray(value.state);
   if (record.startsWith("grant:")) return validGrant;
-  if (record.startsWith("task:")) return value => validTask(value, record.slice("task:".length));
+  if (record.startsWith("task:")) return value => validTask(value, record.slice("task:".length), meetingTaskRecords === true &&
+    typeof partition?.officeId === "string" && partition.officeId.startsWith("office-test-") &&
+    typeof partition?.roomId === "string" && partition.roomId.startsWith("room-test-"));
   return null;
 }
 
@@ -140,16 +160,17 @@ export function openSyntheticMeetingRecord(stored, { officeId, roomId }) {
  * Only task records can be opened this way. (Event records are stored as given,
  * keyed by the same room columns; office-account-task-board.mjs checks them.)
  */
-export function openSyntheticTaskRecord(stored, { officeId, roomId }, record) {
+export function openSyntheticTaskRecord(stored, { officeId, roomId, meetingTaskRecords = false }, record) {
   if (!matches(RECORD, record, MAX_KEY_BYTES) || !record.startsWith("task:")) return undefined;
-  return openRecord(stored, { schema: ENVELOPE, environment: "test", officeId, roomId }, record, checkFor(record));
+  const partition = { schema: ENVELOPE, environment: "test", officeId, roomId };
+  return openRecord(stored, partition, record, checkFor(record, partition, undefined, meetingTaskRecords));
 }
 
 /**
  * `storage.transaction(work)` is the backend adapter. See ROOM-STORAGE-PORT.md
  * for what it must guarantee.
  */
-export function createRoomStoragePort({ storage, environment, officeId, roomId, enabled = false, meetingRecordCheck } = {}) {
+export function createRoomStoragePort({ storage, environment, officeId, roomId, enabled = false, meetingRecordCheck, meetingTaskRecords = false } = {}) {
   if (
     typeof storage?.transaction !== "function" ||
     environment !== "test" ||
@@ -158,6 +179,8 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
   ) {
     throw new TypeError("A storage and an explicit synthetic test office and room are required");
   }
+  if (typeof meetingTaskRecords !== "boolean" || meetingTaskRecords && !officeId.startsWith("office-test-"))
+    throw new TypeError("Meeting task records need the explicit real-seat Test partition");
   // IDs cannot contain ":", so two partitions can never produce the same prefix.
   const prefix = `office:v2:test:${officeId}:${roomId}:`;
   const grantPrefix = officeId.startsWith("office-test-") ? "grant:grant-seat-" : "grant:grant-syn-";
@@ -211,7 +234,7 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
         const handle = Object.freeze({
           get: record => run(async () => {
             const key = keyFor(record);
-            const check = checkFor(record, partition, meetingRecordCheck);
+            const check = checkFor(record, partition, meetingRecordCheck, meetingTaskRecords);
             return check ? read(key, record, check) : tx.get(key);
           }),
           put: (record, value) => run(async () => {
@@ -220,11 +243,17 @@ export function createRoomStoragePort({ storage, environment, officeId, roomId, 
             const copy = structuredClone(value);
             // get() returns undefined for a missing record, so it cannot be stored.
             if (copy === undefined) reject("Invalid room record value");
-            const check = checkFor(record, partition, meetingRecordCheck);
+            const check = checkFor(record, partition, meetingRecordCheck, meetingTaskRecords);
             if (!check) return tx.put(key, copy);
             if (!check(copy)) reject("Invalid room record value");
             // A damaged record stays as evidence instead of being replaced.
-            await read(key, record, check);
+            const prior = await read(key, record, check);
+            // A v2 link and its assignment/acceptance are immutable, even if a
+            // future internal caller bypasses the task transitions accidentally.
+            if (prior && record.startsWith("task:") && [prior.schema, copy.schema].includes("ai-office.task.v2")) {
+              const fixed = task => JSON.stringify([task.schema, task.taskId, task.title, task.assignee, task.acceptance, task.dependsOn, task.meeting]);
+              if (fixed(prior) !== fixed(copy)) reject("Invalid persisted meeting task replacement");
+            }
             if (rejected) throw rejected;
             return tx.put(key, { ...partition, record, value: copy });
           }),

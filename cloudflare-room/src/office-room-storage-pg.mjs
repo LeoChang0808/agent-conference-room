@@ -123,9 +123,9 @@ function roomBackend(pool, scope) {
   };
 }
 
-export function createPgRoomStoragePort({ pool, environment, officeId, roomId, enabled = false } = {}) {
+export function createPgRoomStoragePort({ pool, environment, officeId, roomId, enabled = false, meetingRecordCheck, meetingTaskRecords = false } = {}) {
   if (typeof pool?.connect !== "function") throw new TypeError("An injected pool is required");
   const scope = { environment, officeId, roomId };
   // The port validates the scope and refuses a disabled call before any connect.
-  return createRoomStoragePort({ storage: roomBackend(pool, scope), ...scope, enabled });
+  return createRoomStoragePort({ storage: roomBackend(pool, scope), ...scope, enabled, meetingRecordCheck, meetingTaskRecords });
 }

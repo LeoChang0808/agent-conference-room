@@ -25,7 +25,8 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OfficeAuthError } from "./office-auth-fixture.mjs";
-import { AGENTS } from "./office-task-model.mjs";
+import { AGENTS, MEETING_EXECUTION_LIMIT } from "./office-task-model.mjs";
+import { readCurrentMeetingDecisionForDispatch } from "./office-room-meeting-thread.mjs";
 import { createRoomTaskService } from "./office-room-task-service.mjs";
 
 export const SEAT_SCOPES = Object.freeze(["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"]);
@@ -300,13 +301,18 @@ const projections = {
  * `requestsPerMinute` must stay within SEAT_LIMIT_BOUNDS.
  */
 export function createSeatCredentialTaskGate({ openStore, environment, officeId, roomId, now, limits, requestsPerMinute,
-  cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint, internalMeetingAuthority = false } = {}) {
+  cursorTtlMs, enabled = false, profile: profileName = "synthetic", checkpoint, internalMeetingAuthority = false,
+  meetingTasks = false, internalMeetingTaskCreate = false } = {}) {
   checkScope({ environment, officeId, roomId, now, openStore });
   const profile = profileOf(profileName), fenced = profile.namespace === "test-seat";
   if (fenced !== (typeof checkpoint?.read === "function")) {
     throw new TypeError("A real-seat Test gate needs its external checkpoint; a synthetic gate takes none");
   }
   if (internalMeetingAuthority === true && !fenced) throw new TypeError("Meeting authority requires a real-seat Test gate");
+  if (typeof meetingTasks !== "boolean" || typeof internalMeetingTaskCreate !== "boolean" ||
+    meetingTasks && !fenced || internalMeetingTaskCreate && !meetingTasks) {
+    throw new TypeError("Meeting task creation needs an explicit real-seat Test gate");
+  }
   if (!object(limits) || !integer(limits.maxAuditEntries, 1) || limits.maxAuditEntries > SEAT_LIMIT_BOUNDS.maxAuditEntries ||
     !integer(requestsPerMinute, 1) || requestsPerMinute > SEAT_LIMIT_BOUNDS.requestsPerMinute ||
     !integer(cursorTtlMs, 1) || cursorTtlMs > SEAT_LIMIT_BOUNDS.cursorTtlMs) {
@@ -452,6 +458,14 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       return { transaction: work => port.transaction(async tx => {
         const { value, at } = await admit(tx, digest, seat, grantRef, scope, request, skip, cursor);
         const outcome = await work(tx);
+        if (meetingTasks && name === "write" && outcome.result &&
+          (await tx.get("task:" + request.taskId))?.schema === "ai-office.task.v2") {
+          // A linked seat's write must still hold its current authority at return.
+          await fence(tx);
+          const last = await liveCredential(tx, digest);
+          if (!last || last.value.seat !== seat || !last.value.scopes.includes(scope)) unauthenticated();
+          await fence(tx);
+        }
         if (!rule) return outcome;
         // The task model's own transaction result: { result } or { rejected }.
         sound(exact(outcome, ["result"]) || exact(outcome, ["rejected"]));
@@ -460,7 +474,7 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
       }) };
     };
     const model = createRoomTaskService({ openStore: guarded, environment, officeId, roomId, now, limits, enabled,
-      namespace: profile.namespace });
+      namespace: profile.namespace, meetingTasks });
     const result = await model[name]({ environment, officeId, roomId, grantRef, kind: "agent", seat }, request);
     return projections[name](result);
   };
@@ -481,46 +495,88 @@ export function createSeatCredentialTaskGate({ openStore, environment, officeId,
     if (!grant || grant.revoked || !(at < grant.expiresAt) || grant.kind !== "agent" || grant.seat !== value.seat) return null;
     return { value, grant };
   }
+  async function inspectInTx(tx, bearer) {
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
+    await fence(tx);
+    const found = await liveCredential(tx, digestOf(bearer));
+    if (!found) unauthenticated();
+    const { value, grant } = found;
+    return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))),
+      expiresAt: Math.min(value.expiresAt, grant.expiresAt) });
+  }
   async function inspect(bearer) {
     if (enabled !== true) fail("E_FEATURE_DISABLED", 403);
     if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
-    const digest = digestOf(bearer);
-    return lookupStore.transaction(async tx => {
-      await fence(tx);
-      const found = await liveCredential(tx, digest);
-      if (!found) unauthenticated();
-      const { value, grant } = found;
-      return Object.freeze({ seat: value.seat, scopes: Object.freeze(SEAT_SCOPES.filter(s => value.scopes.includes(s))),
-        expiresAt: Math.min(value.expiresAt, grant.expiresAt) });
-    });
+    return lookupStore.transaction(tx => inspectInTx(tx, bearer));
   }
 
   /** Internal-only Test snapshot, enabled explicitly for the joined meeting transaction.
-   * The acting bearer must be valid; other seats' epochs are returned only when their
-   * active credential AND grant are valid now and authorize a meeting write.
-   * Null means absent/expired/revoked, never a guessed epoch. The room generation is
-   * fenced before and after reading the snapshot. Do not expose this method as a tool.
+   * Null means absent/expired/revoked, never a guessed epoch.
    */
+  async function authorityInTx(tx, bearer) {
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
+    await fence(tx);
+    const generation = await room.generation(tx);
+    const at = now();
+    const actor = await liveCredential(tx, digestOf(bearer), at);
+    if (!actor) unauthenticated();
+    const epochs = {};
+    for (const seat of ["dot", "claude", "grok"]) {
+      const active = await room.active(tx, seat);
+      const found = active && await liveCredential(tx, active.digest, at);
+      epochs[seat] = found?.value.seat === seat && found.value.epoch === active.epoch &&
+        found.value.scopes.includes("office.task:write") ? active.epoch : null;
+    }
+    await fence(tx);
+    return Object.freeze({ generation, epochs: Object.freeze(epochs) });
+  }
   async function meetingAuthority(bearer) {
     if (enabled !== true || internalMeetingAuthority !== true || !fenced) fail("E_FEATURE_DISABLED", 403);
     if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
-    return lookupStore.transaction(async tx => {
-      await fence(tx);
-      const generation = await room.generation(tx);
-      const at = now();
-      const actor = await liveCredential(tx, digestOf(bearer), at);
-      if (!actor) unauthenticated();
-      const epochs = {};
-      for (const seat of ["dot", "claude", "grok"]) {
-        const active = await room.active(tx, seat);
-        const found = active && await liveCredential(tx, active.digest, at);
-        epochs[seat] = found?.value.seat === seat && found.value.epoch === active.epoch &&
-          found.value.scopes.includes("office.task:write") ? active.epoch : null;
-      }
-      await fence(tx);
-      return Object.freeze({ generation, epochs: Object.freeze(epochs) });
-    });
+    return lookupStore.transaction(tx => authorityInTx(tx, bearer));
   }
+
+  /** Internal server call ONLY, on an existing joined room port transaction.
+   * No nested transaction/commit: all checks and the model writes use roomTx.
+   * The caller must propagate failure and commit the whole request once.
+   * Gate ordinary write/read methods never gain this creation capability.
+   */
+  async function createMeetingTask(bearer, input, roomTx) {
+    if (enabled !== true || !internalMeetingTaskCreate || !meetingTasks || !fenced) fail("E_FEATURE_DISABLED", 403);
+    if (typeof roomTx?.get !== "function" || typeof roomTx.put !== "function") throw new TypeError("An already-held joined room transaction is required");
+    const request = jsonOnly(input);
+    if (!exact(request, ["requestId", "ordinal"]) || typeof request.requestId !== "string" ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request.requestId) ||
+      !Number.isSafeInteger(request.ordinal) || request.ordinal < 1 || request.ordinal > MEETING_EXECUTION_LIMIT) invalid();
+    if (typeof bearer !== "string" || !profile.bearer.test(bearer)) unauthenticated();
+    const digest = digestOf(bearer), scope = { environment, officeId, roomId };
+    const proofTx = { get: roomTx.get, inspect: token => inspectInTx(roomTx, token), authority: token => authorityInTx(roomTx, token) };
+    // The entire decided plan must fit the existing execution cap, and every
+    // projected workstream is scanned before any task write (never truncate).
+    const initial = await readCurrentMeetingDecisionForDispatch({ scope, requestId: request.requestId, bearer, tx: proofTx });
+    if (initial.decision.workstreams.length > MEETING_EXECUTION_LIMIT ||
+      request.ordinal > initial.decision.workstreams.length) fail("E_MEETING_PLAN_LIMIT", 409);
+    if (holdsMaterial(initial.decision.workstreams, [], new Set(await room.index(roomTx)), profile)) fail("E_CREDENTIAL_CONTENT", 400);
+    const found = await liveCredential(roomTx, digest);
+    if (!found || found.value.seat !== "dot") unauthenticated();
+    const { seat, grantRef } = found.value;
+    await admit(roomTx, digest, seat, grantRef, "office.task:write", request, [], null);
+    const model = createRoomTaskService({
+      ...scope, now, limits, enabled: true, namespace: profile.namespace, meetingTasks: true,
+      // Never call lookupStore/openStore here: this model's entire store is the
+      // already-held transaction, including its audit/inbox/outbox writes.
+      openStore: () => ({ transaction: work => work(roomTx) }),
+      meetingDecisionReader: async (tx, id) => {
+        if (tx !== roomTx || id !== request.requestId) fail("E_FORBIDDEN", 403);
+        return readCurrentMeetingDecisionForDispatch({ scope, requestId: id, bearer, tx: proofTx, expected: initial });
+      },
+    });
+    const result = await model.createMeetingTask({ ...scope, grantRef, kind: "agent", seat }, request);
+    await readCurrentMeetingDecisionForDispatch({ scope, requestId: request.requestId, bearer, tx: proofTx, expected: initial });
+    return projections.write(result);
+  }
+
   return Object.freeze({ ...Object.fromEntries(Object.keys(OPERATION_SCOPE).map(name => [name, operation(name)])), inspect,
-    ...(internalMeetingAuthority === true ? { meetingAuthority } : {}) });
+    ...(internalMeetingAuthority === true ? { meetingAuthority } : {}),
+    ...(internalMeetingTaskCreate ? { createMeetingTask } : {}) });
 }

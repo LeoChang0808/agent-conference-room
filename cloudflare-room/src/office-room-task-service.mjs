@@ -22,12 +22,12 @@ const forbidden = () => { throw new OfficeAuthError("E_FORBIDDEN", 403); };
 
 /** `openStore(scope)` returns the room storage port for exactly that scope. */
 export function createRoomTaskService({ openStore, environment, officeId, roomId, now, limits, enabled = false, observedHandoffs = false,
-  namespace = "synthetic" } = {}) {
-  const store = openStore({ environment, officeId, roomId, enabled });
+  namespace = "synthetic", meetingTasks = false, meetingDecisionReader } = {}) {
+  const store = openStore({ environment, officeId, roomId, enabled, ...(meetingTasks ? { meetingTaskRecords: true } : {}) });
   // observedHandoffs is a server option for the local Test import only; see office-room-observed-handoff.mjs.
   const model = createOfficeTaskModel({
     contract: "room-v2", environment, officeId, roomId, store, now, limits,
-    rateGate: null, staleAfterMs: null, enabled, observedHandoffs, namespace,
+    rateGate: null, staleAfterMs: null, enabled, observedHandoffs, namespace, meetingTasks, meetingDecisionReader,
   });
   // Synthetic grant setup never reaches a real-seat Test room; its grants come only from the seat operator.
   const setupOnly = () => { if (namespace !== "synthetic") throw new TypeError("Test-seat grants come only from the seat operator"); };
