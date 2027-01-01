@@ -27,3 +27,32 @@ Before any guarded real Test deployment:
 4. Prove expiry/kill/restart/reviewed rotation behavior at the actual guard lifecycle, origin-only TLS verify_full with mandatory client certificate, and zero denied side effects. Container bind policy (privileged port threshold), health and restart fail-closed behavior must be verified on the exact deployment image/namespace. No live public ingress, Cloudflare token, provider identity or Production is authorized.
 
 See [the pinned bootstrap feasibility note](n7-cloudflared-2026.12.0-constrained-bootstrap.md) and [endpoint policy](n7-egress-endpoint-policy.md).
+
+## Additional offline resolver mount preflight
+
+Verified with the already cached official ARM64 Cloudflared 2026.12.0 image (local image ID `sha256:9279d09c5f587cdbab2ae8caceb5ea6a9b887e003973d8af2056177e51ff5640`), and a **created, never started** holder using network-none. The connector container was created with `--network container:<holder-id> --read-only --cap-drop ALL` and an explicit bind mount read-only to `/etc/resolv.conf`. The file contains exactly 21 bytes (`nameserver 127.0.0.1\n`), SHA-256 `388b5f50173389e3c7648e1c2180883dd1c27ae7739f7b9f9de82b293f3a3b6f`. Docker inspect reported both containers created, connector HostConfig shared holder network, bind Mounts RW=false, read-only root filesystem, and ResolvConfPath matching the specified file. Docker cp from the stopped connector's /etc/resolv.conf matched the exact file byte-for-byte. Both containers were removed. No daemon, token, real DNS or external network was involved.
+
+Reproducible stopped-container-only commands, using an isolated temporary folder:
+
+```sh
+set -eu
+tmp=$(mktemp -d)
+printf 'nameserver 127.0.0.1\n' > "$tmp/resolv.conf"
+chmod 444 "$tmp/resolv.conf"
+holder=''
+connector=''
+trap '[ -z "$connector" ] || docker rm "$connector"; [ -z "$holder" ] || docker rm "$holder"; rm -r "$tmp"' EXIT
+holder=$(docker create --pull never --network none --read-only --cap-drop ALL \
+  --entrypoint /bin/true sha256:23ff35f292070c12da559578d0102357f91d5d0b43865be84d75df42d528b19e)
+connector=$(docker create --pull never --network "container:$holder" --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --mount "type=bind,src=$tmp/resolv.conf,dst=/etc/resolv.conf,readonly" \
+  sha256:9279d09c5f587cdbab2ae8caceb5ea6a9b887e003973d8af2056177e51ff5640 --version)
+docker inspect --format '{{.State.Status}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{json .Mounts}}' "$connector"
+docker cp "$connector:/etc/resolv.conf" "$tmp/copied.conf"
+cmp "$tmp/resolv.conf" "$tmp/copied.conf"
+```
+
+A separate opt-in regression `system-resolver.test.mjs` was run in the pinned Node QA image using a fresh standalone network-none namespace, read-only root, cap-drop ALL, no-new-privileges and the identical /etc/resolv.conf read-only bind. It checks actual /proc/self/mountinfo (ro), exact contents, c-ares default server list, real c-ares Lookup SRV/A/TXT/AAAA NODATA/unknown REFUSED and libc getaddrinfo A via the fixed loopback responder. This passed along with the packet and endpoint tests: 15/15, zero skips. Use `FIXED_DNS_SYSTEM_TEST=1 FIXED_DNS_LOOPBACK_TEST=1 node --test --test-concurrency=1 ...` for the three test files, only within a disposable network-none container; the serialized execution avoids overlapping UDP/53 listeners. No host test is implied. Synthetic names and addresses are never used by a network client as an egress destination.
+
+**Limits:** No cached Go toolchain was found (host standard paths and cached golang images checked); no downloads. The running Node test is not the Cloudflared runtime, not Go net.Resolver, and not a running shared-holder namespace. The stopped-container check proves mount configuration/file visibility before start, not the actual active Cloudflared namespace or connector networking. A future guarded controlled canary must independently confirm the effective runtime mount, exclusive namespace, firewall and exact Cloudflared resolver requests, no DNS outside the local responder, no TCP fallback, and shutdown/expiry. The host-side temporary mount source was immutable by convention (mode 0444), not proof of a trusted deployment ownership/anti-replacement policy. No real Tunnel authorization is inferred.
