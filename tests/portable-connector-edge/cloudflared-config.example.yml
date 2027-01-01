@@ -1,0 +1,25 @@
+# Example only, for the external Test connector (see cloudflare-room/EXTERNAL-TEST-CONNECTOR.md).
+# No compose file, image or script uses it. It holds no tunnel ID, credentials file or token,
+# and the hostname is a reserved .invalid placeholder. Leo creates the tunnel and the one Test
+# hostname himself after approving it, then replaces the three placeholders below.
+tunnel: TUNNEL-UUID-PLACEHOLDER
+credentials-file: /etc/cloudflared/TUNNEL-UUID-PLACEHOLDER.json
+no-autoupdate: true
+protocol: quic
+ingress:
+  # Stage 1, Grok Bot with a static per-seat bearer header: the MCP path only.
+  - hostname: office-test.example.invalid
+    path: ^/mcp$  # grok-only
+    service: http://office-connector-edge:8790
+    originRequest:
+      connectTimeout: 10s
+      noHappyEyeballs: true
+  # Stage 2, add Claude Duet's OAuth pairing front: replace the rule above with this one.
+  # - hostname: office-test.example.invalid
+  #   path: ^/(mcp|authorize|token|\.well-known/oauth-protected-resource/mcp|\.well-known/oauth-authorization-server)$  # duet-oauth
+  #   service: http://office-connector-edge:8790
+  #   originRequest:
+  #     connectTimeout: 10s
+  #     noHappyEyeballs: true
+  # Everything else, every other hostname and path included, ends at the tunnel.
+  - service: http_status:404
