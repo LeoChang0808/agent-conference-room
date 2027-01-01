@@ -1,0 +1,87 @@
+# 真席位 Test 的常駐執行包（Docker、只在內部網路）
+
+這是給第一個可用 Test 用的常駐版本，不是再一個 tmpfs fixture：資料庫、checkpoint、祕密和 kill switch 都放在各自的持久 named volume，停掉、重開機都還在。啟動、停止、發席位都要有人下指令；沒有自動發席位、沒有對外 port、沒有出口連線，gateway 預設關閉。既有的 `tests/` 與 `cloudflare-room/` 檔案都沒有改。
+
+## 容器
+
+| 容器 | 網路 | 做什麼 |
+|---|---|---|
+| `postgres` | `db` | PostgreSQL 17.12（固定 digest），資料在 `pgdata` volume。只有 `seat_test` 一個使用者；網路連線只接受 `db` 網段並要 scram 密碼。 |
+| `core` | `db` | 讀設定、資料庫密碼和 link 金鑰，在 `/link/core.sock`（Unix socket，0600）提供 package A 的內部 seat gate。不在任何 gateway 碰得到的網路上。 |
+| `mcp-gateway` | `edge`（別名 `mcp-edge`） | P2 gateway，只在 `edge` 網路的 `mcp-edge:8080` 聽；經 socket 問 core。`AI_OFFICE_GATEWAY_ENABLED` 預設 `"false"`，這時每個請求都 503。 |
+| `operator` | `db` | 只在 `operator` profile，`run --rm` 一次一個指令：init、kill switch、發／撤席位、reconcile、reset-all。 |
+| `probe` | `edge` | 只給測試用（`probe` profile），從 stdin 收 fixture bearer，經 gateway 跑固定檢查。 |
+
+兩個網路都是 `internal: true`。core 和 gateway 沒有共用網路，之間只有 `link` 這個記憶體型 volume 裡的 Unix socket。所有容器以 UID 999、唯讀根檔案系統、`cap_drop: ALL`、`no-new-privileges`、`restart: "no"` 執行，沒有 `ports`、`expose`、`env_file`。
+
+## core 與 gateway 之間
+
+選 Unix domain socket 邊界，不做 TLS：bearer 只經過 socket 檔，從不上任何網路，所以不需要加密傳輸。socket 目錄 0700、socket 0600、兩邊都是 UID 999；路徑上有別的東西（不是自己留下的 socket）就拒絕啟動（`E_SOCKET_PATH_TAKEN`），權限不對也拒絕（`E_SOCKET_UNSAFE`）。package A 的 HMAC 簽章仍然在，用來認 gateway 身分和防重放，不是用來保密。
+
+## Volume
+
+| volume | 寫 | 讀 | 內容 |
+|---|---|---|---|
+| `pgdata` | postgres、operator（init） | | 資料庫。備份只備這個。 |
+| `checkpoint` | operator | core（唯讀） | 設定、P1 checkpoint、operator lock。不在資料庫備份裡。 |
+| `db-secret` | operator（init） | core（唯讀） | 資料庫密碼，0600。 |
+| `link-secret` | operator（init） | core、gateway（唯讀） | service identity（keyId 與 32 bytes secret），0600。 |
+| `control` | operator | core、gateway（唯讀） | kill switch：有 `kill` 檔就停，讀不到目錄也當作停。init 時就打開。 |
+| `link` | core | gateway | 記憶體型（`size=1m,uid=999,gid=999,mode=0700`），只放 socket。 |
+
+映像在 `USER 999` 前先建好 `/state`、`/secrets/db`、`/secrets/link`、`/control`、`/link`（999 擁有、0700），所以新的 named volume 一開始就是 owner-only。祕密檔只寫一次（`wx`、0600、fsync），讀的時候檢查是一般檔案、權限沒開給別人、擁有者是自己、只有一個連結。資料庫、checkpoint、設定和祕密檔裡都沒有原始 bearer，只有 digest。
+
+## 操作（在主機上）
+
+```sh
+node ops/seat-test-runtime/ops.mjs build
+node ops/seat-test-runtime/ops.mjs init --office office-test-<名> --room room-test-<名>
+node ops/seat-test-runtime/ops.mjs start        # up -d --wait postgres core mcp-gateway
+node ops/seat-test-runtime/ops.mjs stop
+node ops/seat-test-runtime/ops.mjs restart
+node ops/seat-test-runtime/ops.mjs status
+node ops/seat-test-runtime/ops.mjs kill on|off|status
+node ops/seat-test-runtime/ops.mjs seat issue dot|claude|grok <1-24 小時>
+node ops/seat-test-runtime/ops.mjs seat revoke dot|claude|grok
+node ops/seat-test-runtime/ops.mjs reconcile
+node ops/seat-test-runtime/ops.mjs reset-all
+```
+
+`--project <名>` 可以放在最前面換 compose 專案名（預設 `ai-office-seat-test`）。`ops.mjs` 每個指令只對應一個固定的 `docker compose` 參數組，不會 `down`、不會刪 volume、不會發布 port。`init` 印 `initialized <office> <room>; kill switch on; no seat issued`；第二次 init 回 `refused E_ALREADY_INITIALIZED`；房間名不是 `office-test-*`／`room-test-*` 回 `refused E_ROOM_INVALID`。`seat issue` 把 bearer 印一次到下指令那個人的終端機（`bearer aot_…`），`run --rm` 的容器結束就被移除。
+
+就算 `kill off`，gateway 也要另外把 `AI_OFFICE_GATEWAY_ENABLED` 設成 `"true"`（`compose.gateway-enabled.json` 這個 override）才會收請求；這一步留給之後使用者核准。gateway 只在內部 `edge` 網路，本包不做任何對外入口。
+
+## 備份、還原與隔離
+
+- 備份：`stop` 之後複製 `pgdata`。checkpoint、祕密和 kill switch 不在備份裡。
+- 還原比較舊的資料庫後，checkpoint 的 generation 比資料庫新，P1 gate 把每個席位擋下（全部 401，隔離）。
+- 解除隔離：`reset-all`，再重新 `seat issue` 三席。舊任務還讀得到，舊 bearer 仍然無效。
+
+## 給 Dot 的 Docker 檢查
+
+```sh
+node ops/seat-test-runtime/docker-recovery.mjs
+```
+
+它用隨機專案名 `ai-office-ops-test-<8 hex>`，照順序 build、init、start、確認 gateway 關閉時全部 503、`kill off`、發三席、跑三席流程（各讀自己的、跨席 `E_FORBIDDEN`）、重開後還讀得到、停機備份 `pgdata` 到另一個測試 volume、撤 Grok、還原到第三個測試 volume、確認全部被擋、`reset-all`、重發、流程與舊任務都通過、kill on 時 503、off 後恢復。這個測試專案（也只有它）用 `compose.gateway-enabled.json` 開 gateway。bearer 只留在腳本記憶體，經 stdin 給 probe，不印出來。
+
+預期 marker 依序是：`seat_runtime_test_project …`、`seat_runtime_init_ok`、`seat_runtime_three_seats_ok`、`seat_runtime_restart_ok`、`seat_runtime_restore_quarantined`、`seat_runtime_reset_reissue_ok`、`seat_runtime_kill_switch_ok`、`seat_runtime_docker_passed`。失敗時印 `seat_runtime_docker_failed …` 或 `seat_runtime_check_failed …`，exit 1。
+
+腳本不刪任何東西，最後一行 `seat_runtime_test_volumes_kept` 列出它留下的測試 volume，清不清理由 Dot 決定。
+
+## 本機測試
+
+```sh
+node --test ops/seat-test-runtime/runtime.test.mjs
+ROOM_PG_BIN=/usr/lib/postgresql/<版本>/bin node --test ops/seat-test-runtime/runtime-pg.integration.mjs   # 非 root
+```
+
+`runtime.test.mjs` 不需要 Docker：檢查 owner-only 檔案、kill switch 檔、socket 權限、`ops.mjs` 的參數組、compose 拓樸與 volume 掛載、Dockerfile 複製清單、恢復腳本不刪東西。`runtime-pg.integration.mjs` 在真的 PostgreSQL 上跑 init、發席、重開、備份還原隔離、reset-all、kill switch，但用 repo 的最小 PG client（socket trust），沒有走密碼 TCP 登入。
+
+## 限制
+
+- 這次交付時 Docker、PostgreSQL 17 和 `pg` 8.23.1 的密碼 TCP 登入都沒有在這裡跑過（這台沒有 Docker daemon，只有 PostgreSQL 16）；`docker compose config` 有驗過。
+- 沒有做 TLS／mTLS；邊界是同一台主機上的 Unix socket，core 和 gateway 必須在同一個 Docker 主機。
+- 單一實例，沒有高可用或自動備份排程。
+- package B 的 owner task-board 沒有掛進來。
+- 對外入口、真的 provider 授權和公開 Test gateway 都不在本包，留待使用者核准。

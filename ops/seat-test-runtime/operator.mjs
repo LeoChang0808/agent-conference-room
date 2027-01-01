@@ -1,0 +1,104 @@
+// The local operator of the operational Test runtime. It runs in a one-off
+// container (`docker compose run --rm operator ...`), never on a network path.
+//
+//   init --office office-test-<name> --room room-test-<name>
+//       Once per set of volumes: owner-only secrets, the engaged kill switch,
+//       the database cluster, the room and its external checkpoint. No seat is
+//       issued. Refused if anything from an earlier init is present.
+//   kill on | off | status
+//   seat issue <dot|claude|grok> <hours 1-24> | seat revoke <seat> | reconcile | reset-all
+//       The seat operator of the real-seat Test authority, with the running
+//       database. issue prints the bearer once; nothing stores it.
+//
+// Output is one line per result; errors print their code only.
+import { lstat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
+import { createSeatCheckpoint, createSeatOperator } from "../../cloudflare-room/src/office-room-seat-authority.mjs";
+import { runSeatOperatorCommand } from "../../cloudflare-room/src/office-room-seat-operator-cli.mjs";
+import { checkRoom, configText, killSwitchAt, newLinkKey, newPassword, ownerDirectory, readConfig, readOwnerFile, setKill,
+  writeOwnerFile } from "./files.mjs";
+import { initCluster, socketQuery, startCluster } from "./pg-cluster.mjs";
+import { DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
+
+const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
+  "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all";
+const coded = code => Object.assign(new Error(code), { code });
+const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
+
+async function init(room, { paths, bin, Pool, out }) {
+  checkRoom(room);
+  if (await exists(paths.config)) throw coded("E_ALREADY_INITIALIZED");
+  // Anything left from an interrupted init means these volumes are not fresh.
+  for (const path of [paths.checkpoint, paths.dbSecret, paths.linkSecret]) if (await exists(path)) throw coded("E_PARTIAL_INIT");
+  await ownerDirectory(paths.state);
+  await setKill(paths.control, true);
+  const password = newPassword();
+  await writeOwnerFile(paths.dbSecret, password);
+  await writeOwnerFile(paths.linkSecret, JSON.stringify(newLinkKey()));
+  await ownerDirectory(paths.run);
+  await initCluster({ bin, pgData: paths.pgData, runDir: paths.run, password });
+  const server = await startCluster({ bin, pgData: paths.pgData, socketDir: paths.run, listen: "", Pool });
+  try {
+    await socketQuery(Pool, paths.run, "postgres", "CREATE DATABASE " + DATABASE);
+    const schema = readFileSync(new URL("../../cloudflare-room/schema/office-room-storage-postgres.sql", import.meta.url), "utf8");
+    for (const sql of schema.replace(/^\s*--.*$/gm, "").split(";").map(s => s.trim()).filter(Boolean)) {
+      await socketQuery(Pool, paths.run, DATABASE, sql);
+    }
+    const pool = new Pool({ host: paths.run, port: 5432, user: DB_USER, database: DATABASE, max: 2 });
+    pool.on?.("error", () => {});
+    try {
+      await seatOperator(room, { paths, pool }).init();
+    } finally {
+      await pool.end();
+    }
+  } finally {
+    await server.stop();
+  }
+  await writeOwnerFile(paths.config, configText(room));
+  out(`initialized ${room.officeId} ${room.roomId}; kill switch on; no seat issued`);
+}
+
+function seatOperator(room, { paths, pool, now = Date.now }) {
+  return createSeatOperator({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...checkRoom(room), now,
+    checkpoint: createSeatCheckpoint({ path: paths.checkpoint, ...checkRoom(room) }), lockPath: paths.lock, lockWaitMs: 10000,
+    enabled: true });
+}
+
+/** Returns the exit code: 0 done, 1 refused or failed, 2 usage. */
+export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/bin", Pool, db = DB_HOST, stdout, stderr, now }) {
+  const out = line => stdout.write(line + "\n");
+  const usage = () => { stderr.write(USAGE + "\n"); return 2; };
+  try {
+    const [command, ...rest] = args;
+    if (command === "init") {
+      if (rest.length !== 4 || rest[0] !== "--office" || rest[2] !== "--room") return usage();
+      Pool ??= (await import("pg")).default.Pool;
+      await init({ officeId: rest[1], roomId: rest[3] }, { paths, bin, Pool, out });
+      return 0;
+    }
+    if (command === "kill") {
+      if (rest.length !== 1 || !["on", "off", "status"].includes(rest[0])) return usage();
+      await readConfig(paths.config);
+      if (rest[0] !== "status") await setKill(paths.control, rest[0] === "on");
+      out("kill switch " + (killSwitchAt(paths.control)() ? "on" : "off"));
+      return 0;
+    }
+    const seatArgs = command === "seat" ? rest : [command, ...rest];
+    const valid = (seatArgs[0] === "issue" && seatArgs.length === 3) || (seatArgs[0] === "revoke" && seatArgs.length === 2) ||
+      (["reconcile", "reset-all"].includes(seatArgs[0]) && seatArgs.length === 1 && command !== "seat");
+    if (!valid || (command === "seat" && !["issue", "revoke"].includes(seatArgs[0]))) return usage();
+    const room = await readConfig(paths.config);
+    Pool ??= (await import("pg")).default.Pool;
+    const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
+    pool.on?.("error", () => {});
+    try {
+      return await runSeatOperatorCommand(seatArgs, { operator: seatOperator(room, { paths, pool, now }), stdout, stderr });
+    } finally {
+      await pool.end();
+    }
+  } catch (error) {
+    stderr.write(`refused ${typeof error?.code === "string" && /^E_[A-Z_]+$/.test(error.code) ? error.code : "E_OPERATOR_FAILED"}\n`);
+    return 1;
+  }
+}

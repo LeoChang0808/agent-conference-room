@@ -1,0 +1,9 @@
+{
+  "services": {
+    "mcp-gateway": {
+      "environment": {
+        "AI_OFFICE_GATEWAY_ENABLED": "true"
+      }
+    }
+  }
+}

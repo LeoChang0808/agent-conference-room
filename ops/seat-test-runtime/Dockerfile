@@ -1,0 +1,41 @@
+# Operational Test runtime image: one image, one role per container (see compose.json).
+# Dependencies come from the existing pinned pg-only lockfile; nothing else is installed.
+# The mount points are made here, owned by 999 with mode 0700, so that each new named
+# volume starts owner-only for the runtime user.
+FROM docker.io/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS dependencies
+WORKDIR /runner
+COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
+RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+
+FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS seat-test-runtime
+RUN mkdir -p /state /secrets/db /secrets/link /control /link \
+ && chown 999:999 /state /secrets/db /secrets/link /control /link \
+ && chmod 0700 /state /secrets/db /secrets/link /control /link
+WORKDIR /runner
+COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
+COPY --from=dependencies /runner/node_modules ./node_modules
+COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
+COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
+COPY cloudflare-room/src/office-core-seat-gate-client.mjs cloudflare-room/src/office-core-seat-gate-client.mjs
+COPY cloudflare-room/src/office-core-seat-gate.mjs cloudflare-room/src/office-core-seat-gate.mjs
+COPY cloudflare-room/src/office-core-service-identity.mjs cloudflare-room/src/office-core-service-identity.mjs
+COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
+COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs
+COPY cloudflare-room/src/office-room-seat-credential.mjs cloudflare-room/src/office-room-seat-credential.mjs
+COPY cloudflare-room/src/office-room-seat-operator-cli.mjs cloudflare-room/src/office-room-seat-operator-cli.mjs
+COPY cloudflare-room/src/office-room-storage-pg.mjs cloudflare-room/src/office-room-storage-pg.mjs
+COPY cloudflare-room/src/office-room-storage-port.mjs cloudflare-room/src/office-room-storage-port.mjs
+COPY cloudflare-room/src/office-room-task-service.mjs cloudflare-room/src/office-room-task-service.mjs
+COPY cloudflare-room/src/office-task-model.mjs cloudflare-room/src/office-task-model.mjs
+COPY ops/seat-test-runtime/files.mjs ops/seat-test-runtime/files.mjs
+COPY ops/seat-test-runtime/layout.mjs ops/seat-test-runtime/layout.mjs
+COPY ops/seat-test-runtime/link.mjs ops/seat-test-runtime/link.mjs
+COPY ops/seat-test-runtime/operator.mjs ops/seat-test-runtime/operator.mjs
+COPY ops/seat-test-runtime/pg-cluster.mjs ops/seat-test-runtime/pg-cluster.mjs
+COPY ops/seat-test-runtime/probe.mjs ops/seat-test-runtime/probe.mjs
+COPY ops/seat-test-runtime/role.mjs ops/seat-test-runtime/role.mjs
+COPY ops/seat-test-runtime/roles.mjs ops/seat-test-runtime/roles.mjs
+ENV HOME=/tmp TMPDIR=/tmp
+USER 999:999
+ENTRYPOINT ["/usr/local/bin/node", "/runner/ops/seat-test-runtime/role.mjs"]
+CMD []
