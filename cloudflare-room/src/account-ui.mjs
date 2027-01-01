@@ -588,9 +588,15 @@ async function sendTaskRequest() {
       body:JSON.stringify({ requestKey:taskIntent.key, title, description }) });
   } catch { taskNotice = "taskRetry"; return; }
   if (response.status === 201 || response.status === 200) {
-    let replayed = false;
-    try { replayed = (await response.json()).replayed === true; } catch { replayed = false; }
-    taskNotice = replayed ? "taskAlready" : "taskSent";
+    let result;
+    try { result = await response.json(); } catch { taskNotice = "taskRetry"; return; }
+    // A status code alone does not prove which request committed. Keep the
+    // idempotency key and entered text if the response is malformed.
+    if (!result || typeof result.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(result.requestId) ||
+        typeof result.createdAt !== "string" || !Number.isFinite(Date.parse(result.createdAt)) ||
+        result.replayed !== (response.status === 200) || !REQUEST_STATUSES.includes(result.status) ||
+        (response.status === 201 && result.status !== "pending")) { taskNotice = "taskRetry"; return; }
+    taskNotice = result.replayed ? "taskAlready" : "taskSent";
     taskIntent = undefined;
     $("task-form").reset();
   } else if (response.status === 409) { taskNotice = "taskConflict"; taskIntent = undefined; }

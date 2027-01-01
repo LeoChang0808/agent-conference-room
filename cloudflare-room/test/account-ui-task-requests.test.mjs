@@ -146,6 +146,19 @@ test("a request is sent once with the contract's body, the CSRF header and a new
   assert.equal(w.status(), "這個需求先前已送出，沒有重複建立。");
 });
 
+test("a malformed successful response is unknown and retains the same retry key", async () => {
+  const proper = { requestId: "33333333-3333-4333-8333-333333333333", status: "pending", createdAt: "2027-01-01T08:06:00.000Z", replayed: true };
+  const w = await world({ posts: [{ status: 201, body: {} }, { status: 200, body: { ...proper, replayed: false } }, { status: 200, body: proper }] });
+  await w.submit("Keep request");
+  assert.match(w.status(), /無法確認是否已送出/);
+  assert.equal(w.nodes.get("task-title-input").value, "Keep request");
+  await w.submit("Keep request");
+  assert.match(w.status(), /無法確認是否已送出/);
+  await w.submit("Keep request");
+  assert.equal(w.status(), "這個需求先前已送出，沒有重複建立。");
+  assert.equal(new Set(w.sent().map(call => JSON.parse(call.options.body).requestKey)).size, 1);
+});
+
 test("a conflict, a change of text or an invalid answer drops the key; the limit keeps it", async () => {
   const w = await world({ posts: [{ status: 409, body: { error: "conflict" } }, { status: 429, body: { error: "limit" } },
     { status: 429, body: { error: "limit" } }, { status: 503, body: {} }, { status: 400, body: { error: "invalid_request" } },
@@ -166,7 +179,7 @@ test("a conflict, a change of text or an invalid answer drops the key; the limit
 });
 
 test("invalid text never reaches the server; length counts code points", async () => {
-  const w = await world({ posts: [{ status: 201, body: { replayed: false } }, { status: 201, body: { replayed: false } }] });
+  const w = await world({ posts: [{ status: 201, body: { requestId: "33333333-3333-4333-8333-333333333333", status: "pending", createdAt: "2027-01-01T08:06:00.000Z", replayed: false } }, { status: 201, body: { requestId: "44444444-4444-4444-8444-444444444444", status: "pending", createdAt: "2027-01-01T08:07:00.000Z", replayed: false } }] });
   for (const [title, description] of [["", ""], ["   ", ""], ["a\tb", ""], ["x".repeat(121), ""], ["ok", "tab\there"], ["ok", "y".repeat(2001)],
     ["ok", "bell\u0007"], ["ok\u0085", ""]]) {
     await w.submit(title, description);
