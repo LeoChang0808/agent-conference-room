@@ -11,7 +11,7 @@ function input(){
 }
 test('pure exact writer/connector assembly; watchdog plan has fixed scope and separate volumes',()=>{
  const i=input(),p=prepareNativeScope(i);
- assert.equal(p.native.name,i.label+'-lease');assert.equal(p.native.writerImage,NATIVE_WRITER_IMAGE);assert.equal(NATIVE_SCOPE_IMAGES.relay,'sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759');assert.equal(NATIVE_SCOPE_IMAGES.connector,'sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa');
+ assert.equal(p.native.name,i.label+'-lease');assert.equal(p.native.writerImage,NATIVE_WRITER_IMAGE);assert.equal(NATIVE_SCOPE_IMAGES.relay,'sha256:d758e082147070149f2e1071f2adf57bb62c0500e929d37d7b87605c2b5087c5');assert.equal(NATIVE_SCOPE_IMAGES.connector,'sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa');
  assert.equal(p.native.createWriterArgs[p.native.createWriterArgs.indexOf('--network')+1],'none');
  assert.equal(p.native.createWriterArgs.filter(v=>v==='--mount').length,1);
  assert.ok(!p.native.createWriterArgs.join(' ').includes('fictional-marker'));
@@ -26,7 +26,7 @@ test('default-off dry run ignores adapter entirely, no path reads or startup',as
 });
 test('reject wrong writer image, guard pin, direct mount, deadline, unsafe paths, duplicate scope and malformed session',()=>{
  const mutations=[
-  x=>x.images.writer=image('0'),x=>x.images.connector=image('0'),x=>x.images.relay=image('0'),x=>x.guardReadback='internal_guard_exact_validated '+id('0'),
+  x=>x.images.writer=image('0'),x=>x.images.connector=image('0'),x=>x.images.relay=image('0'),x=>x.images.relay='sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759',x=>x.guardReadback='internal_guard_exact_validated '+id('0'),
   x=>x.mounts.relay[0].source='ai-office-direct-dot-socket',
   x=>x.approvedUntilMs=Date.now()+1000,x=>x.mounts.token='/docker.sock',
   x=>x.mounts.resolv='/other/resolv.conf',x=>x.leaseDir='/synthetic/elsewhere/lease',

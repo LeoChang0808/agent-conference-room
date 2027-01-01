@@ -41,7 +41,7 @@ files; the synthetic fixture can exercise `runNativeScope` with no enable.
 For actual execution, `SRC` must be clean pinned reviewed source containing
 this module and all accepted host/reader/producer/watchdog source, and writer
 image digest is fixed; the immutable reviewed connector, relay and holder
-images are also fixed: connector `sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa` is the renewable-registration entrypoint (not the one-shot image), and relay `sha256:3da885c52512cc584bcfee2a3b89f3e22145f7d0fb02d70593b368952bb98759` includes the corrected OAuth path. The outer launcher must retain owner-only configuration,
+images are also fixed: connector `sha256:43cd1829dc5741e21a0deae1a7fa4492ddcb635c5465b7f4e0cd9890398a07aa` is the renewable-registration entrypoint (not the one-shot image), and relay `sha256:d758e082147070149f2e1071f2adf57bb62c0500e929d37d7b87605c2b5087c5` includes the corrected OAuth path. The outer launcher must retain owner-only configuration,
 credential metadata checks and exact guard scope verification **before** this
 module; no private data is emitted by the module. Pass actual approved relay
 mounts, including only the public Edge socket, never the direct Dot socket.
