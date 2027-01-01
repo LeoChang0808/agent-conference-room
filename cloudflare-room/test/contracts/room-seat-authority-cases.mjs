@@ -6,6 +6,7 @@
 // A driver gives `fresh()` -> { openStore, snapshot(), restore(snapshot), records() }
 // for one empty backend, where records() is every stored record as name -> value.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +54,13 @@ async function unchangedWhile(room, call, expected) {
   const before = await state(room);
   await assert.rejects(call(), expected);
   assert.deepEqual(await state(room), before);
+}
+/** A pending intent as another attempt would write it: its own random ID. */
+const pending = (op, seat) => ({ op, seat, id: randomBytes(16).toString("hex") });
+/** The room's generation record, as { generation, intent }. */
+async function generationOf(room) {
+  const value = Object.values(await room.records()).find(item => item?.schema === "ai-office.seat-generation.v1");
+  return { generation: value.generation, intent: value.intent };
 }
 /**
  * A store whose Nth transaction from now fails before it starts or after it commits. An operator change
@@ -215,7 +223,7 @@ export function seatAuthorityCases(driver) {
           await room.checkpoint.write({ generation, state, intent });
           return readFile(room.checkpointPath, "utf8");
         };
-        const pendingText = await sealed(parsed.generation, "pending", { op: "issue", seat: "grok" });
+        const pendingText = await sealed(parsed.generation, "pending", pending("issue", "grok"));
         const otherRoom = createSeatCheckpoint({ path: room.checkpointPath, ...ROOM, roomId: "room-test-b" });
         await otherRoom.write({ generation: parsed.generation, state: "committed", intent: null });
         const resealedOtherRoom = await readFile(room.checkpointPath, "utf8");
@@ -229,7 +237,7 @@ export function seatAuthorityCases(driver) {
           extraField: JSON.stringify({ ...parsed, note: "x" }),
           older: await sealed(parsed.generation - 1),
           newer: await sealed(parsed.generation + 1),
-          pending: await sealed(parsed.generation, "pending", { op: "revoke", seat: "dot" }),
+          pending: await sealed(parsed.generation, "pending", pending("revoke", "dot")),
           // A pending mark turned into "committed" by hand: only the seal shows it.
           forgedCommit: JSON.stringify({ ...JSON.parse(pendingText), state: "committed", intent: null }),
           // Whole and sealed, but for another room at the same generation.
@@ -257,7 +265,7 @@ export function seatAuthorityCases(driver) {
       } finally { await room.cleanup(); }
     },
 
-    async "a crash or unknown outcome around the commit quarantines every seat until reconcile"() {
+    async "a lost acknowledgement after commit is settled only by its exact generation and intent ID"() {
       const broken = { current: null };
       const room = await setup(driver, { operatorStore: openStore => { broken.current = faulty(openStore); return broken.current.wrap; } });
       try {
@@ -267,49 +275,101 @@ export function seatAuthorityCases(driver) {
         const claude = await room.operator.issue({ seat: "claude", ttlMs: DAY });
         await room.gate.write(dot.bearer, created("t"));
 
-        // Committed, then the answer was lost: applied, but nobody may proceed until reconcile says so.
         faults.after = 2;
         await assert.rejects(room.operator.revoke({ seat: "claude" }), /after commit/);
+        const mark = await room.checkpoint.read();
+        assert.deepEqual([mark.state, mark.generation, mark.intent.op, mark.intent.seat], ["pending", 4, "revoke", "claude"]);
+        assert.match(mark.intent.id, /^[0-9a-f]{32}$/);
+        assert.deepEqual(await generationOf(room), { generation: 4, intent: { ...mark.intent } });
         for (const bearer of [dot.bearer, claude.bearer]) await assert.rejects(room.gate.readTask(bearer, { taskId: "t" }), QUARANTINED);
         await assert.rejects(room.operator.issue({ seat: "grok", ttlMs: 1000 }), QUARANTINED);
-        assert.deepEqual(await room.operator.reconcile(), { generation: 4, applied: true, intent: { op: "revoke", seat: "claude" } });
+        assert.deepEqual(await room.operator.reconcile(), { generation: 4, applied: true, intent: { ...mark.intent } });
         await assert.rejects(room.gate.readTask(claude.bearer, { taskId: "t" }), UNAUTHENTICATED);
         assert.equal((await room.gate.readTask(dot.bearer, { taskId: "t" })).state, "assigned");
 
-        // Failed before commit: not applied, and the operator is told so.
-        const again = await room.operator.issue({ seat: "claude", ttlMs: DAY });
-        faults.before = 2;
-        await assert.rejects(room.operator.revoke({ seat: "claude" }), /before commit/);
-        await assert.rejects(room.gate.readTask(again.bearer, { taskId: "t" }), QUARANTINED);
-        assert.deepEqual(await room.operator.reconcile(), { generation: 5, applied: false, intent: { op: "revoke", seat: "claude" } });
-        assert.equal((await room.gate.readTask(again.bearer, { taskId: "t" })).state, "assigned");
+        // The same operation and seat under another ID is not the same attempt: never settled.
+        await room.checkpoint.write({ generation: 4, state: "pending", intent: pending("revoke", "claude") });
+        await unchangedWhile(room, () => room.operator.reconcile(), QUARANTINED);
+        await assert.rejects(room.gate.readTask(dot.bearer, { taskId: "t" }), QUARANTINED);
+        assert.deepEqual(await room.operator.resetAll(), { generation: 5, revoked: 2 });
 
         // An issue whose answer was lost: the seat's previous bearer is gone, the new one was never shown.
+        const again = await room.operator.issue({ seat: "claude", ttlMs: DAY });
         faults.after = 2;
         await assert.rejects(room.operator.issue({ seat: "claude", ttlMs: DAY }), /after commit/);
+        const second = await room.checkpoint.read();
+        // Every attempt draws a new ID, including the reset in between.
+        assert.equal(new Set([mark.intent.id, second.intent.id, (await generationOf(room)).intent.id]).size, 2);
+        assert.notEqual(second.intent.id, mark.intent.id);
         assert.equal((await room.operator.reconcile()).applied, true);
         await assert.rejects(room.gate.readTask(again.bearer, { taskId: "t" }), UNAUTHENTICATED);
+      } finally { await room.cleanup(); }
+    },
 
-        // A process that died after writing "pending" and before the transaction.
-        await room.checkpoint.write({ generation: 7, state: "pending", intent: { op: "issue", seat: "grok" } });
-        await assert.rejects(room.gate.readTask(dot.bearer, { taskId: "t" }), QUARANTINED);
-        assert.equal((await room.operator.reconcile()).applied, false);
-        assert.equal((await room.gate.readTask(dot.bearer, { taskId: "t" })).state, "assigned");
+    async "a loss before commit is never rewound: quarantine until resetAll and reissue"() {
+      const broken = { current: null };
+      const room = await setup(driver, { operatorStore: openStore => { broken.current = faulty(openStore); return broken.current.wrap; } });
+      try {
+        const { faults } = broken.current;
+        await room.operator.init();
+        const dot = await room.operator.issue({ seat: "dot", ttlMs: DAY });
+        const claude = await room.operator.issue({ seat: "claude", ttlMs: DAY });
+        await room.gate.write(dot.bearer, created("t"));
+        faults.before = 2;
+        await assert.rejects(room.operator.revoke({ seat: "claude" }), /before commit/);
+        assert.deepEqual([(await room.checkpoint.read()).generation, (await generationOf(room)).generation], [4, 3]);
+        // The room is one generation behind: it might be a real pre-commit loss or a committed change undone by a restore.
+        await unchangedWhile(room, () => room.operator.reconcile(), QUARANTINED);
+        for (const bearer of [dot.bearer, claude.bearer]) {
+          await assert.rejects(room.gate.readTask(bearer, { taskId: "t" }), QUARANTINED);
+          await assert.rejects(room.gate.inspect(bearer), QUARANTINED);
+        }
+        // A process that died after writing "pending" and before its transaction looks the same.
+        await room.checkpoint.write({ generation: 4, state: "pending", intent: pending("issue", "grok") });
+        await unchangedWhile(room, () => room.operator.reconcile(), QUARANTINED);
+        assert.deepEqual(await room.operator.resetAll(), { generation: 5, revoked: 2 });
+        assert.equal((await generationOf(room)).intent.op, "reset");
+        for (const bearer of [dot.bearer, claude.bearer]) await assert.rejects(room.gate.inspect(bearer), UNAUTHENTICATED);
+        const fresh = await room.operator.issue({ seat: "dot", ttlMs: DAY });
+        assert.equal((await room.gate.readTask(fresh.bearer, { taskId: "t" })).state, "assigned");
+      } finally { await room.cleanup(); }
+    },
 
-        // A pending change that the room does not name (another operator's change took that generation):
-        // never settled as applied; only resetAll clears it.
-        await room.checkpoint.write({ generation: 6, state: "pending", intent: { op: "revoke", seat: "grok" } });
-        await assert.rejects(room.operator.reconcile(), QUARANTINED);
-        await assert.rejects(room.gate.readTask(dot.bearer, { taskId: "t" }), QUARANTINED);
-        assert.deepEqual(await room.operator.resetAll(), { generation: 7, revoked: 4 });
-        const dotAgain = await room.operator.issue({ seat: "dot", ttlMs: DAY });
-        assert.equal((await room.gate.readTask(dotAgain.bearer, { taskId: "t" })).state, "assigned");
+    async "a committed revoke with a lost acknowledgement, then an older snapshot restored, never brings the bearer back"() {
+      const broken = { current: null };
+      const room = await setup(driver, { operatorStore: openStore => { broken.current = faulty(openStore); return broken.current.wrap; } });
+      try {
+        const { faults } = broken.current;
+        await room.operator.init();
+        const dot = await room.operator.issue({ seat: "dot", ttlMs: DAY });
+        const claude = await room.operator.issue({ seat: "claude", ttlMs: DAY });
+        await room.gate.write(dot.bearer, created("t"));
+        const backup = await room.snapshot();
+        faults.after = 2;
+        await assert.rejects(room.operator.revoke({ seat: "claude" }), /after commit/);
+        await room.restore(backup);
+        assert.deepEqual([(await room.checkpoint.read()).state, (await room.checkpoint.read()).generation,
+          (await generationOf(room)).generation], ["pending", 4, 3]);
+        // Reconciles racing each other and the gate, over both pools where the driver has two: none settles, none admits.
+        const racing = await Promise.allSettled([room.operator.reconcile(), room.operatorOf().reconcile(),
+          ...Array.from({ length: 6 }, (_, i) => i % 2 ? room.gate.inspect(claude.bearer) : room.gate.readTask(claude.bearer, { taskId: "t" }))]);
+        assert.ok(racing.every(item => item.status === "rejected" && item.reason.code === "E_QUARANTINED"),
+          racing.map(item => item.reason?.code ?? item.status).join(","));
+        assert.equal((await room.checkpoint.read()).state, "pending");
+        assert.deepEqual(await room.operator.resetAll(), { generation: 5, revoked: 2 });
+        for (const bearer of [dot.bearer, claude.bearer]) await assert.rejects(room.gate.inspect(bearer), UNAUTHENTICATED);
+      } finally { await room.cleanup(); }
+    },
 
-        // A lock left by a dead operator refuses every change until a person removes it.
+    async "a lock left by a dead operator refuses every change until a person removes it"() {
+      const room = await setup(driver);
+      try {
+        await room.operator.init();
+        const dot = await room.operator.issue({ seat: "dot", ttlMs: DAY });
         await writeFile(room.lockPath, "12345");
         const impatient = room.operatorOf(undefined, { lockWaitMs: 50 });
         await assert.rejects(impatient.revoke({ seat: "dot" }), codes("E_OPERATOR_BUSY", 409));
-        assert.equal((await room.gate.readTask(dotAgain.bearer, { taskId: "t" })).state, "assigned");
+        assert.equal((await room.gate.inspect(dot.bearer)).seat, "dot");
         await unlink(room.lockPath);
         assert.deepEqual(await impatient.revoke({ seat: "dot" }), { seat: "dot", revoked: true });
       } finally { await room.cleanup(); }

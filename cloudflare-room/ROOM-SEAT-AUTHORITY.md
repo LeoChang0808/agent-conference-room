@@ -24,19 +24,20 @@
 
 ## 外部 checkpoint
 
-一個放在資料庫與其備份之外的小檔：房間綁定、credential generation、`committed`／`pending`、變更意圖，以及對其餘欄位的 SHA-256 封印。寫入是「新檔 → fsync → rename → 目錄 fsync」。
+一個放在資料庫與其備份之外的小檔：房間綁定、credential generation、`committed`／`pending`、變更意圖（操作、席次，以及每次變更新抽的 128-bit 隨機 ID），以及對其餘欄位的 SHA-256 封印。寫入是「新檔 → fsync → rename → 目錄 fsync」。
 
 每次變更的順序：
 1. 持有 lock；checkpoint 必須是 `committed` 且等於房間的 generation，否則什麼都不改。
 2. 先把 checkpoint 寫成 `pending`（generation + 1）並 fsync，才碰資料庫。
-3. 一個房間交易套用變更並寫入 generation + 1 與變更意圖，對第 1 步讀到的 generation 做 compare-and-set。
+3. 一個房間交易套用變更並寫入 generation + 1 與同一個變更意圖（含同一個隨機 ID），對第 1 步讀到的 generation 做 compare-and-set。
 4. 把 checkpoint 寫成 `committed`。
 
 gate 在**每個請求**、房間鎖內讀 checkpoint（沒有快取）：只有 `committed` 且等於房間 generation 才受理，否則回 503 `E_QUARANTINED`，不寫任何東西（沒有 rate 計數或 audit）。所以：
 
 | 情況 | 結果 | 解除 |
 |---|---|---|
-| 第 2 步之後崩潰或結果未知 | 全部隔離 | `reconcile`：房間 generation 與意圖都相符才算「已套用」，少一代算「未套用」，其餘維持隔離 |
+| 第 2 步之後崩潰或結果未知 | 全部隔離 | 房間的 generation 與意圖 ID 都和 pending 相同：`reconcile` 記為已套用。其他一律維持隔離，用 `resetAll` |
+| 房間比 pending 少一代（真的在 commit 前中斷，或已 commit 後資料庫被還原） | 全部隔離，兩者無法區分，pending 不會被倒回 | `resetAll` 後重新發給每一席 |
 | checkpoint 遺失、損毀、被改、屬於別的房間 | 全部隔離 | `resetAll` |
 | 資料庫被還原成較舊版本（checkpoint 較新） | 全部隔離，舊版裡仍有效的憑證也不受理 | `resetAll` |
 | checkpoint 被換回較舊版本（資料庫較新） | 全部隔離 | `resetAll` |
@@ -48,13 +49,14 @@ gate 在**每個請求**、房間鎖內讀 checkpoint（沒有快取）：只有
 - 不處理 OAuth、provider 端如何保存 bearer、閘道、tunnel 或網域；那些需要 Leo 另行核准。
 - 一房最多發 64 張（沿用 index 上限），`resetAll` 不清 index；滿了要換房間。
 - 崩潰後 `reconcile` 判定「已套用」的 `issue`，新 bearer 從未顯示過，等同作廢；該席要再 `issue`。
+- 真的在 commit 前中斷也要 `resetAll`：代價是所有席次重新發憑證，換來的是被撤銷的憑證不會因還原而復活。
 - 時鐘由呼叫端注入；checkpoint 與 lock 只在同一台主機的檔案系統上有意義，沒有跨主機協調。
 - 真席位 gate 拒絕 `syn-seat_` bearer 是雙重防護：即使格式放行，真席位房間裡也不會有合成憑證的 digest。
 
 ## 測試
 
 ```sh
-node --test test/office-room-seat-authority.test.mjs               # 8，記憶體
+node --test test/office-room-seat-authority.test.mjs               # 11，記憶體
 ROOM_PG_BIN=/usr/lib/postgresql/16/bin \
-  node --test test/office-room-seat-authority-pg.integration.mjs   # 11（含父測試），真 PostgreSQL、兩個 pool、8 個並行 operator 程序、繞過 lock 的競態
+  node --test test/office-room-seat-authority-pg.integration.mjs   # 14（含父測試），真 PostgreSQL、兩個 pool、8 個並行 operator 程序、繞過 lock 的競態
 ```

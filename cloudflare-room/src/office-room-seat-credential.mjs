@@ -201,8 +201,9 @@ function records({ officeId, roomId, profile = PROFILES.synthetic }) {
     const value = await tx.get("seat-generation");
     if (value === undefined) return undefined;
     sound(owned(value, GENERATION_SCHEMA, ["generation", "intent"]) && integer(value.generation, 1) &&
-      exact(value.intent, ["op", "seat"]) && typeof value.intent.op === "string" &&
-      (value.intent.seat === null || AGENTS.includes(value.intent.seat)));
+      exact(value.intent, ["op", "seat", "id"]) && typeof value.intent.op === "string" &&
+      (value.intent.seat === null || AGENTS.includes(value.intent.seat)) &&
+      typeof value.intent.id === "string" && /^[0-9a-f]{32}$/.test(value.intent.id));
     return value;
   }
   const generation = async tx => (await generationRecord(tx))?.generation;

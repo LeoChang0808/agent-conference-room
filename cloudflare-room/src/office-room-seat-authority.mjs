@@ -19,9 +19,11 @@
 //   4. the checkpoint is rewritten as "committed" at generation + 1.
 // The gate accepts a request only when the committed checkpoint equals the
 // room's generation, read on every request. So a crash or unknown outcome after
-// step 2 leaves every seat quarantined until reconcile(); a restored (older)
-// database, a missing, damaged or replaced checkpoint, or a database newer than
-// the checkpoint are all refused until resetAll() revokes every credential.
+// step 2 leaves every seat quarantined. reconcile() settles it only when the room
+// holds that exact change (generation and random intent ID); otherwise, as for a
+// restored (older) database, a missing, damaged or replaced checkpoint, or a
+// database newer than the checkpoint, everything stays refused until resetAll()
+// revokes every credential. A pending checkpoint is never rewound.
 
 import { randomBytes, createHash } from "node:crypto";
 import { open, readFile, rename, unlink } from "node:fs/promises";
@@ -54,8 +56,11 @@ function checkRoom({ environment, officeId, roomId }) {
     throw new TypeError("A server-chosen real-seat Test office and room are required");
   }
 }
-const validIntent = intent => intent === null || exact(intent, ["op", "seat"]) && INTENTS.includes(intent.op) &&
-  (intent.seat === null || AGENTS.includes(intent.seat));
+// Each change carries a fresh random ID in the checkpoint and in the room, so a settlement names one attempt.
+const INTENT_ID = /^[0-9a-f]{32}$/;
+const validIntent = intent => intent === null || exact(intent, ["op", "seat", "id"]) && INTENTS.includes(intent.op) &&
+  (intent.seat === null || AGENTS.includes(intent.seat)) && typeof intent.id === "string" && INTENT_ID.test(intent.id);
+const intentOf = (op, seat = null) => ({ op, seat, id: randomBytes(16).toString("hex") });
 
 /**
  * The checkpoint file for one room. read() opens the file on every call and
@@ -198,7 +203,7 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
     /** First use of a room: no checkpoint file and no generation yet. */
     init: () => serialized(async () => {
       if (await checkpoint.exists() || (await generationNow()) !== undefined) fail("E_ALREADY_INITIALIZED", 409);
-      await advance(0, { op: "init", seat: null }, async () => undefined);
+      await advance(0, intentOf("init"), async () => undefined);
       return Object.freeze({ generation: 1 });
     }),
     /**
@@ -212,7 +217,7 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
       const expected = await steady();
       const bearer = room.profile.bearerPrefix + randomBytes(32).toString("base64url");
       const digest = room.digestOf(bearer);
-      const expiresAt = await advance(expected, { op: "issue", seat }, async (tx, next) => {
+      const expiresAt = await advance(expected, intentOf("issue", seat), async (tx, next) => {
         const issued = await room.index(tx);
         if (issued.length >= 64) fail("E_CREDENTIAL_LIMIT", 409);
         const previous = await room.active(tx, seat);
@@ -233,7 +238,7 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
     revoke: ({ seat } = {}) => serialized(async () => {
       if (!AGENTS.includes(seat)) throw new TypeError("A Dot, Claude or Grok seat is required");
       const expected = await steady();
-      const revoked = await advance(expected, { op: "revoke", seat }, async tx => {
+      const revoked = await advance(expected, intentOf("revoke", seat), async tx => {
         const current = await room.active(tx, seat);
         if (!current) return false;
         await revokeCredential(tx, current.digest);
@@ -242,9 +247,12 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
       return Object.freeze({ seat, revoked });
     }),
     /**
-     * After a crash or an unknown outcome: settles a pending checkpoint against
-     * the room. Applied or not, the result says which; anything else stays
-     * quarantined for resetAll().
+     * After a crash or an unknown outcome: settles a pending checkpoint only when
+     * the room holds that very change (same generation and intent ID). A room one
+     * generation behind is never settled: a change that did not commit and a
+     * committed change undone by a restore look the same, and rewinding could
+     * bring back a revoked credential. That, and anything else, stays
+     * quarantined for resetAll(), which revokes every credential.
      */
     reconcile: () => serialized(async () => {
       const mark = await checkpoint.read();
@@ -254,13 +262,9 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
         if (mark.generation !== stored) quarantined();
         return Object.freeze({ generation: stored, applied: null, intent: null });
       }
-      // Only "applied" or "not applied" can be settled here; a pending first init with no room record cannot.
-      if (stored === 0 || stored !== mark.generation && stored !== mark.generation - 1) quarantined();
-      const applied = stored === mark.generation;
-      // Applied only if the room names this very change; another change at that generation is not ours to settle.
-      if (applied && !(record.intent.op === mark.intent.op && record.intent.seat === mark.intent.seat)) quarantined();
+      if (stored !== mark.generation || record.intent.id !== mark.intent.id) quarantined();
       await checkpoint.write({ generation: stored, state: "committed", intent: null });
-      return Object.freeze({ generation: stored, applied, intent: mark.intent });
+      return Object.freeze({ generation: stored, applied: true, intent: mark.intent });
     }),
     /**
      * Break glass for a missing, damaged or mismatched checkpoint, or a restored
@@ -274,11 +278,12 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
       if (stored === 0 && seen === 0) fail("E_NOT_INITIALIZED", 409);
       const target = Math.max(stored, seen) + 1;
       let count = 0;
-      await checkpoint.write({ generation: target, state: "pending", intent: { op: "reset", seat: null } });
+      const intent = intentOf("reset");
+      await checkpoint.write({ generation: target, state: "pending", intent });
       await store.transaction(async tx => {
         if ((await room.generation(tx) ?? 0) !== stored) quarantined();
         for (const digest of await room.index(tx)) { await revokeCredential(tx, digest); count++; }
-        await putGeneration(tx, target, { op: "reset", seat: null });
+        await putGeneration(tx, target, intent);
       });
       await checkpoint.write({ generation: target, state: "committed", intent: null });
       return Object.freeze({ generation: target, revoked: count });
