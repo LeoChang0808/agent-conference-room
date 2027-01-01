@@ -17,6 +17,7 @@ import { isLiveMeetingRoomTransaction, openSyntheticTaskRecord } from "../src/of
 import { createPgTaskRequestService, migrateTaskRequests } from "../src/office-account-task-request.mjs";
 import { inRoomTransaction, migrateTaskRequestTriage } from "../src/office-room-task-request-triage.mjs";
 import { createPgRoomMeetingThreads, migrateMeetingRequests } from "../src/office-room-meeting-thread-pg.mjs";
+import { meetingTaskWriteRequest, serializedTaskRequestLength } from "../src/office-task-model.mjs";
 import { readMeetingThread, readCurrentMeetingDecisionForDispatch } from "../src/office-room-meeting-thread.mjs";
 
 const OTHER = Object.freeze({ environment: "test", officeId: "office-test-other", roomId: "room-test-other" });
@@ -228,6 +229,45 @@ test("N7 meeting-linked execution contract on private PostgreSQL", async t => {
       throw new Error("fixture rollback");
     }), /fixture rollback/);
     assert.deepEqual([await count("task:"), await count("event:"), await count("outbox:")], before);
+  });
+
+  await t.test("derived creation envelope over the exact runtime limit is rejected before immutable decision; exact cap succeeds", async () => {
+    const id=await ask(); await discuss(id);
+    const counts=()=>Promise.all(["task:","event:","outbox:"].map(count));
+    const before=await counts();
+    const huge=stream("large","claude","dot",{acceptance:Array.from({length:8},(_,i)=>({id:"c"+i,check:"甲".repeat(400),evidence:"乙".repeat(400)}))});
+    const pending=await meeting.read(bearer.dot,{requestId:id});
+    const request=workstream=>meetingTaskWriteRequest({requestId:id,ordinal:1,decisionVersion:pending.version+1,workstream});
+    const length=workstream=>serializedTaskRequestLength(request(workstream));
+    assert.ok(length(huge)>LIMITS.maxRequestLength);
+    assert.equal(await code(decide(id,[huge])),"E_REQUEST_TOO_LARGE");
+    assert.deepEqual(await counts(),before);
+    assert.equal((await meeting.read(bearer.dot,{requestId:id})).phase,"awaiting_decision");
+    assert.equal(await code(create(id,1)),"E_WRONG_PHASE");
+    // Keep a JSON-escaped quote and CJK text, and shrink only one-code-unit
+    // segments to hit the actual 6000-character envelope boundary exactly.
+    const sized=structuredClone(huge); sized.acceptance[0].check='"'+sized.acceptance[0].check.slice(1);
+    for(const criterion of sized.acceptance) for(const field of ["evidence","check"]){
+      const remove=Math.min(criterion[field].length-1,Math.max(0,length(sized)-LIMITS.maxRequestLength-1));
+      criterion[field]=criterion[field].slice(0,criterion[field].length-remove);
+    }
+    assert.equal(length(sized),LIMITS.maxRequestLength+1);
+    assert.equal(await code(decide(id,[sized])),"E_REQUEST_TOO_LARGE");
+    assert.equal((await meeting.read(bearer.dot,{requestId:id})).decision,null);
+    sized.acceptance[0].evidence=sized.acceptance[0].evidence.slice(0,-1);
+    // If the first evidence field reached its minimum during sizing, trim a
+    // different nonempty one-code-unit field instead.
+    if(sized.acceptance[0].evidence.length===0){
+      sized.acceptance[0].evidence="乙";
+      const criterion=sized.acceptance.find(c=>c.evidence.length>1);
+      criterion.evidence=criterion.evidence.slice(0,-1);
+    }
+    assert.equal(length(sized),LIMITS.maxRequestLength);
+    assert.ok(Buffer.byteLength(JSON.stringify(request(sized)))>LIMITS.maxRequestLength,"not a UTF-8 byte cap");
+    await decide(id,[sized]);
+    const created=await create(id,1);
+    assert.equal(created.task.taskId,taskId(id,1));
+    assert.equal(created.event.payload.meeting.decisionVersion,pending.version+1);
   });
 
   await t.test("an existing legacy tr ID cannot be upgraded or silently overwritten as meeting work", async () => {

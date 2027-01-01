@@ -14,7 +14,7 @@
 // real-seat gate's own judgement (revocation, expiry, epoch, grant, checkpoint) at that moment; the seat of every
 // write comes only from it. Nothing here creates a task, grant, seat or provider call.
 
-import { MEETING_EXECUTION_LIMIT } from "./office-task-model.mjs";
+import { MEETING_EXECUTION_LIMIT, meetingTaskWriteRequest, serializedTaskRequestLength } from "./office-task-model.mjs";
 
 export const MEETING_SEATS = Object.freeze(["dot", "claude", "grok"]);
 export const MEETING_PHASES = Object.freeze(["proposal", "review", "revision"]);
@@ -243,13 +243,15 @@ export async function readCurrentMeetingDecisionForDispatch({ scope, requestId, 
  * Authority is required by default. Explicit false is reserved for isolated v1 model
  * compatibility tests; no v2 record can bypass it. The PG adapter is always strict.
  */
-export function createRoomMeetingThreads({ runInRoom, environment, officeId, roomId, now, enabled = false, limits = MEETING_LIMITS, authorityRequired = true } = {}) {
+export function createRoomMeetingThreads({ runInRoom, environment, officeId, roomId, now, enabled = false, limits = MEETING_LIMITS, authorityRequired = true, executionMaxRequestLength = null } = {}) {
   if (typeof runInRoom !== "function" || environment !== "test" || typeof officeId !== "string" || !TEST_OFFICE.test(officeId) ||
     typeof roomId !== "string" || !TEST_ROOM.test(roomId) || typeof now !== "function" || !object(limits) ||
     !Object.keys(MEETING_LIMITS).every(key => Number.isSafeInteger(limits[key]) && limits[key] >= 1 && limits[key] <= MEETING_LIMITS[key])) {
     throw new TypeError("An explicit real-seat Test room, its transaction, a clock and bounded limits are required");
   }
   if (typeof authorityRequired !== "boolean") throw new TypeError("Authority requirement must be explicit");
+  if (executionMaxRequestLength !== null && (!Number.isSafeInteger(executionMaxRequestLength) || executionMaxRequestLength < 1))
+    throw new TypeError("A bounded executable task request length is required");
   limits = Object.freeze({ ...limits });
   const scope = Object.freeze({ environment, officeId, roomId });
 
@@ -398,6 +400,14 @@ export function createRoomMeetingThreads({ runInRoom, environment, officeId, roo
       // and exactly replayable; never truncate or silently dispatch their prefix.
       if (thread.schema === AUTHORITY_SCHEMA && plan.workstreams.length > MEETING_EXECUTION_LIMIT)
         fail("E_MEETING_PLAN_LIMIT", 409);
+      // The PG adapter supplies the exact task gate limit. Measure every future
+      // creation envelope with its actual next decision version and ordinal;
+      // the meeting's text/criterion limits alone do not bound JSON escaping
+      // or the complete envelope. This guard is for NEW v2 decisions only.
+      if (thread.schema === AUTHORITY_SCHEMA && executionMaxRequestLength !== null &&
+          plan.workstreams.some((workstream, index) => serializedTaskRequestLength(meetingTaskWriteRequest({
+            requestId: input.requestId, ordinal: index + 1, decisionVersion: thread.version + 1, workstream,
+          })) > executionMaxRequestLength)) fail("E_REQUEST_TOO_LARGE", 413);
       const at = now();
       // Every seat's unresolved disagreements stay with the decision; none is dropped.
       const unresolved = MEETING_SEATS.map(seat => ({ seat, items: [...thread.contributions.revision[seat].content.unresolved] }));

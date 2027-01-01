@@ -60,6 +60,17 @@ const MEETING_TASK_ID=/^tr-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[1-3]$/;
 const MEETING_CREATED_EVENT="tr-created";
 export const MEETING_EXECUTION_LIMIT=3;
 const meetingTaskId=(requestId,ordinal)=>"tr-"+requestId+"-"+ordinal;
+// The single server-generated creation envelope, shared by meeting admission and
+// actual task creation. Length is the existing JSON.stringify(...).length
+// (UTF-16 code units, including JSON escaping), not a new UTF-8 byte limit.
+export const serializedTaskRequestLength=request=>JSON.stringify(request).length;
+export function meetingTaskWriteRequest({requestId,ordinal,decisionVersion,workstream}){
+ const payload={title:workstream.title,assignee:workstream.owner,acceptance:workstream.acceptance,dependsOn:[],
+  meeting:{requestId,workstreamId:workstream.id,ordinal,decisionVersion,
+   verifier:workstream.verifier,...(workstream.delegate===undefined?{}:{delegate:workstream.delegate})}};
+ return {schema:"ai-office.write.v1",synthetic:true,taskId:meetingTaskId(requestId,ordinal),
+  attempt:1,eventId:MEETING_CREATED_EVENT,expectedVersion:0,type:"task.created",payload};
+}
 const linkedTask=task=>task?.schema==="ai-office.task.v2";
 
 /** Copy plain JSON data only, so accessors, prototypes and exotic values never enter the model. */
@@ -239,7 +250,7 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   }catch(error){if(!(error instanceof OfficeTaskError))throw error;principal=null}
   try{
    request=plain(input);
-   need(JSON.stringify(request).length<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
+   need(serializedTaskRequestLength(request)<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
    contentHash=await digest(isObject(request)&&Object.hasOwn(request,"type")
     ?{principal:{kind:principal?.kind,seat:principal?.seat},type:request.type,payload:request.payload??null}:request);
   }catch(error){if(!(error instanceof OfficeTaskError))throw error;malformed=error}
@@ -455,13 +466,9 @@ export function createOfficeTaskModel({environment,officeId,store,now,limits,rat
   need(streams.length>=1&&streams.length<=MEETING_EXECUTION_LIMIT&&request.ordinal<=streams.length,"E_MEETING_PLAN_LIMIT",409);
   const workstream=streams[request.ordinal-1];
   need(isObject(workstream),"E_MEETING_TASK_CONFLICT",409);
-  const payload={title:workstream.title,assignee:workstream.owner,acceptance:workstream.acceptance,dependsOn:[],
-   meeting:{requestId:request.requestId,workstreamId:workstream.id,ordinal:request.ordinal,decisionVersion:proof.version,
-    verifier:workstream.verifier,...(workstream.delegate===undefined?{}:{delegate:workstream.delegate})}};
-  const writeRequest={schema:"ai-office.write.v1",synthetic:true,taskId:meetingTaskId(request.requestId,request.ordinal),
-   attempt:1,eventId:MEETING_CREATED_EVENT,expectedVersion:0,type:"task.created",payload};
-  need(JSON.stringify(writeRequest).length<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
-  const contentHash=await digest({principal:{kind:actor.kind,seat:actor.seat},type:writeRequest.type,payload});
+  const writeRequest=meetingTaskWriteRequest({requestId:request.requestId,ordinal:request.ordinal,decisionVersion:proof.version,workstream});
+  need(serializedTaskRequestLength(writeRequest)<=limits.maxRequestLength,"E_REQUEST_TOO_LARGE",413);
+  const contentHash=await digest({principal:{kind:actor.kind,seat:actor.seat},type:writeRequest.type,payload:writeRequest.payload});
   return applyWrite(tx,actor,writeRequest,contentHash,setKey,true);
  })}
 

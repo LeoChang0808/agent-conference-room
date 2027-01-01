@@ -174,5 +174,10 @@ export function createPgRoomMeetingThreads({ pool, environment, officeId, roomId
     });
     return result;
   });
-  return createRoomMeetingThreads({ ...scope, runInRoom, now, enabled, authorityRequired: true, ...(limits === undefined ? {} : { limits }) });
+  // Match the same server-bound limits supplied to P1/task creation; never
+  // take this value from the decision or a provider. No implicit wider cap.
+  if (!Number.isSafeInteger(gate.limits.maxRequestLength) || gate.limits.maxRequestLength < 1)
+    throw new TypeError("A bounded task request length is required");
+  return createRoomMeetingThreads({ ...scope, runInRoom, now, enabled, authorityRequired: true,
+    executionMaxRequestLength: gate.limits.maxRequestLength, ...(limits === undefined ? {} : { limits }) });
 }
