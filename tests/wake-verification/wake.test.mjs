@@ -49,9 +49,16 @@ test("the evidence checker reads one file and exits 0 only for a causal wake", a
   const cli = join(dirname(fileURLToPath(import.meta.url)), "verify-evidence.mjs");
   const id = world.deliveryIdOf(result.event.seq);
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
-  const ok = run(good, id);
-  assert.equal(ok.status, 0);
-  assert.equal(JSON.parse(ok.stdout).verdict, "causal-wake");
+  // The harness's run is synthetic: the CLI reports it and still exits 1.
+  const synthetic = run(good, id);
+  assert.equal(synthetic.status, 1);
+  assert.equal(JSON.parse(synthetic.stdout).verdict, "synthetic-causal-wake");
+  // A real mechanism name is blocked: the CLI supports none today, so it cannot exit 0.
+  const named = join(dir, "named.json");
+  writeFileSync(named, JSON.stringify({ ...evidence, setup: { ...evidence.setup, wake: "test-mechanism" } }));
+  const blocked = run(named, id);
+  assert.equal(blocked.status, 1);
+  assert.equal(JSON.parse(blocked.stdout).code, "E_UNSUPPORTED_WAKE");
   const only = run(ack, id);
   assert.equal(only.status, 1);
   assert.equal(JSON.parse(only.stdout).code, "E_ACK_IS_NOT_ACCEPTANCE");

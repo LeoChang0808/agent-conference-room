@@ -27,13 +27,14 @@ bridge 的 API 回應（例如 2xx）只記為 transport ACK，**永遠不算驗
 ## 驗收前（setup）
 
 - [ ] Office 在 Test 房間，Dot 的 grant 有效（否則判定 `blocked E_SETUP_GRANT`）。
-- [ ] 已核准並註冊的觸發機制名稱寫進 `setup.wake`，`setup.triggerRegistered: true`；沒有就寫 `"none"`。
+- [ ] 已核准並註冊的觸發機制名稱寫進 `setup.wake`，`setup.triggerRegistered: true`；沒有就寫 `"none"`。`"simulated"` 只給本機 harness，判定永遠是 `synthetic-causal-wake`，不是通過。
+- [ ] 目前**沒有**任何真實機制被判定器支援（`REAL_MECHANISMS` 是空的），所以任何機制名稱都會得到 `blocked E_UNSUPPORTED_WAKE`，CLI 不可能 exit 0。要加一個機制，必須先驗證並經使用者核准，再以一個經審查的程式修改加進清單。
 - [ ] 記下 Dot 所有排程任務與時間；驗收窗內不得有排程回合，否則要記成 `schedule` 回合。
 - [ ] 驗收開始時 Dot 沒有進行中的回合（閒置）。
 
 ## 要收集的證據（全部唯讀）
 
-建一個 `ai-office.wake-evidence.v1` JSON（格式見 `wake-evidence.mjs` 開頭），時間用 epoch 毫秒，依時間排序：
+建一個 `ai-office.wake-evidence.v1` JSON（格式見 `wake-evidence.mjs` 開頭），時間用 epoch 毫秒，依時間排序。欄位嚴格檢查：缺欄位、多欄位、型別不對都直接 `rejected`。頂層要有 `room: { officeId, roomId }`，每個 commit 的 deliveryId 必須正好是這個房間與 seq 組成的 `syn-delivery:<office>:<room>:dot:<seq>`。每個 commit 的 seq、每個 trigger 的 triggerId、每個 turnId 都只能出現一次；一個 trigger 只能開一個回合；每個回合恰好一個 `pull` 與一個 `turn-end`。
 
 | 類型 | 來源 | 欄位 |
 |---|---|---|
@@ -64,7 +65,9 @@ node tests/wake-verification/verify-evidence.mjs <evidence.json> <deliveryId>
 - [ ] 一個 `source: "event"` 的 trigger，deliveryId 相同，時間在 commit 之後。
 - [ ] Dot 因為這個 trigger 開回合（`cause: "event"`、`triggerId` 對上），開始時閒置，沒有其他回合重疊。
 - [ ] commit 到這個回合之間沒有排程或手動回合。
-- [ ] 這個 seq 第一次、也是唯一一次 start 發生在這個回合，資料庫的 receipt／start／ready 都是 1。
+- [ ] 這個 seq 第一次、也是唯一一次 start 發生在這個回合，同一個回合的 pull 也列出它的 ready。
+- [ ] 資料庫的 receipt、start、ready 對這個 seq **都剛好是 1**，而且和回合紀錄一致（缺 receipt 或 ready、多一筆、或資料庫有沒有 commit 的 seq，都是 `rejected`）。
+- [ ] 判定器不能確認證據的來源；每個欄位仍要對照清單裡的唯讀來源獨立核對。
 
 ## 負面案例（實測時各做一次，結果都不得推進任務）
 
@@ -77,4 +80,4 @@ node tests/wake-verification/verify-evidence.mjs <evidence.json> <deliveryId>
 
 ## 不算數的東西
 
-HTTP 2xx、app 通知、連線中的 stream、合成讀取、同程序模擬、時間上剛好接近、排程回合、Leo 轉貼的訊息。
+HTTP 2xx、app 通知、連線中的 stream、合成讀取、同程序模擬（`synthetic-causal-wake`）、時間上剛好接近、排程回合、Leo 轉貼的訊息。

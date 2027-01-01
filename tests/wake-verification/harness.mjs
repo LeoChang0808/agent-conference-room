@@ -165,7 +165,8 @@ export async function createWakeWorld(driver, { room = "a", wake = "simulated", 
         const bucket = key.startsWith("receipt:") ? "receipts" : key.startsWith("start:") ? "starts" : key.startsWith("ready:") ? "readies" : null;
         if (bucket) final[bucket][value.seq] = (final[bucket][value.seq] ?? 0) + 1;
       }
-      return { schema: SCHEMA, setup: { wake, dotGrantActive: dotGrant, triggerRegistered }, events: [...events], final };
+      return { schema: SCHEMA, room: { officeId: OFFICE, roomId }, setup: { wake, dotGrantActive: dotGrant, triggerRegistered },
+        events: [...events], final };
     },
   };
   return world;

@@ -33,11 +33,16 @@ export const CASES = [
     await stop();
     const evidence = await world.evidence();
     const verdict = judgeWake(evidence, id);
-    assert.equal(verdict.verdict, "causal-wake", JSON.stringify(verdict));
+    assert.equal(verdict.verdict, "synthetic-causal-wake", JSON.stringify(verdict));
     assert.deepEqual(evidence.final.starts, { [result.event.seq]: 1 });
     assert.deepEqual(evidence.final.receipts, { [result.event.seq]: 1 });
     assert.deepEqual(evidence.final.readies, { [result.event.seq]: 1 });
     assert.deepEqual(evidence.events.map(e => e.kind), ["commit", "transport", "trigger", "turn-start", "pull", "turn-end"]);
+    // The harness can only ever give the synthetic verdict. The same shape under a real mechanism
+    // name is blocked unless that mechanism is explicitly supported; none is today.
+    const named = { ...evidence, setup: { ...evidence.setup, wake: "test-mechanism" } };
+    assert.deepEqual([judgeWake(named, id).verdict, judgeWake(named, id).code], ["blocked", "E_UNSUPPORTED_WAKE"]);
+    assert.equal(judgeWake(named, id, { mechanisms: ["test-mechanism"] }).verdict, "causal-wake");
     // The same evidence without Dot's turn is transport-only: an ACK never accepts.
     const ackOnly = { ...evidence, events: evidence.events.filter(e => ["commit", "transport"].includes(e.kind)),
       final: { receipts: {}, starts: {}, readies: {} } };
@@ -90,17 +95,17 @@ export const CASES = [
     await stop();
     const evidence = await world.evidence();
     const verdict = judgeWake(evidence, future);
-    assert.equal(verdict.verdict, "causal-wake", JSON.stringify(verdict));
+    assert.equal(verdict.verdict, "synthetic-causal-wake", JSON.stringify(verdict));
     assert.ok(verdict.notes.includes("premature trigger trigger-1"));
     assert.equal(verdict.counts.trigger, "trigger-2");
     // If the early trigger had been the only one, nothing would count.
     const onlyEarly = { ...evidence, events: evidence.events.filter(e => !(e.t > kinds(evidence, "commit")[0].t)),
       final: { receipts: {}, starts: {}, readies: {} } };
-    assert.notEqual(judgeWake(onlyEarly, future).verdict, "causal-wake");
-    // A late turn that names the early trigger as its cause is not tied to the commit.
+    assert.ok(!judgeWake(onlyEarly, future).verdict.includes("causal-wake"));
+    // A late turn that names the early trigger (already used by the first turn) is rejected.
     const lateCause = { ...evidence, events: evidence.events.map(e => e.kind === "turn-start" && e.triggerId === "trigger-2" ?
       { ...e, triggerId: "trigger-1" } : e) };
-    assert.equal(judgeWake(lateCause, future).code, "E_UNMATCHED_TRIGGER");
+    assert.equal(judgeWake(lateCause, future).code, "E_TRIGGER_REPEATED");
   }],
 
   ["premature: a transport or an acceptance recorded before its commit rejects the run", async driver => {
@@ -135,7 +140,7 @@ export const CASES = [
     assert.deepEqual(kinds(again.events, "pull")[0].started, []);
     const evidence = await world.evidence();
     const verdict = judgeWake(evidence, id);
-    assert.equal(verdict.verdict, "causal-wake", JSON.stringify(verdict));
+    assert.equal(verdict.verdict, "synthetic-causal-wake", JSON.stringify(verdict));
     assert.equal(verdict.counts.triggers, 3);
     assert.deepEqual(kinds(evidence, "pull").map(p => p.started.length), [1, 0, 0]);
     assert.deepEqual(evidence.final.starts, { [result.event.seq]: 1 });
@@ -217,13 +222,64 @@ export const CASES = [
     assert.deepEqual([verdict.verdict, verdict.code], ["poll-fallback", "E_NOT_IDLE"]);
   }],
 
+  ["Dot's false pass and its variants are rejected: missing receipt or ready, thin turns, repeats, foreign ids", async () => {
+    const id = "syn-delivery:office-syn-a:room-syn-a:dot:1";
+    const base = wake => ({ schema: "ai-office.wake-evidence.v1", room: { officeId: "office-syn-a", roomId: "room-syn-a" },
+      setup: { wake, dotGrantActive: true, triggerRegistered: true },
+      events: [{ t: 1, kind: "commit", deliveryId: id, seq: 1 }, { t: 2, kind: "trigger", triggerId: "x", deliveryId: id, source: "event" },
+        { t: 3, kind: "turn-start", turnId: "u", triggerId: "x", cause: "event", idle: true },
+        { t: 4, kind: "pull", turnId: "u", started: [1], ready: [1] }, { t: 5, kind: "turn-end", turnId: "u" }],
+      final: { receipts: { 1: 1 }, starts: { 1: 1 }, readies: { 1: 1 } } });
+    const real = { mechanisms: ["test-mechanism"] };
+    const code = (evidence, options = real) => judgeWake(evidence, id, options).code ?? judgeWake(evidence, id, options).verdict;
+    const edit = (wake, change) => { const evidence = structuredClone(base(wake)); change(evidence); return evidence; };
+    // The complete record passes only with a supported mechanism, and "simulated" stays synthetic.
+    assert.equal(code(base("test-mechanism")), "causal-wake");
+    assert.equal(code(base("simulated")), "synthetic-causal-wake");
+    assert.equal(code(base("invented")), "E_UNSUPPORTED_WAKE");
+    assert.equal(code(base("test-mechanism"), {}), "E_UNSUPPORTED_WAKE");
+    // Dot's record: starts only in final, ready [], and no room.
+    const dot = edit("invented", e => { e.events[3].ready = []; e.final = { starts: { 1: 1 } }; delete e.room; });
+    assert.equal(code(dot), "E_SCHEMA");
+    for (const [name, change, expected] of [
+      ["final without receipts and readies", e => { e.final.receipts = {}; e.final.readies = {}; }, "E_FINAL_MISMATCH"],
+      ["final without readies", e => { e.final.readies = {}; }, "E_FINAL_MISMATCH"],
+      ["pull without ready", e => { e.events[3].ready = []; e.final.readies = {}; }, "E_READY_MISSING"],
+      ["ready for another seq", e => { e.events[3].ready = [2]; }, "E_UNMATCHED_EFFECT"],
+      ["missing turn-end", e => { e.events.pop(); }, "E_INCOMPLETE_TURN"],
+      ["missing pull", e => { e.events.splice(3, 1); }, "E_INCOMPLETE_TURN"],
+      ["second pull", e => { e.events.splice(4, 0, { t: 4, kind: "pull", turnId: "u", started: [], ready: [] }); }, "E_DUPLICATE_OBSERVATION"],
+      ["repeated trigger id", e => { e.events.splice(2, 0, { t: 2, kind: "trigger", triggerId: "x", deliveryId: id, source: "event" }); },
+        "E_TRIGGER_REPEATED"],
+      ["repeated commit", e => { e.events.splice(1, 0, { t: 1, kind: "commit", deliveryId: id, seq: 1 }); }, "E_COMMIT_REPEATED"],
+      ["commit of another room", e => { e.events[0].deliveryId = "syn-delivery:office-syn-a:room-syn-b:dot:1"; }, "E_COMMIT_MISMATCH"],
+      ["event turn without a trigger", e => { e.events[2].triggerId = null; }, "E_TURN_CAUSE"],
+      ["event turn naming a missing trigger", e => { e.events[2].triggerId = "y"; }, "E_TURN_CAUSE"],
+      ["trigger before the commit", e => { const [trigger] = e.events.splice(1, 1); e.events.unshift({ ...trigger, t: 0.5 }); },
+        "E_UNMATCHED_TRIGGER"],
+      ["trigger for another delivery", e => { e.events[1].deliveryId = id.replace(/1$/, "2"); }, "E_UNMATCHED_TRIGGER"],
+      ["extra field", e => { e.events[3].note = "ok"; }, "E_ENTRY"],
+      ["missing field", e => { delete e.events[2].idle; }, "E_ENTRY"],
+      ["wrong type", e => { e.events[2].idle = "true"; }, "E_ENTRY"],
+      ["repeated seq in a pull", e => { e.events[3].started = [1, 1]; }, "E_ENTRY"],
+      ["setup missing a field", e => { delete e.setup.triggerRegistered; }, "E_SETUP"],
+      ["trigger not registered", e => { e.setup.triggerRegistered = false; }, "E_NO_SUPPORTED_WAKE"],
+      ["final for an uncommitted seq", e => { e.final.starts[7] = 1; }, "E_UNMATCHED_EFFECT"],
+      ["final count of two", e => { e.final.readies[1] = 2; }, "E_DUPLICATE_EFFECT"],
+    ]) assert.equal(code(edit("test-mechanism", change)), expected, name);
+  }],
+
   ["malformed or reordered evidence is rejected before any judgement", async () => {
+    const shell = events => ({ schema: "ai-office.wake-evidence.v1", room: { officeId: "office-syn-a", roomId: "room-syn-a" },
+      setup: { wake: "simulated", dotGrantActive: true, triggerRegistered: true }, events,
+      final: { receipts: {}, starts: {}, readies: {} } });
     assert.equal(judgeWake({}, "x").code, "E_SCHEMA");
-    assert.equal(judgeWake({ schema: "ai-office.wake-evidence.v1", events: [{ t: 2, kind: "commit" }, { t: 1, kind: "commit" }] }, "x").code,
-      "E_ORDER");
-    assert.equal(judgeWake({ schema: "ai-office.wake-evidence.v1", events: [{ t: 1, kind: "turn-start", cause: "hint" }] }, "x").code,
-      "E_CAUSE");
-    assert.equal(judgeWake({ schema: "ai-office.wake-evidence.v1", events: [{ t: 1, kind: "pull", turnId: "x", started: [] }] }, "x").code,
-      "E_TURN_ORPHAN");
+    const commit = (t, seq) => ({ t, kind: "commit", deliveryId: "syn-delivery:office-syn-a:room-syn-a:dot:" + seq, seq });
+    assert.equal(judgeWake(shell([commit(2, 1), commit(1, 2)]), "x").code, "E_ORDER");
+    assert.equal(judgeWake(shell([{ t: 1, kind: "turn-start", turnId: "a", triggerId: null, cause: "hint", idle: true }]), "x").code,
+      "E_ENTRY");
+    assert.equal(judgeWake(shell([{ t: 1, kind: "pull", turnId: "x", started: [], ready: [] }]), "x").code, "E_TURN_ORPHAN");
+    assert.equal(judgeWake({ ...shell([]), room: { officeId: "office-syn-a", roomId: "bad room" } }, "x").code, "E_ROOM");
+    assert.equal(judgeWake(shell([]), "bad id!").code, "E_DELIVERY_ID");
   }],
 ];
