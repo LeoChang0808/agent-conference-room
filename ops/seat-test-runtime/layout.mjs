@@ -23,6 +23,8 @@ export function layout(root = "/") {
     copyTo: join(root, "backup/to"),                 // copy-data: a new volume; the image's 999-owned 0700 mount point seeds it
     accountConfig: join(root, "state/account.json"),  // the bound Account office and its workspace room (account bind)
     scene: join(root, "run/ai-office-scene/scene.svg"), // optional read-only mount: the pre-rendered office scene
+    claims: join(root, "claims"),                    // owner-claim service only: its own anonymous volume, removed with it
+    claim: join(root, "claims/claim"),               // the one owner claim code file (owner claim issue), never printed
   });
 }
 

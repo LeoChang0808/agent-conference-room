@@ -9,6 +9,8 @@
 //     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
 //     roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles
 //     account start | account stop
+//     owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
+//     owner claim issue <hours 1-8> --out <new file> | owner session revoke
 //
 // The Account service (account.mjs) is its own profile. `account start` uses the
 // plain compose file, where AI_OFFICE_ACCOUNT_ENABLED is "false", so the service
@@ -19,8 +21,20 @@
 // logging off, its output is read here in memory, and the bearer is written once
 // to the new owner-only file named by --out (0600, refused if it exists, is a
 // link, or its directory is not the person's own and closed to others).
+//
+// `owner claim issue` never reads the claim code from any output. It runs the
+// owner-claim service (Docker logging off) under a fresh container name; the
+// operator there writes the code once to /claims/claim in that container's own
+// anonymous volume. This tool copies that one file with `docker cp` into a new
+// 0700 directory beside --out, writes the code once to --out (0600, O_EXCL,
+// never through a link), and then removes exactly that container and its
+// anonymous volume (`docker rm -v <name>`, never -f), so no copy of the code is
+// left in Docker. If anything fails after the code was issued, it is not
+// delivered; issuing a new code retires it, and it expires in 5 minutes anyway.
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, lstatSync, openSync, writeSync, fsyncSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync, writeSync,
+  fsyncSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -29,9 +43,10 @@ export const DEFAULT_PROJECT = "ai-office-seat-test";
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SERVICES = ["postgres", "core", "mcp-gateway"];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TITLE = /^(?!-)[^\0-\x1f\x7f]{1,200}$/u;
 
 /** The docker argv for one command, or null for anything else. Pure, so it is tested without Docker. */
-export function composeArgs(argv, { composeFile = join(here, "compose.json") } = {}) {
+export function composeArgs(argv, { composeFile = join(here, "compose.json"), random = randomBytes } = {}) {
   let project = DEFAULT_PROJECT, args = [...argv];
   if (args[0] === "--project") {
     if (!PROJECT.test(args[1] ?? "")) return null;
@@ -68,6 +83,18 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json") } =
         ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4])) return operator(["account", ...rest]);
       if (rest.length === 1 && rest[0] === "start") return [[...base, "--profile", "account", "up", "-d", "--wait", "account"]];
       if (rest.length === 1 && rest[0] === "stop") return [[...base, "--profile", "account", "stop", "account"]];
+      return null;
+    case "owner":
+      if (rest.length === 1 && rest[0] === "migrate") return operator(["owner", "migrate"]);
+      if (rest.length === 2 && rest[0] === "session" && rest[1] === "revoke") return operator(["owner", "session", "revoke"]);
+      if (rest.length === 7 && rest[0] === "bootstrap" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
+        rest[5] === "--title" && ACCOUNT_ID.test(rest[2]) && ACCOUNT_ID.test(rest[4]) && TITLE.test(rest[6])) return operator(["owner", ...rest]);
+      if (rest.length === 5 && rest[0] === "claim" && rest[1] === "issue" && /^[1-8]$/.test(rest[2]) && rest[3] === "--out" &&
+        isAbsolute(rest[4])) {
+        const container = `${project}-owner-claim-${random(6).toString("hex")}`;
+        return Object.assign([[...base, "--profile", "owner-claim", "run", "--name", container, "-T", "owner-claim",
+          "owner", "claim", "issue", rest[2]]], { claim: { out: rest[4], container } });
+      }
       return null;
     default: return null;
   }
@@ -112,8 +139,69 @@ export function writeBearer(out, bearer) {
   }
 }
 
-/** Runs the steps; `spawn` is injectable so the bearer handling is tested with a fake bearer and no Docker. */
+const CLAIM_CODE = /^[A-Za-z0-9_-]{43}\n$/;
+const OPAQUE_RUN = /[A-Za-z0-9_-]{43}/;
+
+/** Reads the copied claim file: a regular file of this user, not a link, holding exactly one code line. */
+export function readClaimCopy(path) {
+  const coded = code => Object.assign(new Error(code), { code });
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1 || info.size !== 44) throw coded("E_CLAIM_UNSAFE");
+    const buffer = Buffer.alloc(45);
+    const text = buffer.subarray(0, readSync(fd, buffer, 0, 45, 0)).toString("utf8");
+    if (!CLAIM_CODE.test(text)) throw coded("E_CLAIM_UNSAFE");
+    return text.slice(0, 43);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** owner claim issue: the code moves only file to file (see the header); every output line is checked to hold no code. */
+function runClaim(steps, { spawn, stdout, stderr }) {
+  const { out, container } = steps.claim;
+  try {
+    checkOut(out);
+  } catch (error) {
+    stderr.write(`refused ${error.code}\n`);
+    return 1;
+  }
+  let status = 1, delivered = false;
+  try {
+    const run = spawn("docker", steps[0], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 65536 });
+    for (const line of String(run.stdout ?? "").split("\n").filter(Boolean)) if (!OPAQUE_RUN.test(line)) stdout.write(line + "\n");
+    if (run.status !== 0) return run.status || 1;
+    const dir = mkdtempSync(join(dirname(out), ".owner-claim-"));
+    const copy = join(dir, "claim");
+    try {
+      const copied = spawn("docker", ["cp", `${container}:/claims/claim`, copy], { stdio: ["ignore", "ignore", "inherit"] });
+      if (copied.status === 0) {
+        writeBearer(out, readClaimCopy(copy));
+        delivered = true;
+        status = 0;
+      }
+    } finally {
+      try { unlinkSync(copy); } catch { /* never created */ }
+      rmdirSync(dir);
+    }
+  } catch {
+    status = 1;
+  } finally {
+    // Exactly the container this command named, and its anonymous /claims volume; never -f.
+    spawn("docker", ["rm", "-v", container], { stdio: ["ignore", "ignore", "inherit"] });
+  }
+  if (!delivered) {
+    stderr.write("refused E_CLAIM_NOT_DELIVERED; the code was not written anywhere you can use; issue a new one\n");
+    return status || 1;
+  }
+  stdout.write(`claim code written once to ${out} (0600); it is not shown here; it works once, within 5 minutes\n`);
+  return 0;
+}
+
+/** Runs the steps; `spawn` is injectable so the bearer and claim handling is tested with fake values and no Docker. */
 export function runSteps(steps, { spawn = spawnSync, stdout = process.stdout, stderr = process.stderr } = {}) {
+  if (steps.claim) return runClaim(steps, { spawn, stdout, stderr });
   if (steps.out) {
     try {
       checkOut(steps.out);
@@ -147,7 +235,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
       "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
       "reconcile | reset-all | roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
-      "account start | account stop\n");
+      "account start | account stop | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | " +
+      "owner claim issue <hours 1-8> --out <new file> | owner session revoke\n");
     process.exitCode = 2;
   } else {
     process.exitCode = runSteps(steps);

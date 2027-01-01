@@ -37,7 +37,7 @@ refresh 與 logout 的 store 用 `SELECT ... FOR SHARE` 鎖 accounts、membershi
 
 ## 給 package E 的接縫
 
-`ACCOUNT_FUNCTIONS` 目前列 `account_synthetic.consume_owner_claim`。它存在而且符合上面的條件時，`account roles` 只給 `seat_account` 這個函式的 EXECUTE（回報實際簽章），沒有 claims 表或 `account_sessions` INSERT 的權限；不存在就回報 `functions none`。E 的 migrate 之後重跑 `account roles` 即可。bootstrap、claim issue、session revoke 仍由 operator（`seat_test`）執行。E 的 claim 檔要放在一個 runtime UID 擁有、0700 的掛載目錄；本包沒有加這個掛載。
+`ACCOUNT_FUNCTIONS` 目前列 `account_synthetic.consume_owner_claim`。它存在而且符合上面的條件時，`account roles` 只給 `seat_account` 這個函式的 EXECUTE（回報實際簽章），沒有 claims 表或 `account_sessions` INSERT 的權限；不存在就回報 `functions none`。E 的 migrate 之後重跑 `account roles` 即可。bootstrap、claim issue、session revoke 仍由 operator（`seat_test`）執行。E 的 claim 檔要放在一個 runtime UID 擁有、0700 的掛載目錄；package H 以 `owner-claim` 服務自己的匿名 `/claims` volume 做到（見 README「Owner 本機領取」）。
 
 ## 測試
 

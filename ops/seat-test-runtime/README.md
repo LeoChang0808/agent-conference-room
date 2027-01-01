@@ -100,7 +100,7 @@ ROOM_PG_BIN=/usr/lib/postgresql/<版本>/bin node --test ops/seat-test-runtime/r
 - 這次交付時 Docker、PostgreSQL 17 和 `pg` 8.23.1 的密碼 TCP 登入都沒有在這裡跑過（這台沒有 Docker daemon，只有 PostgreSQL 16）；`docker compose config` 有驗過。
 - 沒有做 TLS／mTLS；邊界是同一台主機上的 Unix socket，core 和 gateway 必須在同一個 Docker 主機。
 - 單一實例，沒有高可用或自動備份排程。
-- package B 的 owner 任務區只以選用、預設關閉的 `account` 服務接上（見下方）；沒有任何登入方式，瀏覽器目前拿不到 session。
+- package B 的 owner 任務區只以選用、預設關閉的 `account` 服務接上（見下方）；唯一拿得到 session 的方式是 owner 的一次性本機領取碼（package H，另外預設關閉）。服務只聽容器內的 127.0.0.1，沒有主機 port，所以主機上的瀏覽器目前還連不到它。
 - 對外入口、真的 provider 授權和公開 Test gateway 都不在本包，留待使用者核准。
 
 ## Account 服務（選用、預設關閉）
@@ -120,10 +120,30 @@ node ops/seat-test-runtime/ops.mjs account stop
 
 - `account migrate`：database 裡沒有 Account read schema 時在一個交易內建立，然後跑綁定表的 migration（見 B 的文件）。印 `account schema created|present; binding table created|present|upgraded`。
 - `account bind`：Account office 必須已經存在；這個包不建立任何帳號、office、membership 或 session，所以在 owner 核准前這一步會回 `refused E_NO_ACCOUNT_OFFICE`。成功時把這一對寫進 `/state/account.json`（0600，只寫一次；之後要換另一對回 `E_ACCOUNT_CONFIGURED`）。
-- 服務掛載 `checkpoint`（唯讀，讀設定與 account.json）和 `db-secret`（唯讀），只在 `db` 網路，沒有 `ports`。server 只綁容器內的 `127.0.0.1:8090`，其他容器和主機都連不到。
-- 沒有合成登入、合成會議 snapshot 或頭像（server 也拒絕混用）。`/account` 說明這裡不提供登入。
+- 服務掛載 `checkpoint`（唯讀，讀設定與 account.json）和 `db-account-secret`（唯讀，以 `seat_account` 登入），只在 `db` 網路，沒有 `ports`。server 只綁容器內的 `127.0.0.1:8090`，其他容器和主機都連不到。
+- 沒有合成登入、合成會議 snapshot 或頭像（server 也拒絕混用）。沒開領取時 `/account` 說明這裡不提供登入。
 - Office 頁需要預先產生的場景：映像裡沒有 Python 產生器。把場景檔唯讀掛在 `/run/ai-office-scene/scene.svg` 時才有 Office 頁；沒掛就只有 `/account`、`/api/workspace`、`/auth/logout` 和 `/test-seat/board`。場景檔以 `O_NOFOLLOW` 讀，必須是一般檔案、別人不能寫、最多 2 MiB。
-- 暫時性的 owner 本機 bootstrap session 只有計畫，見 `ACCOUNT-BOOTSTRAP-PLAN.md`，沒有實作。
+- owner 本機 bootstrap 與一次性領取見下一節（package H）。
+
+### Owner 本機領取（package H，預設關閉）
+
+E 的程式（`cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md`）接進 runtime。每一步都是明確的 operator 指令，以 bootstrap superuser 跑；服務只以 `seat_account` 呼叫 E 的 `consume_owner_claim`。
+
+```sh
+node ops/seat-test-runtime/ops.mjs account migrate
+node ops/seat-test-runtime/ops.mjs owner migrate                  # claims 表與 consume 函式
+node ops/seat-test-runtime/ops.mjs owner bootstrap --account-office <id> --account-room <id> --title <名稱>   # 唯一 owner，只能一次
+node ops/seat-test-runtime/ops.mjs account bind --account-office <同上> --account-room <同上>
+node ops/seat-test-runtime/ops.mjs account roles                  # seat_account，含這個函式的 EXECUTE
+node ops/seat-test-runtime/ops.mjs owner claim issue <1-8 小時> --out <新檔案的絕對路徑>
+node ops/seat-test-runtime/ops.mjs owner session revoke           # 這個 office 所有 owner session 與未用碼
+```
+
+- `owner claim issue` 與 `owner session revoke` 只作用在 `account bind` 綁定的 office；沒綁定回 `E_NOT_BOUND`。
+- 領取碼不經過任何輸出：`ops.mjs` 用新的容器名稱跑 `owner-claim` 服務（operator 的同一個映像與入口、Docker logging 關閉、只掛 `checkpoint` 與 `db-secret` 唯讀、`/claims` 是這個容器自己的匿名 volume）。operator 把碼以 `O_EXCL|O_NOFOLLOW`、0600 寫進 `/claims/claim`；`ops.mjs` 用 `docker cp` 把這一個檔案複製到 `--out` 旁邊一個新的 0700 目錄，檢查它是自己的一般檔案、只有一行碼，再以 0600、`O_EXCL`、不跟連結寫到 `--out`，刪掉暫存複本，最後 `docker rm -v <這次的容器名稱>`（不用 `-f`），所以 Docker 裡不留任何複本。`--out` 已存在、目錄不是自己的或別人可寫，在發碼前就拒絕。發碼後任何一步失敗都回 `refused E_CLAIM_NOT_DELIVERED`；那個碼不在任何人拿得到的地方，5 分鐘後過期，再發一個新的就會作廢它。
+- 服務的領取路由（`POST /auth/local-claim`）另外一道關：`AI_OFFICE_ACCOUNT_CLAIM` 在 compose 裡是 `"false"`，不是剛好 `"true"` 就沒有這條路由。打開要再套 `compose.account-claim.json`（和 `compose.account-enabled.json` 一樣留給使用者核准，`ops.mjs` 不會套）。打開時 E 的函式必須是審過的形狀（`checkConsumeFunction` 回 `current`），否則 `E_CLAIM_UNAVAILABLE`、不啟動。
+- 領取碼 5 分鐘、只能用一次、只有最新的有效；session 1 到 8 小時，只存 digest。登出、撤銷、到期都照 E 與 F 的規則；refresh 與 logout 以 `seat_account` 跑，受 F 的守門 trigger 限制。
+- 限制：服務沒有主機 port（本包不加），主機的瀏覽器還不能領取；要讓 owner 在自己的瀏覽器用，需要另外核准一個只綁 loopback 的轉接方式。`docker cp`、匿名 volume 與 `docker rm -v` 沒有在這裡用真的 Docker 跑過，只有假的 spawn 測試。
 
 測試（不需 Docker）：
 
@@ -131,4 +151,5 @@ node ops/seat-test-runtime/ops.mjs account stop
 node --test ops/seat-test-runtime/runtime.test.mjs
 OFFICE_PREVIEW_TEST_SCENE=<預先產生的 scene.svg> ROOM_PG_BIN=/usr/lib/postgresql/<版本>/bin \
   node --test ops/seat-test-runtime/account-pg.integration.mjs   # 非 root；沒設場景時略過 Office 頁那一步
+ROOM_PG_BIN=/usr/lib/postgresql/<版本>/bin node --test ops/seat-test-runtime/owner-claim-pg.integration.mjs   # 非 root；H 的合併測試
 ```

@@ -17,7 +17,7 @@ import { checkRoom, configText, dataDirectory, killSwitchAt, markReady, newLinkK
 import { copyData } from "./copy-data.mjs";
 import { layout } from "./layout.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
-import { composeArgs, runSteps } from "./ops.mjs";
+import { composeArgs, readClaimCopy, runSteps } from "./ops.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -134,6 +134,23 @@ test("the host operator maps each command to one fixed docker argv and nothing e
   for (const bad of [["roles"], ["roles", "drop"], ["roles", "migrate", "x"], ["account", "roles", "x"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
   }
+  assert.deepEqual(composeArgs(["owner", "migrate"], { composeFile: file }), [[...operatorRun, "owner", "migrate"]]);
+  assert.deepEqual(composeArgs(["owner", "session", "revoke"], { composeFile: file }), [[...operatorRun, "owner", "session", "revoke"]]);
+  assert.deepEqual(composeArgs(["owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a", "--title", "Leo's office"],
+    { composeFile: file }), [[...operatorRun, "owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a",
+    "--title", "Leo's office"]]);
+  const claim = composeArgs(["owner", "claim", "issue", "2", "--out", "/home/o/claim"], { composeFile: file, random: n => Buffer.alloc(n, 0xab) });
+  assert.deepEqual([...claim], [[...base, "--profile", "owner-claim", "run", "--name", "ai-office-seat-test-owner-claim-abababababab", "-T",
+    "owner-claim", "owner", "claim", "issue", "2"]]);
+  assert.deepEqual(claim.claim, { out: "/home/o/claim", container: "ai-office-seat-test-owner-claim-abababababab" });
+  for (const bad of [["owner"], ["owner", "migrate", "x"], ["owner", "claim", "issue", "9", "--out", "/o"], ["owner", "claim", "issue", "0", "--out", "/o"],
+    ["owner", "claim", "issue", "2"], ["owner", "claim", "issue", "2", "--out", "rel"], ["owner", "claim", "issue", "2", "--account-office", "x"],
+    ["owner", "session", "revoke", "--account-office", "x"], ["owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a"],
+    ["owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a", "--title", ""],
+    ["owner", "bootstrap", "--account-office", "office-acct-a", "--account-room", "room-acct-a", "--title", "a\nb"],
+    ["owner", "bootstrap", "--account-office", "-x", "--account-room", "room-acct-a", "--title", "t"], ["owner", "grant"]]) {
+    assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
+  }
   for (const bad of [["account"], ["account", "enable"], ["account", "bind", "--account-office", "office-acct-a"],
     ["account", "bind", "--account-office", "-x", "--account-room", "room-acct-a"], ["account", "start", "-f"], ["account", "session"]]) {
     assert.equal(composeArgs(bad, { composeFile: file }), null, JSON.stringify(bad));
@@ -152,7 +169,7 @@ test("the host operator maps each command to one fixed docker argv and nothing e
 });
 
 test("compose: no host ports, internal networks, gateway off by default, explicit starts only", () => {
-  assert.deepEqual(Object.keys(services).sort(), ["account", "core", "mcp-gateway", "operator", "postgres", "probe"]);
+  assert.deepEqual(Object.keys(services).sort(), ["account", "core", "mcp-gateway", "operator", "owner-claim", "postgres", "probe"]);
   for (const [name, service] of Object.entries(services)) {
     for (const key of ["ports", "expose", "network_mode", "privileged", "devices", "extra_hosts", "env_file", "secrets", "pid", "ipc"]) {
       assert.equal(service[key], undefined, `${name}.${key}`);
@@ -167,10 +184,11 @@ test("compose: no host ports, internal networks, gateway off by default, explici
     assert.ok(Array.isArray(service.profiles) && service.profiles.length === 1, name);
     const env = service.environment ?? {};
     assert.deepEqual(Object.keys(env), name === "mcp-gateway" ? ["AI_OFFICE_GATEWAY_ENABLED"]
-      : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED"] : [], name);
+      : name === "account" ? ["AI_OFFICE_ACCOUNT_ENABLED", "AI_OFFICE_ACCOUNT_CLAIM"] : [], name);
   }
   assert.equal(services["mcp-gateway"].environment.AI_OFFICE_GATEWAY_ENABLED, "false");
   assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_ENABLED, "false");
+  assert.equal(services.account.environment.AI_OFFICE_ACCOUNT_CLAIM, "false", "The owner's local claim route is off by default");
   for (const network of Object.values(compose.networks)) assert.equal(network.internal, true);
   const nets = name => Array.isArray(services[name].networks) ? services[name].networks : Object.keys(services[name].networks);
   assert.deepEqual(nets("postgres"), ["db"]);
@@ -179,14 +197,19 @@ test("compose: no host ports, internal networks, gateway off by default, explici
   assert.deepEqual(nets("operator"), ["db"]);
   assert.deepEqual(nets("probe"), ["edge"]);
   assert.deepEqual(nets("account"), ["db"]);
+  assert.deepEqual(nets("owner-claim"), ["db"]);
+  assert.deepEqual(services["owner-claim"].profiles, ["owner-claim"]);
+  assert.deepEqual(services["owner-claim"].entrypoint, services.operator.entrypoint);
   assert.deepEqual(services.account.profiles, ["account"]);
   assert.deepEqual(services.operator.profiles, ["operator"]);
   assert.deepEqual(services.probe.profiles, ["probe"]);
-  for (const name of ["operator", "probe"]) assert.deepEqual(services[name].logging, { driver: "none" }, name);
+  for (const name of ["operator", "owner-claim", "probe"]) assert.deepEqual(services[name].logging, { driver: "none" }, name);
   const override = JSON.parse(readFileSync(join(here, "compose.gateway-enabled.json"), "utf8"));
   assert.deepEqual(override, { services: { "mcp-gateway": { environment: { AI_OFFICE_GATEWAY_ENABLED: "true" } } } });
   const accountOverride = JSON.parse(readFileSync(join(here, "compose.account-enabled.json"), "utf8"));
   assert.deepEqual(accountOverride, { services: { account: { environment: { AI_OFFICE_ACCOUNT_ENABLED: "true" } } } });
+  const claimOverride = JSON.parse(readFileSync(join(here, "compose.account-claim.json"), "utf8"));
+  assert.deepEqual(claimOverride, { services: { account: { environment: { AI_OFFICE_ACCOUNT_CLAIM: "true" } } } });
 });
 
 test("compose: each secret boundary is its own volume, mounted read-only where only read", () => {
@@ -203,8 +226,11 @@ test("compose: each secret boundary is its own volume, mounted read-only where o
     "link-secret": "/secrets/link:rw", control: "/control:rw" });
   assert.deepEqual(mounts("probe"), {});
   assert.deepEqual(mounts("account"), { checkpoint: "/state:ro", "db-account-secret": "/secrets/db-account:ro" });
-  // The bootstrap superuser's password is mounted in the operator only.
-  for (const name of Object.keys(services)) assert.equal("db-secret" in mounts(name), name === "operator", name);
+  // The claim container: read-only state and superuser password, and its own anonymous /claims volume (removed with it).
+  assert.deepEqual(services["owner-claim"].volumes, ["checkpoint:/state:ro", "db-secret:/secrets/db:ro", "/claims"]);
+  assert.equal(compose.volumes.claims, undefined, "No named volume ever holds a claim code");
+  // The bootstrap superuser's password is mounted in the operator (and its one-off claim variant) only.
+  for (const name of Object.keys(services)) assert.equal("db-secret" in mounts(name), ["operator", "owner-claim"].includes(name), name);
   for (const name of ["pgdata", "checkpoint", "db-secret", "db-core-secret", "db-account-secret", "link-secret", "control"]) {
     assert.equal(compose.volumes[name].driver_opts, undefined, name);
   }
@@ -234,8 +260,8 @@ test("the Dockerfile copies and the dockerignore allows exactly the role import 
     "tests/portable-pg/package.json"].sort());
   const pinned = readFileSync(join(repo, "tests/portable-pg/Dockerfile"), "utf8");
   for (const image of dockerfile.match(/^FROM \S+/gm)) assert.ok(pinned.includes(image), image);
-  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \\\n/);
-  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to\n/);
+  assert.match(dockerfile, /chown 999:999 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims \\\n/);
+  assert.match(dockerfile, /chmod 0700 \/state \/secrets\/db \/secrets\/db-core \/secrets\/db-account \/secrets\/link \/control \/link \/backup\/from \/backup\/to \/claims\n/);
   assert.match(dockerfile, /^USER 999:999$/m);
 });
 
@@ -399,6 +425,59 @@ test("seat issue writes a (fake) bearer once to a new owner-only file and never 
     assert.equal(printed.text().includes("aot_"), false);
   }
   assert.deepEqual(readdirSync(dir), ["dot.bearer"]);
+});
+
+test("owner claim issue copies the (fake) code file to one new owner-only file, prints no code, removes its one container", () => {
+  const dir = join(scratch(), "owner");
+  mkdirSync(dir, { mode: 0o700 });
+  const CODE = "C".repeat(43);
+  const args = out => composeArgs(["owner", "claim", "issue", "2", "--out", out], { composeFile: "/c.json", random: n => Buffer.alloc(n, 1) });
+  const NAME = "ai-office-seat-test-owner-claim-010101010101";
+  // A fake docker: run prints the operator's line (and here, as a trap, a code-like line); cp writes the file it was given.
+  const fakeDocker = ({ run = 0, cp = 0, content = CODE + "\n", printed = "" } = {}) => {
+    const calls = [];
+    const spawn = (cmd, argv, options) => {
+      calls.push([cmd, argv, options]);
+      if (argv[0] === "compose") return { status: run, stdout: "claim for office-acct-a written once to /claims/claim (0600)\n" + printed };
+      if (argv[0] === "cp" && cp === 0) writeFileSync(argv[2], content, { mode: 0o600 });
+      return { status: argv[0] === "cp" ? cp : 0 };
+    };
+    return { spawn, calls };
+  };
+  const out = join(dir, "claim.txt");
+  const ok = fakeDocker({ printed: CODE + "\n" });
+  const stdout = sink(), stderr = sink();
+  assert.equal(runSteps(args(out), { spawn: ok.spawn, stdout, stderr }), 0);
+  assert.deepEqual(ok.calls.map(call => call[1][0]), ["compose", "cp", "rm"]);
+  assert.deepEqual(ok.calls[0][2].stdio, ["ignore", "pipe", "inherit"]);
+  assert.deepEqual(ok.calls[1][1].slice(0, 2), ["cp", NAME + ":/claims/claim"]);
+  assert.equal(dirname(dirname(ok.calls[1][1][2])), dir, "The copy lands in a new directory beside --out");
+  assert.deepEqual(ok.calls[2][1], ["rm", "-v", NAME]);
+  assert.equal(readFileSync(out, "utf8"), CODE + "\n");
+  assert.equal(lstatSync(out).mode & 0o777, 0o600);
+  assert.equal(stdout.text().includes(CODE) || stderr.text().includes(CODE), false, "No output line holds the code");
+  assert.match(stdout.text(), /claim code written once to /);
+  assert.deepEqual(readdirSync(dir), ["claim.txt"], "The copy and its directory are gone");
+
+  const again = fakeDocker();
+  assert.equal(runSteps(args(out), { spawn: again.spawn, stdout: sink(), stderr: sink() }), 1);
+  assert.equal(again.calls.length, 0, "An existing --out is refused before anything is issued");
+  for (const [name, options, expected] of [["run-fails", { run: 1 }, ["compose", "rm"]], ["cp-fails", { cp: 1 }, ["compose", "cp", "rm"]],
+    ["bad-content", { content: "not a code\n" }, ["compose", "cp", "rm"]], ["two-lines", { content: CODE + "\n" + CODE + "\n" }, ["compose", "cp", "rm"]]]) {
+    const target = join(dir, name);
+    const run = fakeDocker(options);
+    const err = sink();
+    assert.equal(runSteps(args(target), { spawn: run.spawn, stdout: sink(), stderr: err }), 1, name);
+    assert.deepEqual(run.calls.map(call => call[1][0]), expected, name);
+    assert.deepEqual(run.calls.at(-1)[1], ["rm", "-v", NAME], name);
+    assert.equal(existsSync(target), false, name);
+    assert.equal(err.text().includes(CODE), false, name);
+  }
+  assert.deepEqual(readdirSync(dir), ["claim.txt"]);
+  // The copy is read without following a link.
+  const link = join(dir, "link");
+  symlinkSync(out, link);
+  assert.throws(() => readClaimCopy(link), { code: "ELOOP" });
 });
 
 test("account service: off unless enabled and bound, scene mount read safely, config written once", async () => {

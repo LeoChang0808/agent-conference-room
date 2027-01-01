@@ -1,4 +1,6 @@
-# 暫時性的 owner 本機 bootstrap session（計畫，未實作）
+# 暫時性的 owner 本機 bootstrap session（計畫）
+
+> 已實作的是選項 B（一次性本機領取碼）：程式在 `cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md`（package E），runtime 接線見 README「Owner 本機領取」（package H）。指令名稱與本計畫不同：`owner bootstrap`、`owner claim issue`、`owner session revoke`。以下保留原始計畫。
 
 目的：在任何真的登入方式（Google、Email）核准之前，讓唯一的 owner（Leo）能在自己電腦的瀏覽器看 owner 任務區。這不是假的登入，也不是公開登入：沒有登入頁、沒有帳號密碼、沒有 provider，任何網路上的人都碰不到。本文件只是計畫，程式裡沒有任何一步；每一步都要先核准。
 

@@ -260,7 +260,8 @@
         "account"
       ],
       "environment": {
-        "AI_OFFICE_ACCOUNT_ENABLED": "false"
+        "AI_OFFICE_ACCOUNT_ENABLED": "false",
+        "AI_OFFICE_ACCOUNT_CLAIM": "false"
       },
       "networks": [
         "db"
@@ -297,6 +298,45 @@
         "postgres": {
           "condition": "service_healthy"
         }
+      }
+    },
+    "owner-claim": {
+      "init": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "read_only": true,
+      "user": "999:999",
+      "image": "ai-office-seat-test-runtime:local",
+      "pull_policy": "never",
+      "profiles": [
+        "owner-claim"
+      ],
+      "networks": [
+        "db"
+      ],
+      "volumes": [
+        "checkpoint:/state:ro",
+        "db-secret:/secrets/db:ro",
+        "/claims"
+      ],
+      "tmpfs": [
+        "/tmp:size=16m,mode=1777"
+      ],
+      "cpus": 1.0,
+      "mem_limit": "512m",
+      "pids_limit": 128,
+      "restart": "no",
+      "entrypoint": [
+        "/usr/local/bin/node",
+        "/runner/ops/seat-test-runtime/role.mjs",
+        "operator"
+      ],
+      "logging": {
+        "driver": "none"
       }
     }
   },

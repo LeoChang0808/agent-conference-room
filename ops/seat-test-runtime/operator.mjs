@@ -15,6 +15,13 @@
 //       init makes them for a new install. Core refuses to start without it.
 //   account roles
 //       The optional Account service's role seat_account, after account migrate.
+//   owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text>
+//   owner claim issue <hours 1-8> | owner session revoke
+//       The owner bootstrap (cloudflare-room/ACCOUNT-OWNER-BOOTSTRAP.md), run as the
+//       bootstrap superuser. claim issue and session revoke act on the bound Account
+//       office. The claim code is written once to the new 0600 file /claims/claim,
+//       which exists only in the owner-claim service's own anonymous volume; no
+//       output line ever holds it, and ops.mjs copies it out with docker cp.
 //   account migrate | account bind --account-office <id> --account-room <id>
 //       The opt-in Account service's explicit steps (account.mjs), with the
 //       running database. Neither creates an account, membership, session or grant.
@@ -30,6 +37,7 @@ import { checkRoom, configText, killSwitchAt, newLinkKey, newPassword, ownerDire
 import { initCluster, socketQuery, startCluster } from "./pg-cluster.mjs";
 import { DATABASE, DB_HOST, DB_USER } from "./layout.mjs";
 import { ACCOUNT_ROLE, CORE_ROLE, migrateRole, updateHba } from "./db-roles.mjs";
+import { runOwnerCommand } from "../../cloudflare-room/src/office-account-owner-cli.mjs";
 
 /** A role's password file: read it, or write a new one once. */
 async function rolePassword(path) {
@@ -45,7 +53,9 @@ async function rolePassword(path) {
 
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
   "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
-  "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles";
+  "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
+  "owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
+  "owner session revoke";
 const coded = code => Object.assign(new Error(code), { code });
 const exists = path => lstat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
 
@@ -131,6 +141,30 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
           out(`account role ${account.status}; functions ${functions}; password file written once, not shown`);
         }
         return 0;
+      } finally {
+        await pool.end();
+      }
+    }
+    if (command === "owner") {
+      const claim = rest.length === 3 && rest[0] === "claim" && rest[1] === "issue" && /^[1-8]$/.test(rest[2]);
+      const revoke = rest.length === 2 && rest[0] === "session" && rest[1] === "revoke";
+      const bootstrap = rest.length === 7 && rest[0] === "bootstrap" && rest[1] === "--account-office" && rest[3] === "--account-room" &&
+        rest[5] === "--title";
+      if (!claim && !revoke && !bootstrap && !(rest.length === 1 && rest[0] === "migrate")) return usage();
+      await readConfig(paths.config);
+      let ownerArgs = rest;
+      if (claim || revoke) {
+        // Only the Account office this runtime is bound to (account bind).
+        const { readAccountConfig } = await import("./account.mjs");
+        const { accountOfficeId } = readAccountConfig(paths.accountConfig);
+        ownerArgs = claim ? ["claim", "issue", rest[2], "--account-office", accountOfficeId, "--out", paths.claim]
+          : ["session", "revoke", "--account-office", accountOfficeId];
+      }
+      Pool ??= (await import("pg")).default.Pool;
+      const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
+      pool.on?.("error", () => {});
+      try {
+        return await runOwnerCommand(ownerArgs, { pool, stdout, stderr, now });
       } finally {
         await pool.end();
       }

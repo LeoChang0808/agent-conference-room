@@ -3,8 +3,12 @@
 // same PostgreSQL database as the room. Off by default in three ways: it is in
 // its own compose profile, it refuses to start unless AI_OFFICE_ACCOUNT_ENABLED
 // is exactly "true" (compose sets "false"), and it refuses unless the operator
-// bound this runtime's room to an Account office. It has no sign-in route of any
-// kind, publishes no port and listens on the container's own 127.0.0.1 only.
+// bound this runtime's room to an Account office. It publishes no port and listens
+// on the container's own 127.0.0.1 only. It has no sign-in route, except the
+// owner's one-time local claim (POST /auth/local-claim), which is off unless
+// AI_OFFICE_ACCOUNT_CLAIM is also exactly "true" (compose sets "false") and E's
+// consume function is present in its reviewed shape. The claim runs on the same
+// seat_account pool, which may only EXECUTE that function.
 //
 // Operator steps (operator.mjs), each explicit:
 //   account migrate   the Account read schema, if absent, and the binding table
@@ -21,6 +25,7 @@ import { createPgAccountRefreshStore } from "../../cloudflare-room/src/office-ac
 import { createAccountSessionRefresh } from "../../cloudflare-room/src/office-account-refresh.mjs";
 import { createPgTestSeatBoardReader } from "../../cloudflare-room/src/office-account-test-seat-board.mjs";
 import { bindTestSeatRoom, checkTestSeatBinding, migrateTestSeatBoard } from "../../cloudflare-room/src/office-account-test-seat-setup.mjs";
+import { checkConsumeFunction, consumeOwnerClaim } from "../../cloudflare-room/src/office-account-owner-bootstrap.mjs";
 import { createPortableAccountServer } from "../../cloudflare-room/src/portable-account-server.mjs";
 import { markReady, ownerDirectory, readConfig, readOwnerFile, writeOwnerFile } from "./files.mjs";
 import { ACCOUNT_PORT, DATABASE, DB_ACCOUNT_USER, DB_HOST } from "./layout.mjs";
@@ -145,15 +150,23 @@ export async function startAccount({ paths, room, Pool, db = DB_HOST, env = proc
   try {
     const scope = { environment: "test", accountOfficeId: account.accountOfficeId, officeId: room.officeId, roomId: room.roomId };
     if ((await checkTestSeatBinding({ pool, ...scope })).bound !== true) throw coded("E_NOT_BOUND");
+    // The owner's local claim: explicit, default off, and only on E's reviewed function.
+    let ownerClaim;
+    if (env.AI_OFFICE_ACCOUNT_CLAIM === "true") {
+      if ((await checkConsumeFunction({ pool })).state !== "current") throw coded("E_CLAIM_UNAVAILABLE");
+      const claimScope = { environment: "test", accountOfficeId: account.accountOfficeId };
+      ownerClaim = { scope: claimScope, consume: code => consumeOwnerClaim({ pool, ...claimScope, code }) };
+    }
     const common = { environment: "test", now, enabled: true };
     const server = createPortableAccountServer({ enabled: true, uiPreview: true, officeShell: sceneSvg !== undefined, sceneSvg,
       scope: { officeId: account.accountOfficeId, roomId: account.accountRoomId }, listenPort,
       testSeatBoard: createPgTestSeatBoardReader({ pool, ...scope, now, enabled: true }),
       reader: createAccountReadRepository({ ...common, source: createPgAccountReadSource({ pool }) }),
       refresher: createAccountSessionRefresh({ ...common, store: createPgAccountRefreshStore({ pool }) }),
-      logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }) });
+      logouter: createAccountLogout({ ...common, store: createPgAccountLogoutStore({ pool }) }),
+      ...(ownerClaim ? { ownerClaim } : {}) });
     const origin = await server.start();
-    return { origin, officePage: sceneSvg !== undefined, close: async () => { await server.close(); await pool.end(); } };
+    return { origin, officePage: sceneSvg !== undefined, claimRoute: ownerClaim !== undefined, close: async () => { await server.close(); await pool.end(); } };
   } catch (error) {
     await pool.end();
     throw error;
@@ -169,6 +182,7 @@ export async function runAccount({ signal, say, paths, env = process.env }) {
   try {
     await markReady(paths.run, paths.ready("account"));
     say(account.officePage ? "seat_runtime_account_ready" : "seat_runtime_account_ready_no_office_page");
+    if (account.claimRoute) say("seat_runtime_account_owner_claim_route_on");
     await untilAborted(signal);
   } finally {
     await account.close();

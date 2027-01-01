@@ -2,7 +2,7 @@
 # Dependencies come from the existing pinned pg-only lockfile; nothing else is installed.
 # The mount points are made here, owned by 999 with mode 0700, so that each new named
 # volume starts owner-only for the runtime user (including a new backup volume mounted
-# at /backup/to by copy-data). /tmp stays the root-owned tmpfs; the runtime makes its
+# at /backup/to by copy-data, and the owner-claim service's anonymous /claims volume). /tmp stays the root-owned tmpfs; the runtime makes its
 # own 0700 /tmp/seat-run inside it.
 FROM docker.io/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS dependencies
 WORKDIR /runner
@@ -10,12 +10,13 @@ COPY tests/portable-pg/package.json tests/portable-pg/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=optional --no-audit --no-fund
 
 FROM docker.io/library/postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 AS seat-test-runtime
-RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to \
- && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to \
- && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to
+RUN mkdir -p /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims \
+ && chown 999:999 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims \
+ && chmod 0700 /state /secrets/db /secrets/db-core /secrets/db-account /secrets/link /control /link /backup/from /backup/to /claims
 WORKDIR /runner
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /runner/node_modules ./node_modules
+COPY cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql cloudflare-room/schema/office-account-owner-bootstrap-postgres.sql
 COPY cloudflare-room/schema/office-account-read-postgres.sql cloudflare-room/schema/office-account-read-postgres.sql
 COPY cloudflare-room/schema/office-account-test-seat-board-postgres.sql cloudflare-room/schema/office-account-test-seat-board-postgres.sql
 COPY cloudflare-room/schema/office-room-storage-postgres.sql cloudflare-room/schema/office-room-storage-postgres.sql
@@ -32,6 +33,8 @@ COPY cloudflare-room/src/office-account-read.mjs cloudflare-room/src/office-acco
 COPY cloudflare-room/src/office-account-refresh-pg.mjs cloudflare-room/src/office-account-refresh-pg.mjs
 COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-account-refresh.mjs
 COPY cloudflare-room/src/office-account-task-board.mjs cloudflare-room/src/office-account-task-board.mjs
+COPY cloudflare-room/src/office-account-owner-bootstrap.mjs cloudflare-room/src/office-account-owner-bootstrap.mjs
+COPY cloudflare-room/src/office-account-owner-cli.mjs cloudflare-room/src/office-account-owner-cli.mjs
 COPY cloudflare-room/src/office-account-test-seat-board.mjs cloudflare-room/src/office-account-test-seat-board.mjs
 COPY cloudflare-room/src/office-account-test-seat-setup.mjs cloudflare-room/src/office-account-test-seat-setup.mjs
 COPY cloudflare-room/src/office-auth-fixture.mjs cloudflare-room/src/office-auth-fixture.mjs
