@@ -6,10 +6,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RESERVED_PORTS, createPreviewHandler, previewListenAddress, previewPort, startAccountRelay, startPreview } from "./account-preview.mjs";
+import { RESERVED_PORTS, createPreviewHandler, createPreviewServer, previewListenAddress, previewPort, startAccountRelay, startPreview } from "./account-preview.mjs";
 import { listenOnSocket } from "./link.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,14 +51,33 @@ function send(socketPath, { method = "GET", path = "/account", headers = {}, bod
   });
 }
 
+/**
+ * Sends raw bytes and reads whatever comes back until the server closes, so a refusal is read the same way on
+ * every platform. Write errors (EPIPE, ECONNRESET) after the server has answered are expected and ignored; the
+ * body of a refused request is never sent, so the server never closes in the middle of it.
+ */
+function raw(socketPath, text) {
+  return new Promise(resolve => {
+    const socket = createConnection({ path: socketPath });
+    let answer = "";
+    const done = () => resolve({ status: Number(/^HTTP\/1\.1 (\d{3}) /.exec(answer)?.[1] ?? 0), answer });
+    socket.on("data", chunk => { answer += chunk; });
+    socket.on("error", () => {});
+    socket.on("close", done);
+    socket.setTimeout(5000, () => socket.destroy());
+    socket.write(text);
+  });
+}
+const head = (line, headers) => `${line}\r\n${headers.map(header => header + "\r\n").join("")}\r\n`;
+
 async function world(options = {}) {
   const dir = scratch();
   const account = await fakeAccount(join(dir, "account", "http.sock"));
   const handler = createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: join(dir, "account", "http.sock"), port: ACCOUNT }, ...options });
-  const front = createServer(handler);
+  const front = createPreviewServer(handler);
   const frontSocket = join(dir, "front", "preview.sock");
   await listenOnSocket(front, frontSocket);
-  return { account, frontSocket, close: async () => { await new Promise(resolve => front.close(resolve)); await account.close(); } };
+  return { account, frontSocket, upstreamSocket: join(dir, "account", "http.sock"), close: async () => { await new Promise(resolve => front.close(resolve)); await account.close(); } };
 }
 
 test("the port is explicit, unprivileged and never a reserved one; the address is never a wildcard", () => {
@@ -96,7 +116,7 @@ test("off unless enabled exactly, and a port and a safe address are required bef
     listenAddress: "127.0.0.1", upstream, listen: [join(dir, "p.sock")] });
   assert.deepEqual([started.port, started.address], [PORT, "127.0.0.1"]);
   await started.close();
-  const off = createServer(createPreviewHandler({ enabled: false, port: PORT, upstream }));
+  const off = createPreviewServer(createPreviewHandler({ enabled: false, port: PORT, upstream }));
   await listenOnSocket(off, join(dir, "off", "p.sock"));
   assert.equal((await send(join(dir, "off", "p.sock"), { headers: { host: HOST } })).status, 404);
   await new Promise(resolve => off.close(resolve));
@@ -118,25 +138,89 @@ test("only the exact loopback Host and Origin pass; Host and Origin are rewritte
     assert.equal(post.status, 200);
     assert.equal(w.account.seen[1].headers.origin, `http://127.0.0.1:${ACCOUNT}`);
     assert.equal(w.account.seen[1].body, "{}");
+    // Plain refusals through a normal client: no body is sent with any of them.
     const seenBefore = w.account.seen.length;
     for (const [label, req, status] of [
       ["localhost Host", { headers: { host: `localhost:${PORT}` } }, 421],
       ["LAN Host", { headers: { host: `192.168.1.20:${PORT}` } }, 421],
       ["other port", { headers: { host: "127.0.0.1:18791" } }, 421],
       ["Account port", { headers: { host: `127.0.0.1:${ACCOUNT}` } }, 421],
-      ["no Host (Node's own HTTP parser answers 400)", { headers: {} }, 400],
       ["foreign Origin", { headers: { host: HOST, origin: "http://127.0.0.1:18791" } }, 403],
       ["https Origin", { headers: { host: HOST, origin: `https://${HOST}` } }, 403],
       ["null Origin", { headers: { host: HOST, origin: "null" } }, 403],
-      ["POST without Origin", { method: "POST", body: "{}", headers: { host: HOST, "content-length": "2" } }, 403],
       ["cross-site fetch", { headers: { host: HOST, "sec-fetch-site": "cross-site" } }, 403],
       ["same-site fetch", { headers: { host: HOST, "sec-fetch-site": "same-site" } }, 403],
-      ["PUT", { method: "PUT", body: "{}", headers: { host: HOST, origin: ORIGIN, "content-length": "2" } }, 405],
-      ["absolute form", { path: "//evil.invalid/x", headers: { host: HOST } }, 400],
-      ["too large", { method: "POST", body: "x".repeat(70000), headers: { host: HOST, origin: ORIGIN, "content-length": "70000" } }, 413],
-      ["POST without length", { method: "POST", headers: { host: HOST, origin: ORIGIN, "transfer-encoding": "chunked" } }, 411],
     ]) assert.equal((await send(w.frontSocket, req)).status, status, label);
     assert.equal(w.account.seen.length, seenBefore, "no refused request reached the Account server");
+  } finally {
+    await w.close();
+  }
+});
+
+test("raw framing attacks are refused before the relay: ambiguous, chunked, Expect, bodies on GET, bad paths", async () => {
+  const w = await world();
+  try {
+    const H = `Host: ${HOST}`, O = `Origin: ${ORIGIN}`;
+    const cases = [
+      ["POST without Origin", head("POST /auth/logout HTTP/1.1", [H, "Content-Length: 2"]), [403]],
+      ["PUT", head("PUT /account HTTP/1.1", [H, O, "Content-Length: 0"]), [405]],
+      ["too large (headers only, body never sent)", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 70000"]), [413]],
+      ["POST without length", head("POST /auth/logout HTTP/1.1", [H, O]), [411]],
+      ["chunked POST", head("POST /auth/logout HTTP/1.1", [H, O, "Transfer-Encoding: chunked"]) + "2\r\n{}\r\n0\r\n\r\n", [400]],
+      ["chunked GET", head("GET /account HTTP/1.1", [H, "Transfer-Encoding: chunked"]) + "0\r\n\r\n", [400]],
+      ["gzip transfer coding", head("POST /auth/logout HTTP/1.1", [H, O, "Transfer-Encoding: gzip, chunked"]) + "0\r\n\r\n", [400]],
+      ["CL and TE together", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Transfer-Encoding: chunked"]) + "0\r\n\r\n", [400]],
+      ["two Content-Lengths, same value", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Content-Length: 2"]) + "{}", [400]],
+      ["two Content-Lengths, different", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Content-Length: 3"]) + "{}", [400]],
+      ["Content-Length with a sign", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: +2"]) + "{}", [400]],
+      ["Content-Length with leading zero", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 02"]) + "{}", [400]],
+      ["two Hosts", head("GET /account HTTP/1.1", [H, H]), [400]],
+      ["two Hosts, one foreign", head("GET /account HTTP/1.1", [H, "Host: 127.0.0.1:18791"]), [400]],
+      ["two Origins", head("POST /auth/logout HTTP/1.1", [H, O, O, "Content-Length: 0"]), [400]],
+      ["no Host", head("GET /account HTTP/1.1", []), [400]],
+      ["HTTP/1.0", head("GET /account HTTP/1.0", [H]), [400]],
+      ["Expect 100-continue", head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Expect: 100-continue"]), [417]],
+      ["other Expect", head("GET /account HTTP/1.1", [H, "Expect: something"]), [417]],
+      ["GET with a body", head("GET /account HTTP/1.1", [H, "Content-Length: 2"]) + "{}", [400]],
+      ["HEAD with a body", head("HEAD /account HTTP/1.1", [H, "Content-Length: 2"]) + "{}", [400]],
+      ["absolute form", head(`GET http://${HOST}/account HTTP/1.1`, [H]), [400]],
+      ["CONNECT (dropped)", head(`CONNECT ${HOST} HTTP/1.1`, [H]), [0]],
+      ["asterisk form", head("OPTIONS * HTTP/1.1", [H]), [400, 405]],
+      ["double slash", head("GET //evil.invalid/x HTTP/1.1", [H]), [400]],
+      ["backslash", head("GET /\\evil.invalid HTTP/1.1", [H]), [400]],
+      ["dot segment", head("GET /a/../account HTTP/1.1", [H]), [400]],
+      ["encoded dot segment", head("GET /a/%2e%2E/account HTTP/1.1", [H]), [400]],
+      ["bad percent escape", head("GET /account%zz HTTP/1.1", [H]), [400]],
+      ["non-ASCII path", head("GET /acc\u00e9 HTTP/1.1", [H]), [400]],
+      ["fragment", head("GET /account#x HTTP/1.1", [H]), [400]],
+      ["overlong path", head(`GET /${"a".repeat(2100)} HTTP/1.1`, [H]), [400]],
+      ["upgrade (dropped)", head("GET /account HTTP/1.1", [H, "Connection: Upgrade", "Upgrade: websocket"]), [0]],
+      ["header folding", head("GET /account HTTP/1.1", [H, "X-Office-Request: 1", " continued"]), [400]],
+      ["bare LF", `GET /account HTTP/1.1\n${H}\n\n`, [0, 400]],
+    ];
+    for (const [label, text, statuses] of cases) {
+      const before = w.account.seen.length;
+      const { status } = await raw(w.frontSocket, text);
+      assert.ok(statuses.includes(status), `${label}: got ${status}`);
+      assert.equal(w.account.seen.length, before, `${label}: must not reach the Account server`);
+    }
+    // The handler refuses Expect by itself too, even on a plain server that already sent 100 Continue.
+    const dir = scratch();
+    const plain = createServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: w.upstreamSocket, port: ACCOUNT } }));
+    await listenOnSocket(plain, join(dir, "plain", "p.sock"));
+    try {
+      const before = w.account.seen.length;
+      const expect = await raw(join(dir, "plain", "p.sock"), head("POST /auth/logout HTTP/1.1", [H, O, "Content-Length: 2", "Expect: 100-continue"]) + "{}");
+      assert.match(expect.answer, /HTTP\/1\.1 417 /);
+      assert.equal(w.account.seen.length, before, "Expect on a plain server: must not reach the Account server");
+    } finally {
+      plain.closeAllConnections();
+      await new Promise(resolve => plain.close(resolve));
+    }
+    // A well-formed raw request still works, so the refusals above are not a dead socket.
+    assert.equal((await raw(w.frontSocket, head("GET /account HTTP/1.1", [H, "Connection: close"]))).status, 200);
+    await sleep(20);
+    assert.equal(w.account.seen.length, 1);
   } finally {
     await w.close();
   }
@@ -154,7 +238,7 @@ test("a Location on the Account origin maps to the preview origin; any other Loc
 
 test("an unreachable Account answers 502 and discloses nothing", async () => {
   const dir = scratch();
-  const front = createServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: join(dir, "missing.sock"), port: ACCOUNT } }));
+  const front = createPreviewServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: join(dir, "missing.sock"), port: ACCOUNT } }));
   await listenOnSocket(front, join(dir, "front", "p.sock"));
   const res = await send(join(dir, "front", "p.sock"), { headers: { host: HOST } });
   assert.deepEqual([res.status, res.text], [502, "502"]);
@@ -169,7 +253,7 @@ test("the relay is an owner-only socket piped to the Account server, end to end 
     connect: () => createConnection({ path: join(dir, "inner", "account.sock") }) });
   assert.equal(statSync(relaySocket).mode & 0o777, 0o600);
   assert.equal(statSync(dirname(relaySocket)).mode & 0o777, 0o700);
-  const front = createServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: relaySocket, port: ACCOUNT } }));
+  const front = createPreviewServer(createPreviewHandler({ enabled: true, port: PORT, upstream: { socketPath: relaySocket, port: ACCOUNT } }));
   await listenOnSocket(front, join(dir, "front", "p.sock"));
   const res = await send(join(dir, "front", "p.sock"), { headers: { host: HOST, "sec-fetch-site": "none" } });
   assert.equal(res.status, 200);

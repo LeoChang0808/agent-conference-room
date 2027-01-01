@@ -12,10 +12,14 @@
 //                        port>. No HTTP parsing, no network listener.
 //   createPreviewHandler in the preview container: the only thing the host's
 //                        loopback reaches. It accepts a request only when its
+//                        framing is unambiguous (one Host, one Origin at most, one
+//                        Content-Length at most, no Transfer-Encoding, no Expect,
+//                        no body on GET or HEAD, a plain origin-form path), its
 //                        Host is exactly 127.0.0.1:<port>, any Origin is exactly
 //                        http://127.0.0.1:<port> (and POST always carries it),
 //                        Fetch Metadata never says cross-site, and the method and
-//                        size are bounded. It rewrites Host and Origin to the
+//                        size are bounded. A refused request never reaches the
+//                        relay: every check runs before the upstream request. It rewrites Host and Origin to the
 //                        Account server's own, so that server's exact checks
 //                        stay as they are, and passes responses back unchanged:
 //                        Set-Cookie (Secure, HttpOnly, SameSite, __Host-) is never
@@ -36,6 +40,11 @@ const LIMITS = Object.freeze({ maxBodyBytes: 65536, maxHeaderBytes: 16384, timeo
 const PASS_REQUEST = new Set(["accept", "accept-language", "content-type", "content-length", "cookie", "user-agent",
   "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "x-office-request", "x-office-csrf", "if-none-match"]);
 const HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer"]);
+// Headers that must appear at most once; a repeat is ambiguous, so the request is refused rather than guessed at.
+const SINGLE = ["host", "origin", "content-length", "content-type", "cookie", "sec-fetch-site", "x-office-request", "x-office-csrf"];
+// Origin-form only: one leading slash, visible ASCII path and query characters, well-formed percent escapes.
+const PATH = /^\/(?!\/)(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*$/;
+const MAX_PATH = 2048;
 
 /** The explicit preview port, or E_PREVIEW_PORT. */
 export function previewPort(value) {
@@ -89,19 +98,25 @@ export function createPreviewHandler({ enabled, port, upstream, limits = LIMITS 
   return function handle(req, res) {
     if (enabled !== true) return refuse(res, 404);
     const raw = req.headersDistinct;
-    const one = name => raw[name]?.length === 1 ? raw[name][0] : raw[name] === undefined ? undefined : null;
+    // Framing first: anything ambiguous is refused before any other decision, and never forwarded.
+    if (SINGLE.some(name => raw[name] !== undefined && raw[name].length !== 1)) return refuse(res, 400);
+    if (raw["transfer-encoding"] !== undefined) return refuse(res, 400);
+    if (raw.expect !== undefined) return refuse(res, 417);
+    if (req.httpVersion !== "1.1") return refuse(res, 400);
+    const one = name => raw[name]?.[0];
     if (one("host") !== host) return refuse(res, 421);
     const requestOrigin = one("origin");
-    if (requestOrigin === null || (requestOrigin !== undefined && requestOrigin !== origin)) return refuse(res, 403);
+    if (requestOrigin !== undefined && requestOrigin !== origin) return refuse(res, 403);
     if (!["GET", "HEAD", "POST"].includes(req.method)) return refuse(res, 405);
     if (req.method === "POST" && requestOrigin !== origin) return refuse(res, 403);
     const site = one("sec-fetch-site");
-    if (site === null || site === "cross-site" || site === "same-site") return refuse(res, 403);
-    if (!req.url.startsWith("/") || req.url.startsWith("//")) return refuse(res, 400);
+    if (site === "cross-site" || site === "same-site") return refuse(res, 403);
+    if (req.url.length > MAX_PATH || !PATH.test(req.url) ||
+        req.url.split("?")[0].split("/").some(segment => /^(?:\.|%2e){1,2}$/i.test(segment))) return refuse(res, 400);
     const length = one("content-length");
-    if (length === null || (length !== undefined && (!/^[0-9]{1,7}$/.test(length) || Number(length) > limits.maxBodyBytes))) {
-      return refuse(res, 413);
-    }
+    if (length !== undefined && !/^(?:0|[1-9][0-9]{0,6})$/.test(length)) return refuse(res, 400);
+    if (length !== undefined && Number(length) > limits.maxBodyBytes) return refuse(res, 413);
+    if (req.method !== "POST" && length !== undefined && length !== "0") return refuse(res, 400);
     if (req.method === "POST" && length === undefined) return refuse(res, 411);
     const headers = {};
     for (const [name, values] of Object.entries(raw)) {
@@ -141,6 +156,21 @@ export function createPreviewHandler({ enabled, port, upstream, limits = LIMITS 
 }
 
 /**
+ * The preview's HTTP server: Node's strict parser, bounded headers and times, and Expect handled here (417 before
+ * any 100 Continue and before the handler), so no body is ever invited for a request that is then refused.
+ */
+export function createPreviewServer(handler, limits = LIMITS) {
+  const server = createServer({ requestTimeout: limits.timeoutMs, headersTimeout: 5000, maxHeaderSize: limits.maxHeaderBytes,
+    insecureHTTPParser: false, joinDuplicateHeaders: false }, handler);
+  server.on("checkContinue", (req, res) => refuse(res, 417));
+  server.on("checkExpectation", (req, res) => refuse(res, 417));
+  // CONNECT and Upgrade are never relayed: the connection is dropped without an answer.
+  for (const name of ["connect", "upgrade"]) server.on(name, (req, socket) => socket.destroy());
+  server.maxConnections = limits.maxConnections;
+  return server;
+}
+
+/**
  * Starts the preview listener, or refuses: disabled, no explicit port, or an
  * address that is not loopback or this container's interface.
  */
@@ -148,9 +178,7 @@ export async function startPreview({ env = process.env, listenAddress, interface
   if (env.AI_OFFICE_ACCOUNT_PREVIEW_ENABLED !== "true") throw coded("E_PREVIEW_DISABLED");
   const port = previewPort(env.AI_OFFICE_ACCOUNT_PREVIEW_PORT);
   const address = previewListenAddress(listenAddress, { interfaceAddress });
-  const server = createServer({ requestTimeout: LIMITS.timeoutMs, headersTimeout: 5000, maxHeaderSize: LIMITS.maxHeaderBytes },
-    createPreviewHandler({ enabled: true, port, upstream }));
-  server.maxConnections = LIMITS.maxConnections;
+  const server = createPreviewServer(createPreviewHandler({ enabled: true, port, upstream }));
   // `listen` is a test seam (a Unix socket); otherwise the checked address and the explicit port.
   await new Promise((resolve, reject) => server.once("error", reject).listen(...(listen ?? [port, address]), resolve));
   return { port, address, close: () => new Promise(resolve => server.close(() => resolve())) };
