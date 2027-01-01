@@ -141,7 +141,7 @@ test("operational runtime: the opt-in Account service shows the owner board from
     assert.equal((await startAccount({ paths, room, Pool, db, env: ON, listenPort: 0 }).catch(error => error)).code,
       "E_ACCOUNT_ROLE_MISSING");
     assert.deepEqual(await operator("account", "roles"),
-      { code: 0, out: "account role created; claims grants absent; password file written once, not shown\n", err: "" });
+      { code: 0, out: "account role created; functions none; password file written once, not shown\n", err: "" });
     assert.equal((await stat(paths.dbAccountSecret)).mode & 0o777, 0o600);
     account = await startAccount({ paths, room, Pool, db, env: ON, listenPort: 0 });
     assert.equal(account.officePage, false, "No scene is mounted, so there is no Office page");

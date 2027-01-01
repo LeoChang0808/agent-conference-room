@@ -127,7 +127,8 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
           out(`core role ${core.status}; pg_hba ${hba}; password file written once, not shown`);
         } else {
           const account = await migrateRole({ pool, role: ACCOUNT_ROLE, password: await rolePassword(paths.dbAccountSecret) });
-          out(`account role ${account.status}; claims grants ${account.claims}; password file written once, not shown`);
+          const functions = account.functions === "none" ? "none" : account.functions.join(" ");
+          out(`account role ${account.status}; functions ${functions}; password file written once, not shown`);
         }
         return 0;
       } finally {

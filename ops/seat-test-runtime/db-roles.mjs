@@ -10,14 +10,20 @@
 //                 rows of a room bound in account_test_seat_rooms whose record is
 //                 task:<id>, event:<n> or seat-generation. No credential, grant,
 //                 cursor, receipt or other authority record is visible.
-//                 With package E's claims table present: SELECT and
-//                 UPDATE (consumed_at) on it, and INSERT on account_sessions.
+//                 EXECUTE on the functions in ACCOUNT_FUNCTIONS that exist (package
+//                 E's owner claim and revoke), and nothing more.
 //
-// migrateRole runs as the superuser in one transaction under an advisory lock.
-// Roles are created NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-// NOINHERIT with a connection limit. An existing role with other attributes, any
-// role membership, or any privilege beyond the list is refused (E_ROLE_UNSAFE) and
-// nothing changes. Passwords reach the server only as SCRAM-SHA-256 verifiers.
+// migrateRole runs as the superuser in one transaction under an advisory lock. It
+// grants only what is listed, then checks what each role can EFFECTIVELY do —
+// through its own grants, PUBLIC's and any membership — on every table, view,
+// sequence, column, schema, function and database, plus grant options, ownership
+// and the exact room_records policies. Anything broader than the list fails the
+// whole migration (E_EFFECTIVE_PRIVILEGE, E_GRANT_OPTION, E_OWNERSHIP,
+// E_POLICY_UNEXPECTED, E_ROLE_UNSAFE) and nothing changes: a broader grant made
+// by someone else, to PUBLIC or to the role, is reported, never revoked here.
+// The only PUBLIC defaults it removes are CONNECT/TEMPORARY on this cluster's
+// databases and PUBLIC's rights on schema public, which hold no data.
+// Passwords reach the server only as SCRAM-SHA-256 verifiers.
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -25,14 +31,28 @@ import { DATABASE } from "./layout.mjs";
 
 export const CORE_ROLE = "seat_core";
 export const ACCOUNT_ROLE = "seat_account";
-export const CLAIMS_TABLE = "account_synthetic.account_session_claims";
 const LIMITS = { [CORE_ROLE]: 12, [ACCOUNT_ROLE]: 6 };
 const coded = code => Object.assign(new Error(code), { code });
 
-// Exact table privileges per role. Column privileges are listed separately.
+/**
+ * The hook for package E: functions seat_account may EXECUTE once they exist,
+ * by qualified name. Each must be a single function of that name (its actual
+ * signature is reported), SECURITY DEFINER with a fixed search_path, owned by a
+ * superuser (the operator), and not executable by PUBLIC; otherwise the migration
+ * fails closed (E_FUNCTION_UNSAFE). Absent functions are skipped.
+ */
+export const ACCOUNT_FUNCTIONS = Object.freeze(["account_synthetic.consume_owner_claim"]);
+
+const TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
+// The refresh and logout stores lock these rows with SELECT ... FOR SHARE, which needs UPDATE on some
+// column. seat_account gets UPDATE on `environment` only for that, and a trigger rejects every UPDATE it
+// makes to these tables (LOCK_GUARD); its session updates pass SESSION_GUARD's forward-only rules.
+const LOCK_ONLY = ["accounts", "account_memberships", "account_workspace_mappings", "account_room_projections"]
+  .map(name => "account_synthetic." + name);
 const ACCOUNT_READS = ["accounts", "account_memberships", "account_offices", "account_sessions", "account_workspace_mappings",
   "account_room_projections", "account_test_seat_rooms"].map(name => "account_synthetic." + name);
-export function expectedPrivileges({ claims = false } = {}) {
+/** Exact table privileges per role, and column privileges where the table privilege is not granted. */
+export function expectedPrivileges() {
   return {
     [CORE_ROLE]: {
       tables: { "office_synthetic.room_anchors": ["DELETE", "INSERT", "SELECT", "UPDATE"],
@@ -40,14 +60,13 @@ export function expectedPrivileges({ claims = false } = {}) {
       columns: {},
     },
     [ACCOUNT_ROLE]: {
-      tables: { ...Object.fromEntries(ACCOUNT_READS.map(table => [table, ["SELECT"]])),
-        "office_synthetic.room_records": ["SELECT"],
-        ...(claims ? { [CLAIMS_TABLE]: ["SELECT"], "account_synthetic.account_sessions": ["INSERT", "SELECT"] } : {}) },
+      tables: { ...Object.fromEntries(ACCOUNT_READS.map(table => [table, ["SELECT"]])), "office_synthetic.room_records": ["SELECT"] },
       columns: { "account_synthetic.account_sessions": { UPDATE: ["idle_expires_at", "revoked_at"] },
-        ...(claims ? { [CLAIMS_TABLE]: { UPDATE: ["consumed_at"] } } : {}) },
+        ...Object.fromEntries(LOCK_ONLY.map(table => [table, { UPDATE: ["environment"] }])) },
     },
   };
 }
+const USAGE = { [CORE_ROLE]: ["office_synthetic"], [ACCOUNT_ROLE]: ["account_synthetic", "office_synthetic"] };
 
 /** A SCRAM-SHA-256 verifier (RFC 7677, PostgreSQL's stored form); the password itself is never sent. */
 export function scramVerifier(password, { salt = randomBytes(16), iterations = 4096 } = {}) {
@@ -66,6 +85,40 @@ const PROJECTION = `EXISTS (SELECT 1 FROM account_synthetic.account_test_seat_ro
     WHERE b.environment = room_records.environment AND b.office_id = room_records.office_id AND b.room_id = room_records.room_id)
   AND (room_records.record ~ '^task:[A-Za-z0-9][A-Za-z0-9._-]*$' OR room_records.record ~ '^event:[1-9][0-9]{0,15}$'
     OR room_records.record = 'seat-generation')`;
+const POLICIES = {
+  [POLICY_CORE]: { role: CORE_ROLE, cmd: "ALL", using: "true", check: "true" },
+  [POLICY_ACCOUNT]: { role: ACCOUNT_ROLE, cmd: "SELECT", using: PROJECTION, check: null },
+};
+const createPolicy = (name, { role, cmd, using, check }) => `CREATE POLICY ${name} ON office_synthetic.room_records AS PERMISSIVE
+  FOR ${cmd} TO ${role} USING (${using})${check === null ? "" : ` WITH CHECK (${check})`}`;
+
+const LOCK_GUARD = "account_synthetic.seat_account_lock_only";
+const SESSION_GUARD = "account_synthetic.seat_account_session_guard";
+const GUARD_SQL = [
+  `CREATE OR REPLACE FUNCTION ${LOCK_GUARD}() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $f$
+BEGIN
+  RAISE EXCEPTION 'seat_account may lock but not change %', TG_TABLE_NAME USING ERRCODE = '42501';
+END $f$`,
+  `CREATE OR REPLACE FUNCTION ${SESSION_GUARD}() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $f$
+BEGIN
+  -- Only forward: a revoked session stays revoked, idle expiry only grows and never passes expiry.
+  IF OLD.revoked_at IS NOT NULL OR NEW.environment IS DISTINCT FROM OLD.environment
+    OR NEW.token_hash IS DISTINCT FROM OLD.token_hash OR NEW.account_id IS DISTINCT FROM OLD.account_id
+    OR NEW.csrf_hash IS DISTINCT FROM OLD.csrf_hash OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+    OR (NEW.revoked_at IS NULL AND NEW.idle_expires_at < OLD.idle_expires_at)
+    OR NEW.idle_expires_at > OLD.expires_at
+    OR (NEW.revoked_at IS NOT NULL AND NEW.idle_expires_at IS DISTINCT FROM OLD.idle_expires_at) THEN
+    RAISE EXCEPTION 'seat_account session change refused' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $f$`,
+  `REVOKE ALL ON FUNCTION ${LOCK_GUARD}() FROM PUBLIC`,
+  `REVOKE ALL ON FUNCTION ${SESSION_GUARD}() FROM PUBLIC`,
+];
+const guardTriggers = () => [
+  ...LOCK_ONLY.map(table => [table, "seat_account_lock_only", LOCK_GUARD]),
+  ["account_synthetic.account_sessions", "seat_account_session_guard", SESSION_GUARD],
+];
 
 async function within(pool, work) {
   const client = await pool.connect();
@@ -93,52 +146,139 @@ function safeRole(row, role) {
     row.rolconnlimit === String(LIMITS[role]) && row.memberships === "0";
 }
 
-/** Every table and column privilege granted to the role itself in this database, as { tables, columns }. */
-export async function actualPrivileges(client, role) {
-  const { rows: tableRows } = await client.query(`SELECT n.nspname || '.' || c.relname AS t, a.privilege_type AS p
-    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace,
-      LATERAL pg_catalog.aclexplode(c.relacl) a
-    WHERE c.relacl IS NOT NULL AND a.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) ORDER BY 1, 2`, [role]);
-  const { rows: columnRows } = await client.query(`SELECT n.nspname || '.' || c.relname AS t, a.privilege_type AS p, att.attname AS col
-    FROM pg_catalog.pg_attribute att JOIN pg_catalog.pg_class c ON c.oid = att.attrelid
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace, LATERAL pg_catalog.aclexplode(att.attacl) a
-    WHERE att.attacl IS NOT NULL AND a.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) ORDER BY 1, 2, 3`, [role]);
+const USER_SCHEMA = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
+
+/**
+ * What the role can effectively do, through any path, in this database:
+ * { tables: { t: [priv] }, columns: { t: { priv: [col] } } (only where the table
+ * privilege itself is absent), sequences, schemas, functions, databases }.
+ */
+export async function effectivePrivileges(client, role) {
   const tables = {}, columns = {};
-  for (const { t, p } of tableRows) (tables[t] ??= []).push(p);
-  for (const { t, p, col } of columnRows) ((columns[t] ??= {})[p] ??= []).push(col);
-  return { tables, columns };
-}
-
-/** The schemas the role may use, and whether it may create anything or make temporary tables. */
-async function otherPrivileges(client, role) {
-  const { rows: [row] } = await client.query(`SELECT
+  const { rows: relations } = await client.query(`SELECT c.oid, n.nspname || '.' || c.relname AS t, c.relkind
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE ${USER_SCHEMA} AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') ORDER BY 2`);
+  const sequences = [];
+  for (const { oid, t, relkind } of relations) {
+    if (relkind === "S") {
+      const { rows: [row] } = await client.query(
+        "SELECT pg_catalog.has_sequence_privilege($1, $2::oid, 'USAGE,SELECT,UPDATE')::text AS any", [role, oid]);
+      if (row.any === "true") sequences.push(t);
+      continue;
+    }
+    const { rows: [row] } = await client.query(`SELECT ${TABLE_PRIVILEGES.map((p, i) =>
+      `pg_catalog.has_table_privilege($1, $2::oid, '${p}')::text AS p${i}`).join(", ")}`, [role, oid]);
+    const granted = TABLE_PRIVILEGES.filter((p, i) => row["p" + i] === "true");
+    if (granted.length) tables[t] = granted;
+    const { rows: cols } = await client.query(`SELECT a.attname AS col,
+        pg_catalog.has_column_privilege($1, $2::oid, a.attnum, 'SELECT')::text AS s,
+        pg_catalog.has_column_privilege($1, $2::oid, a.attnum, 'INSERT')::text AS i,
+        pg_catalog.has_column_privilege($1, $2::oid, a.attnum, 'UPDATE')::text AS u,
+        pg_catalog.has_column_privilege($1, $2::oid, a.attnum, 'REFERENCES')::text AS r
+      FROM pg_catalog.pg_attribute a WHERE a.attrelid = $2::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, [role, oid]);
+    for (const [key, p] of [["s", "SELECT"], ["i", "INSERT"], ["u", "UPDATE"], ["r", "REFERENCES"]]) {
+      if (granted.includes(p)) continue;
+      const list = cols.filter(c => c[key] === "true").map(c => c.col);
+      if (list.length) (columns[t] ??= {})[p] = list;
+    }
+  }
+  const { rows: [other] } = await client.query(`SELECT
       (SELECT coalesce(string_agg(n.nspname, ',' ORDER BY n.nspname), '') FROM pg_catalog.pg_namespace n
-        WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
-          AND pg_catalog.has_schema_privilege($1, n.oid, 'USAGE')) AS usage,
-      (SELECT count(*) FROM pg_catalog.pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
-        AND pg_catalog.has_schema_privilege($1, n.oid, 'CREATE'))::text AS schema_create,
-      pg_catalog.has_database_privilege($1, current_database(), 'CREATE')::text AS db_create,
-      pg_catalog.has_database_privilege($1, current_database(), 'TEMP')::text AS db_temp,
+        WHERE ${USER_SCHEMA} AND pg_catalog.has_schema_privilege($1, n.oid, 'USAGE')) AS usage,
+      (SELECT coalesce(string_agg(n.nspname, ',' ORDER BY n.nspname), '') FROM pg_catalog.pg_namespace n
+        WHERE ${USER_SCHEMA} AND pg_catalog.has_schema_privilege($1, n.oid, 'CREATE')) AS schema_create,
+      (SELECT coalesce(string_agg(p.oid::regprocedure::text, ';' ORDER BY p.oid::regprocedure::text), '')
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE ${USER_SCHEMA} AND pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE')) AS functions,
       (SELECT coalesce(string_agg(d.datname, ',' ORDER BY d.datname), '') FROM pg_catalog.pg_database d
-        WHERE d.datallowconn AND pg_catalog.has_database_privilege($1, d.oid, 'CONNECT')) AS connect`, [role]);
-  return row;
+        WHERE d.datallowconn AND pg_catalog.has_database_privilege($1, d.oid, 'CONNECT')) AS connect,
+      (SELECT coalesce(string_agg(d.datname, ',' ORDER BY d.datname), '') FROM pg_catalog.pg_database d
+        WHERE pg_catalog.has_database_privilege($1, d.oid, 'CREATE') OR pg_catalog.has_database_privilege($1, d.oid, 'TEMPORARY')) AS db_write`,
+  [role]);
+  const list = (text, separator = ",") => text === "" ? [] : text.split(separator);
+  return { tables, columns, sequences, schemas: list(other.usage), schemaCreate: list(other.schema_create),
+    functions: list(other.functions, ";"), connect: list(other.connect), databaseWrite: list(other.db_write) };
 }
-const USAGE = { [CORE_ROLE]: "office_synthetic", [ACCOUNT_ROLE]: "account_synthetic,office_synthetic" };
 
-const same = (a, b) => JSON.stringify(sortDeep(a)) === JSON.stringify(sortDeep(b));
-function sortDeep(value) {
-  if (Array.isArray(value)) return [...value].sort();
-  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortDeep(value[key])]));
-  return value;
+/** Grant options held by the role or PUBLIC anywhere, and anything the role owns. */
+async function grantOptionsAndOwnership(client, role) {
+  const { rows: [row] } = await client.query(`WITH r AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1)
+    SELECT
+      (SELECT count(*) FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
+        WHERE c.relacl IS NOT NULL AND a.is_grantable AND (a.grantee = (SELECT oid FROM r) OR a.grantee = 0))
+      + (SELECT count(*) FROM pg_catalog.pg_attribute att, LATERAL pg_catalog.aclexplode(att.attacl) a
+        WHERE att.attacl IS NOT NULL AND a.is_grantable AND (a.grantee = (SELECT oid FROM r) OR a.grantee = 0))
+      + (SELECT count(*) FROM pg_catalog.pg_namespace n, LATERAL pg_catalog.aclexplode(n.nspacl) a
+        WHERE n.nspacl IS NOT NULL AND a.is_grantable AND (a.grantee = (SELECT oid FROM r) OR a.grantee = 0))
+      + (SELECT count(*) FROM pg_catalog.pg_proc p, LATERAL pg_catalog.aclexplode(p.proacl) a
+        WHERE p.proacl IS NOT NULL AND a.is_grantable AND (a.grantee = (SELECT oid FROM r) OR a.grantee = 0))
+      + (SELECT count(*) FROM pg_catalog.pg_database d, LATERAL pg_catalog.aclexplode(d.datacl) a
+        WHERE d.datacl IS NOT NULL AND a.is_grantable AND (a.grantee = (SELECT oid FROM r) OR a.grantee = 0)) AS options,
+      (SELECT count(*) FROM pg_catalog.pg_class WHERE relowner = (SELECT oid FROM r))
+      + (SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspowner = (SELECT oid FROM r))
+      + (SELECT count(*) FROM pg_catalog.pg_proc WHERE proowner = (SELECT oid FROM r))
+      + (SELECT count(*) FROM pg_catalog.pg_type WHERE typowner = (SELECT oid FROM r))
+      + (SELECT count(*) FROM pg_catalog.pg_database WHERE datdba = (SELECT oid FROM r))
+      + (SELECT count(*) FROM pg_catalog.pg_default_acl WHERE defaclrole = (SELECT oid FROM r)) AS owned`, [role]);
+  return { options: Number(row.options), owned: Number(row.owned) };
+}
+
+const sorted = value => Array.isArray(value) ? [...value].sort() :
+  value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : value;
+const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+
+/** The hook functions that exist, checked: one per name, SECURITY DEFINER, fixed search_path, superuser-owned, no PUBLIC EXECUTE. */
+async function hookFunctions(client, role, functions) {
+  const present = [];
+  for (const name of role === ACCOUNT_ROLE ? functions : []) {
+    const [schema, fname] = name.split(".");
+    const { rows } = await client.query(`SELECT p.oid::regprocedure::text AS sig, p.prosecdef::text AS definer,
+        (SELECT rolsuper FROM pg_catalog.pg_roles WHERE oid = p.proowner)::text AS super_owner,
+        (SELECT count(*) FROM pg_catalog.unnest(coalesce(p.proconfig, '{}')) c WHERE c LIKE 'search\\_path=%')::text AS path,
+        pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_execute
+      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = $1 AND p.proname = $2`, [schema, fname]);
+    if (!rows.length) continue;
+    const [row] = rows;
+    if (rows.length !== 1 || row.definer !== "true" || row.super_owner !== "true" || row.path !== "1" || row.public_execute !== "false") {
+      throw coded("E_FUNCTION_UNSAFE");
+    }
+    present.push(row.sig);
+  }
+  return present;
+}
+
+/** The two room_records policies exactly as this module would create them, compared through PostgreSQL's own deparse. */
+async function checkPolicies(client) {
+  const { rows: [rls] } = await client.query(`SELECT relrowsecurity::text AS on FROM pg_catalog.pg_class
+    WHERE oid = 'office_synthetic.room_records'::regclass`);
+  if (rls.on !== "true") throw coded("E_POLICY_UNEXPECTED");
+  const read = async () => (await client.query(`SELECT policyname, permissive, roles::text AS roles, cmd, qual, with_check
+    FROM pg_catalog.pg_policies WHERE schemaname = 'office_synthetic' AND tablename = 'room_records' ORDER BY policyname`)).rows;
+  const actual = await read();
+  for (const row of actual) {
+    const spec = POLICIES[row.policyname];
+    if (!spec) throw coded("E_POLICY_UNEXPECTED");
+    // Build the canonical definition under a throwaway name and let PostgreSQL deparse it.
+    await client.query("SAVEPOINT policy_probe");
+    try {
+      await client.query(createPolicy("seat_policy_probe", spec));
+      const probe = (await read()).find(p => p.policyname === "seat_policy_probe");
+      if (row.permissive !== "PERMISSIVE" || row.roles !== probe.roles || row.cmd !== probe.cmd || row.qual !== probe.qual ||
+        row.with_check !== probe.with_check) throw coded("E_POLICY_UNEXPECTED");
+    } finally {
+      await client.query("ROLLBACK TO SAVEPOINT policy_probe");
+    }
+  }
 }
 
 /**
  * Creates or checks one role (core or account), sets its password (verifier only),
- * applies exactly its grants and its room_records policy, and verifies the result
- * in the same transaction. The account role needs the Account board table
- * (account migrate) first. Returns { role, status, claims? }.
+ * grants exactly its list, creates its room_records policy if absent, then checks
+ * its effective privileges in the same transaction. The account role needs the
+ * Account board table (account migrate) first. Returns { role, status, functions? }.
  */
-export async function migrateRole({ pool, role, password, database = DATABASE }) {
+export async function migrateRole({ pool, role, password, database = DATABASE, functions = ACCOUNT_FUNCTIONS }) {
   if (![CORE_ROLE, ACCOUNT_ROLE].includes(role)) throw new TypeError("Unknown role");
   const verifier = scramVerifier(password);
   if (!VERIFIER.test(verifier)) throw coded("E_VERIFIER");
@@ -150,45 +290,56 @@ export async function migrateRole({ pool, role, password, database = DATABASE })
       const { rows: [who] } = await client.query(`SELECT current_database() AS db,
           (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)::text AS super,
           (pg_catalog.to_regclass('office_synthetic.room_records') IS NOT NULL)::text AS rooms,
-          (pg_catalog.to_regclass('account_synthetic.account_test_seat_rooms') IS NOT NULL)::text AS board,
-          (pg_catalog.to_regclass('${CLAIMS_TABLE}') IS NOT NULL)::text AS claims`);
+          (pg_catalog.to_regclass('account_synthetic.account_test_seat_rooms') IS NOT NULL)::text AS board`);
       if (who.db !== database || who.super !== "true") throw coded("E_NOT_OPERATOR");
       if (who.rooms !== "true" || (role === ACCOUNT_ROLE && who.board !== "true")) throw coded("E_PREREQUISITE");
-      const claims = role === ACCOUNT_ROLE && who.claims === "true";
       const before = await roleState(client, role);
       if (before && !safeRole(before, role)) throw coded("E_ROLE_UNSAFE");
       const attributes = `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT ${LIMITS[role]}`;
       await client.query(`${before ? "ALTER" : "CREATE"} ROLE ${role} ${attributes} PASSWORD '${verifier}'`);
-      // Connection only to this database; PUBLIC keeps nothing here or in schema public.
+      // This cluster's databases and schema public hold no data of anyone else's: drop PUBLIC's defaults there.
       await client.query(`REVOKE ALL ON DATABASE ${database} FROM PUBLIC`);
-      // The cluster is this runtime's alone: the maintenance databases take no PUBLIC logins either.
       await client.query("REVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC");
       await client.query("REVOKE ALL ON SCHEMA public FROM PUBLIC");
       await client.query(`GRANT CONNECT ON DATABASE ${database} TO ${role}`);
-      await client.query(`GRANT USAGE ON SCHEMA ${USAGE[role].split(",").join(", ")} TO ${role}`);
-      const expected = expectedPrivileges({ claims })[role];
+      await client.query(`GRANT USAGE ON SCHEMA ${USAGE[role].join(", ")} TO ${role}`);
+      const expected = expectedPrivileges()[role];
       for (const [table, privileges] of Object.entries(expected.tables)) await client.query(`GRANT ${privileges.join(", ")} ON ${table} TO ${role}`);
       for (const [table, kinds] of Object.entries(expected.columns)) {
         for (const [kind, cols] of Object.entries(kinds)) await client.query(`GRANT ${kind} (${cols.join(", ")}) ON ${table} TO ${role}`);
       }
-      // Row-level security on room_records: the superuser owner bypasses it, the roles do not.
-      const policy = role === CORE_ROLE ? POLICY_CORE : POLICY_ACCOUNT;
-      await client.query("ALTER TABLE office_synthetic.room_records ENABLE ROW LEVEL SECURITY");
-      await client.query(`DROP POLICY IF EXISTS ${policy} ON office_synthetic.room_records`);
-      await client.query(role === CORE_ROLE
-        ? `CREATE POLICY ${policy} ON office_synthetic.room_records FOR ALL TO ${CORE_ROLE} USING (true) WITH CHECK (true)`
-        : `CREATE POLICY ${policy} ON office_synthetic.room_records FOR SELECT TO ${ACCOUNT_ROLE} USING (${PROJECTION})`);
-      const { rows: policies } = await client.query(`SELECT policyname FROM pg_catalog.pg_policies
-        WHERE schemaname = 'office_synthetic' AND tablename = 'room_records'`);
-      if (policies.some(row => ![POLICY_ACCOUNT, POLICY_CORE].includes(row.policyname))) throw coded("E_POLICY_UNEXPECTED");
-      // Exactly the listed privileges, nothing else (an earlier manual grant is refused, not revoked).
-      const other = await otherPrivileges(client, role);
-      if (!same(await actualPrivileges(client, role), expected) || other.usage !== USAGE[role] ||
-        other.schema_create !== "0" || other.db_create !== "false" || other.db_temp !== "false" || other.connect !== database) {
-        throw coded("E_ROLE_UNSAFE");
+      if (role === ACCOUNT_ROLE) {
+        for (const sql of GUARD_SQL) await client.query(sql);
+        for (const [table, trigger, fn] of guardTriggers()) {
+          await client.query(`DROP TRIGGER IF EXISTS ${trigger} ON ${table}`);
+          await client.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON ${table} FOR EACH ROW
+            WHEN (current_user = '${ACCOUNT_ROLE}') EXECUTE FUNCTION ${fn}()`);
+        }
       }
+      const hooks = await hookFunctions(client, role, functions);
+      for (const signature of hooks) await client.query(`GRANT EXECUTE ON FUNCTION ${signature} TO ${role}`);
+      // Row-level security on room_records; the superuser owner bypasses it, the roles do not.
+      // Once any policy exists, row-level security switched off by someone is refused, not switched back on.
+      const { rows: [rls] } = await client.query(`SELECT c.relrowsecurity::text AS on, (SELECT count(*) FROM pg_catalog.pg_policies
+          WHERE schemaname = 'office_synthetic' AND tablename = 'room_records')::text AS policies
+        FROM pg_catalog.pg_class c WHERE c.oid = 'office_synthetic.room_records'::regclass`);
+      if (rls.on !== "true" && rls.policies !== "0") throw coded("E_POLICY_UNEXPECTED");
+      await client.query("ALTER TABLE office_synthetic.room_records ENABLE ROW LEVEL SECURITY");
+      const policy = role === CORE_ROLE ? POLICY_CORE : POLICY_ACCOUNT;
+      const { rows: existing } = await client.query(`SELECT 1 FROM pg_catalog.pg_policies
+        WHERE schemaname = 'office_synthetic' AND tablename = 'room_records' AND policyname = $1`, [policy]);
+      if (!existing.length) await client.query(createPolicy(policy, POLICIES[policy]));
+      await checkPolicies(client);
+      // What the role can effectively reach must be exactly the list: nothing through PUBLIC or elsewhere.
+      const { options, owned } = await grantOptionsAndOwnership(client, role);
+      if (owned) throw coded("E_OWNERSHIP");
+      if (options) throw coded("E_GRANT_OPTION");
+      const actual = await effectivePrivileges(client, role);
+      const want = { tables: expected.tables, columns: expected.columns, sequences: [], schemas: USAGE[role], schemaCreate: [],
+        functions: hooks, connect: [database], databaseWrite: [] };
+      if (!same(actual, want)) throw coded("E_EFFECTIVE_PRIVILEGE");
       await client.query("COMMIT");
-      return { role, status: before ? "present" : "created", ...(role === ACCOUNT_ROLE ? { claims: claims ? "granted" : "absent" } : {}) };
+      return { role, status: before ? "present" : "created", ...(role === ACCOUNT_ROLE ? { functions: hooks.length ? hooks : "none" } : {}) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
