@@ -44,6 +44,7 @@
 !cloudflare-room/src/office-mcp-events.mjs
 !cloudflare-room/src/office-mcp-gateway.mjs
 !cloudflare-room/src/office-meeting-status.mjs
+!cloudflare-room/src/office-meeting-view.mjs
 !cloudflare-room/src/office-quota-model.mjs
 !cloudflare-room/src/office-quota-pg.mjs
 !cloudflare-room/src/office-room-seat-authority.mjs

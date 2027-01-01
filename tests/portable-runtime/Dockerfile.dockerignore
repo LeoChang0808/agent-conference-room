@@ -51,6 +51,7 @@
 !cloudflare-room/src/account-workspace-read.mjs
 !cloudflare-room/src/portable-account-server.mjs
 !cloudflare-room/src/office-meeting-status.mjs
+!cloudflare-room/src/office-meeting-view.mjs
 !cloudflare-room/src/account-ui.mjs
 !cloudflare-room/schema/office-account-signin-postgres.sql
 !cloudflare-room/schema/office-account-oidc-postgres.sql

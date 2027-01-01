@@ -59,6 +59,7 @@ COPY cloudflare-room/src/office-mcp-events-synthetic-callback.mjs cloudflare-roo
 COPY cloudflare-room/src/office-mcp-events.mjs cloudflare-room/src/office-mcp-events.mjs
 COPY cloudflare-room/src/office-mcp-gateway.mjs cloudflare-room/src/office-mcp-gateway.mjs
 COPY cloudflare-room/src/office-meeting-status.mjs cloudflare-room/src/office-meeting-status.mjs
+COPY cloudflare-room/src/office-meeting-view.mjs cloudflare-room/src/office-meeting-view.mjs
 COPY cloudflare-room/src/office-quota-model.mjs cloudflare-room/src/office-quota-model.mjs
 COPY cloudflare-room/src/office-quota-pg.mjs cloudflare-room/src/office-quota-pg.mjs
 COPY cloudflare-room/src/office-room-seat-authority.mjs cloudflare-room/src/office-room-seat-authority.mjs

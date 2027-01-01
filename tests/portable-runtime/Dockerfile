@@ -62,6 +62,7 @@ COPY cloudflare-room/src/office-account-refresh.mjs cloudflare-room/src/office-a
 COPY cloudflare-room/src/account-workspace-read.mjs cloudflare-room/src/account-workspace-read.mjs
 COPY cloudflare-room/src/portable-account-server.mjs cloudflare-room/src/portable-account-server.mjs
 COPY cloudflare-room/src/office-meeting-status.mjs cloudflare-room/src/office-meeting-status.mjs
+COPY cloudflare-room/src/office-meeting-view.mjs cloudflare-room/src/office-meeting-view.mjs
 COPY cloudflare-room/src/account-ui.mjs cloudflare-room/src/account-ui.mjs
 COPY cloudflare-room/schema/office-account-signin-postgres.sql cloudflare-room/schema/office-account-signin-postgres.sql
 COPY cloudflare-room/schema/office-account-oidc-postgres.sql cloudflare-room/schema/office-account-oidc-postgres.sql
