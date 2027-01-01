@@ -107,7 +107,8 @@ textarea{resize:vertical;min-height:96px}#task-form label+input,#task-form label
 .task-list{list-style:none;margin:0 0 16px;padding:0;display:grid;gap:8px}
 .task-list li{padding:10px 12px;border:1px solid #d7e5eb;border-radius:10px;background:#f7fafc;overflow-wrap:anywhere}
 .task-list strong{display:block}.task-list small{display:block;color:#536c7b}.task-list p{margin:6px 0 0;white-space:pre-wrap;color:#34495a}
-.task-note{font-size:.9rem}#task-requests h3{font-size:1.05rem;margin:18px 0 8px}
+.task-note{font-size:.9rem}.task-links{list-style:none;margin:8px 0 0;padding:0 0 0 12px;border-left:3px solid #c5dbe5;display:grid;gap:6px}
+.task-links li{padding:6px 8px;background:#fff}#task-requests h3{font-size:1.05rem;margin:18px 0 8px}
 .google{width:100%;background:#fff;color:#183149;border:1px solid #9cb3c4}.secondary{background:#e6eef4;color:#193c54}
 .divider{display:flex;align-items:center;gap:10px;margin:17px 0;color:#536c7b;font-size:.85rem}
 .divider::before,.divider::after{content:"";height:1px;background:#dbe5eb;flex:1}
@@ -152,10 +153,15 @@ const copy = {
     taskMine:"我的需求", taskNone:"還沒有需求。", taskListUnknown:"目前無法讀取需求清單，不代表沒有需求。", taskTruncated:"只顯示最新 20 筆。",
     taskBoard:"任務區（Test 真實座席，只讀）", taskTimeline:"最近事件", taskBoardUnknown:"目前無法讀取任務區，不代表沒有任務。",
     taskBoardEmpty:"這間 Test 房間目前沒有任務。", taskNoEvents:"沒有已讀取的事件。",
-    taskLinkNote:"需求還不會連到任務區的任務；Dot 接手建立任務後，進度、完成與驗收才會出現在任務區。Agent 是否在線未知。",
+    taskLinkNote:"Dot 接受需求時會建立 1 到 3 個任務，列在該需求下方。「Dot 已接受」只代表已分派，不代表工作已通過驗收；驗收只看任務區的核對事件。Agent 是否在線未知。",
     taskCreatedAt:"送出時間", taskReadAt:"讀取時間", operator:"operator", unknownStatus:"未知狀態",
-    "status.pending":"待處理", "status.triaged":"已分流", "status.assigned":"已指派", "status.in_progress":"進行中", "status.completed":"已完成",
-    "status.accepted":"已驗收", "status.declined":"已婉拒", "status.withdrawn":"已撤回",
+    "status.pending":"待處理", "status.accepted":"Dot 已接受並分派（不代表已驗收）", "status.declined":"Dot 已婉拒，沒有建立任務",
+    decidedAt:"Dot 決定時間", linkedTasks:"Dot 建立的任務", linkState:"狀態", linkLastEvent:"最後事件", linkAcceptance:"驗收",
+    linkMissing:"不在目前讀取的任務區內，狀態未知（不代表已完成）", linkBoardUnknown:"任務區無法讀取，狀態未知",
+    acceptPassed:"已通過 Dot 核對", acceptOutside:"狀態為已核對，但核對事件不在目前讀取的事件內", acceptNot:"尚未通過驗收",
+    noLastEvent:"不在目前讀取的事件內",
+    "summary.closed":"整體：所有任務已結案", "summary.checked":"整體：所有任務已核對", "summary.waiting":"整體：有任務等待 Dot 核對",
+    "summary.cancelled":"整體：有任務已取消，請看各任務", "summary.progress":"整體：進行中", "summary.unknown":"整體：部分任務狀態未知",
     "state.assigned":"已指派", "state.acknowledged":"已確認", "state.in_progress":"進行中", "state.blocked":"受阻", "state.reported":"已回報，待核對",
     "state.verified":"已驗收", "state.needs_work":"需修正", "state.closed":"已結案", "state.cancelled":"已取消",
     "event.task.created":"建立任務", "event.task.acknowledged":"確認接單", "event.task.started":"開始", "event.task.blocked":"受阻",
@@ -193,10 +199,16 @@ const copy = {
     taskMine:"My requests", taskNone:"No requests yet.", taskListUnknown:"The request list can't be read right now; that doesn't mean there are none.", taskTruncated:"Showing the newest 20.",
     taskBoard:"Task board (Test real seats, read-only)", taskTimeline:"Recent events", taskBoardUnknown:"The task board can't be read right now; that doesn't mean there are no tasks.",
     taskBoardEmpty:"This Test room has no tasks.", taskNoEvents:"No events were read.",
-    taskLinkNote:"Requests aren't linked to board tasks yet. Progress, completion and acceptance appear on the board once Dot creates a task for one. Agent presence is unknown.",
+    taskLinkNote:"When Dot accepts a request it creates 1 to 3 tasks, listed under that request. “Accepted by Dot” means assigned, not that the work passed acceptance; acceptance comes only from the board's check events. Agent presence is unknown.",
     taskCreatedAt:"Sent", taskReadAt:"Read at", operator:"operator", unknownStatus:"Unknown status",
-    "status.pending":"Pending", "status.triaged":"Triaged", "status.assigned":"Assigned", "status.in_progress":"In progress", "status.completed":"Completed",
-    "status.accepted":"Accepted", "status.declined":"Declined", "status.withdrawn":"Withdrawn",
+    "status.pending":"Pending", "status.accepted":"Accepted and assigned by Dot (not acceptance of the work)",
+    "status.declined":"Declined by Dot; no task was created",
+    decidedAt:"Dot decided", linkedTasks:"Tasks Dot created", linkState:"State", linkLastEvent:"Last event", linkAcceptance:"Acceptance",
+    linkMissing:"Not in the current board view; state unknown (not done)", linkBoardUnknown:"The task board can't be read; state unknown",
+    acceptPassed:"Passed Dot's check", acceptOutside:"State says checked, but the check event isn't among the events read", acceptNot:"Not accepted yet",
+    noLastEvent:"Not among the events read",
+    "summary.closed":"Overall: every task is closed", "summary.checked":"Overall: every task has been checked", "summary.waiting":"Overall: a task is waiting for Dot's check",
+    "summary.cancelled":"Overall: a task was cancelled; see each task", "summary.progress":"Overall: in progress", "summary.unknown":"Overall: some task states are unknown",
     "state.assigned":"Assigned", "state.acknowledged":"Acknowledged", "state.in_progress":"In progress", "state.blocked":"Blocked", "state.reported":"Reported, awaiting check",
     "state.verified":"Verified", "state.needs_work":"Needs work", "state.closed":"Closed", "state.cancelled":"Cancelled",
     "event.task.created":"Task created", "event.task.acknowledged":"Acknowledged", "event.task.started":"Started", "event.task.blocked":"Blocked",
@@ -483,7 +495,7 @@ $("claim-form")?.addEventListener("submit", async event => {
 // nothing invented. The request key is made once per intended request and reused on retry.
 const taskPanel = $("task-requests");
 const SEATS = { dot:"Dot", claude:"Claude Duet", grok:"Grok Bot" };
-const REQUEST_STATUSES = ["pending","triaged","assigned","in_progress","completed","accepted","declined","withdrawn"];
+const REQUEST_STATUSES = ["pending","accepted","declined"];
 let taskIntent, taskNotice = "", taskBusy = false, taskRequests, taskBoard;
 const label = key => copy[language][key] ?? "";
 const at = value => {
@@ -507,7 +519,46 @@ function validRequest(title, description) {
     points(description) <= 2000 && !/[\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]/.test(description);
 }
 const validRequestRow = row => row !== null && typeof row === "object" && typeof row.requestId === "string" &&
-  typeof row.title === "string" && typeof row.description === "string" && typeof row.status === "string" && typeof row.createdAt === "string";
+  typeof row.title === "string" && typeof row.description === "string" && typeof row.status === "string" && typeof row.createdAt === "string" &&
+  validDecision(row);
+// N3: pending has no decision; accepted links 1 to 3 tasks tr-<requestId>-<n> in order; declined links none.
+// Without N3 the field is absent. Any other shape makes the whole list unknown rather than half-believed.
+function validDecision(row) {
+  const decision = row.decision;
+  if (decision === undefined || decision === null) return row.status !== "accepted" && row.status !== "declined";
+  if (typeof decision !== "object" || typeof decision.decidedAt !== "string" || !Number.isFinite(Date.parse(decision.decidedAt)) ||
+      !Array.isArray(decision.taskIds)) return false;
+  if (row.status === "declined") return decision.taskIds.length === 0;
+  return row.status === "accepted" && decision.taskIds.length >= 1 && decision.taskIds.length <= 3 &&
+    decision.taskIds.every((id, index) => id === "tr-" + row.requestId + "-" + (index + 1));
+}
+// One linked task, joined with the board by taskId: its own state, last event and time, and acceptance
+// only from a check in the events read. A task the board does not show is unknown, never done.
+function linkedTask(taskId) {
+  const item = node("li");
+  if (!taskBoard) { item.append(node("strong", taskId), node("small", label("linkBoardUnknown"))); return { item, state: null }; }
+  const task = taskBoard.board.tasks.find(entry => entry.taskId === taskId);
+  if (!task) { item.append(node("strong", taskId), node("small", label("linkMissing"))); return { item, state: null }; }
+  const own = taskBoard.board.events.filter(event => event.taskId === taskId)
+    .sort((a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt));
+  const last = own[0];
+  const check = own.find(event => event.type === "task.verified" && event.attempt === task.attempt);
+  const accepted = ["verified", "closed"].includes(task.state) ? (check ? label("acceptPassed") + " · " + at(check.committedAt) : label("acceptOutside"))
+    : label("acceptNot");
+  item.append(node("strong", task.title + " · " + (SEATS[task.assignee] ?? task.assignee)),
+    node("small", label("linkState") + ": " + (label("state." + task.state) || task.state)),
+    node("small", label("linkLastEvent") + ": " + (last ? (label("event." + last.type) || last.type) + " · " + at(last.committedAt) : label("noLastEvent"))),
+    node("small", label("linkAcceptance") + ": " + accepted));
+  return { item, state: task.state };
+}
+function summary(states) {
+  if (states.some(state => state === null)) return "summary.unknown";
+  if (states.some(state => state === "cancelled")) return "summary.cancelled";
+  if (states.every(state => state === "closed")) return "summary.closed";
+  if (states.some(state => state === "reported")) return "summary.waiting";
+  if (states.every(state => state === "verified" || state === "closed")) return "summary.checked";
+  return "summary.progress";
+}
 
 async function loadTasks() {
   if (!taskPanel) return;
@@ -544,6 +595,13 @@ function renderTasks() {
       const status = REQUEST_STATUSES.includes(request.status) ? label("status." + request.status) : label("unknownStatus");
       item.append(node("strong", request.title), node("small", status + " · " + label("taskCreatedAt") + " " + at(request.createdAt)));
       if (request.description) item.append(node("p", request.description));
+      if (request.decision) item.append(node("small", label("decidedAt") + " " + at(request.decision.decidedAt)));
+      if (request.status === "accepted") {
+        const links = request.decision.taskIds.map(linkedTask);
+        const list = node("ul", undefined, "task-links");
+        list.append(...links.map(link => link.item));
+        item.append(node("small", label(summary(links.map(link => link.state)))), node("small", label("linkedTasks")), list);
+      }
       return item;
     }));
   }
@@ -638,7 +696,7 @@ const TASK_PANEL = '<section id="task-requests" class="panel settings" aria-labe
   '<p id="task-status" role="status" aria-live="polite"></p>' +
   '<h3 data-copy="taskMine">我的需求</h3><p id="task-requests-note" class="task-note"></p><ul id="task-request-list" class="task-list"></ul>' +
   '<h3 data-copy="taskBoard">任務區（Test 真實座席，只讀）</h3>' +
-  '<p data-copy="taskLinkNote" class="task-note">需求還不會連到任務區的任務；Dot 接手建立任務後，進度、完成與驗收才會出現在任務區。Agent 是否在線未知。</p>' +
+  '<p data-copy="taskLinkNote" class="task-note">Dot 接受需求時會建立 1 到 3 個任務，列在該需求下方。「Dot 已接受」只代表已分派，不代表工作已通過驗收；驗收只看任務區的核對事件。Agent 是否在線未知。</p>' +
   '<p id="task-board-note" class="task-note"></p><ul id="task-board-tasks" class="task-list"></ul>' +
   '<h3 data-copy="taskTimeline">最近事件</h3><ol id="task-board-events" class="task-list"></ol>' +
   '<div class="actions"><button id="task-reload" type="button" class="secondary" data-copy="taskReload">重新讀取</button></div></section>';
