@@ -42,6 +42,12 @@ const catalog = {
     "preview.task": "任務與通知", "preview.quota": "合成額度讀數", "preview.accountLink": "帳號與登出",
     "preview.conn.simulated": "Agent 連線：模擬（合成會議，不是真實連線）", "preview.conn.unknown": "Agent 連線：未知（沒有在線資料）",
     "preview.seat.grantUnknown": "席位授權：未驗證",
+    "preview.seat.grant": "席位授權：{state} · {time} 查核",
+    "preview.seat.grant.valid": "有效",
+    "preview.seat.grant.expired": "已逾期",
+    "preview.seat.grant.revoked": "已撤銷",
+    "preview.seat.grant.not_issued": "未發放",
+    "preview.seat.mcp": "最近成功的原生 MCP 操作：{time}（歷史紀錄）",
     "preview.seat.mcpUnknown": "最近成功的原生 MCP 操作：無可驗證紀錄",
     "preview.seat.boardUnknown": "任務紀錄：未取得來源",
     "preview.seat.board": "看板任務：{states}",
@@ -107,6 +113,12 @@ const catalog = {
     "preview.task": "Task and notification", "preview.quota": "Synthetic quota readings", "preview.accountLink": "Account and sign-out",
     "preview.conn.simulated": "Agent connection: simulated (synthetic meeting, not a real connection)", "preview.conn.unknown": "Agent connection: unknown (no presence data)",
     "preview.seat.grantUnknown": "Seat grant: unverified",
+    "preview.seat.grant": "Seat grant: {state} · checked {time}",
+    "preview.seat.grant.valid": "Valid",
+    "preview.seat.grant.expired": "Expired",
+    "preview.seat.grant.revoked": "Revoked",
+    "preview.seat.grant.not_issued": "Not issued",
+    "preview.seat.mcp": "Last successful native MCP operation: {time} (history)",
     "preview.seat.mcpUnknown": "Last successful native MCP operation: no verified record",
     "preview.seat.boardUnknown": "Task records: source unavailable",
     "preview.seat.board": "Board tasks: {states}",
@@ -292,13 +304,24 @@ function payloadText(value, depth = 0) {
   }
   return "  ".repeat(depth) + String(value);
 }
-function renderSeatRecords(agent, seat) {
+function ownerSeatRow(seat) {
+  const activity = current?.board?.seatActivity;
+  return activity?.source === "committed-room-task-records" ? activity.seats?.[seat] : null;
+}
+
+function ownerGrantLabel(row) {
+  if (!["valid", "expired", "revoked", "not_issued"].includes(row?.grantState) || !Number.isFinite(Date.parse(row.grantCheckedAt))) {
+    return tr("preview.seat.grantUnknown");
+  }
+  return tr("preview.seat.grant", { state: tr("preview.seat.grant." + row.grantState), time: when(row.grantCheckedAt) });
+}
+
+function renderSeatRecords(agent, row) {
   const node = byId("seat-records-" + agent);
   if (!testSeat || !node) return;
   node.hidden = false;
-  const activity = current?.board?.seatActivity;
-  const row = activity?.source === "committed-room-task-records" ? activity.seats?.[seat] : null;
-  const mcp = el("div", tr("preview.seat.mcpUnknown"));
+  const mcp = el("div", Number.isFinite(Date.parse(row?.lastNativeSuccessAt))
+    ? tr("preview.seat.mcp", { time: when(row.lastNativeSuccessAt) }) : tr("preview.seat.mcpUnknown"));
   if (!Array.isArray(row?.taskStates)) {
     node.replaceChildren(mcp, el("div", tr("preview.seat.boardUnknown")));
     return;
@@ -438,8 +461,9 @@ function render() {
     const state = room?.seats?.[seat] ?? "unknown";
     const row = byId("seat-" + agent);
     if (row.dataset) row.dataset.state = state;
-    byId("state-" + agent).textContent = tr(testSeat ? "preview.seat.grantUnknown" : seatLabels[state] ?? "common.unknown");
-    renderSeatRecords(agent, seat);
+    const authority = testSeat ? ownerSeatRow(seat) : null;
+    byId("state-" + agent).textContent = testSeat ? ownerGrantLabel(authority) : tr(seatLabels[state] ?? "common.unknown");
+    renderSeatRecords(agent, authority);
     // No source reports live presence, so a seat is never shown as really connected:
     // simulated only while a synthetic meeting read is current, otherwise unknown.
     const connection = room && !testSeat ? "simulated" : "unknown";

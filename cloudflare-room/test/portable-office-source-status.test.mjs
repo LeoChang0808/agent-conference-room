@@ -127,3 +127,20 @@ test("owner activity shows committed task state without inventing grant, presenc
   assert.doesNotMatch(text(), /結案/);
   assert.equal(view.get("state-Claude").textContent, "席位授權：未驗證");
 });
+
+test("verified grant history stays separate from native success and presence", async () => {
+  const checkedAt = "2030-01-01T01:00:00.000Z";
+  const events = [];
+  const activity = { grantState: "revoked", grantCheckedAt: checkedAt, lastNativeSuccessAt: "2030-01-01T00:00:00.000Z" };
+  const seatActivity = summarizeOwnerSeatActivity({ tasks: REAL_BOARD.tasks, events }, Date.parse(checkedAt), { claude: activity });
+  const view = await page({ testSeat: true, answer: { available: true, checkedAt, board: { ...REAL_BOARD, events, seatActivity } } });
+  const text = () => view.get("seat-records-Claude").children.map(node => node.textContent).join(" ");
+  assert.match(view.get("state-Claude").textContent, /席位授權：已撤銷.*2030/);
+  assert.match(text(), /最近成功的原生 MCP 操作：.*2030.*歷史紀錄/);
+  assert.deepEqual(view.sources().seats, ["unknown", "unknown", "unknown"]);
+  assert.match(view.get("state-Grok").textContent, /席位授權：未驗證/);
+  view.answer(null);
+  await view.refresh();
+  assert.match(view.get("state-Claude").textContent, /未驗證/);
+  assert.doesNotMatch(text(), /2030/);
+});
