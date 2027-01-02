@@ -48,6 +48,8 @@ export const GATEWAY_PROTOCOL_REJECTIONS = Object.freeze([
   "ping_params_keys", "tool_params_shape", "tool_name_shape", "tool_unavailable",
   "events:list:-32602", "events:subscribe:-32602", "events:unsubscribe:-32602",
 ]);
+const DUET_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const DUET_PROTOCOL_VERSIONS = [DUET_DEFAULT_PROTOCOL_VERSION, ...GATEWAY_PROTOCOL_VERSIONS];
 const MINUTE = 60000;
 const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
 const ID = "^[A-Za-z0-9][A-Za-z0-9._-]*$";
@@ -330,14 +332,14 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     if (duetTransport && seen.seat === "claude") {
       if (request.headers["mcp-session-id"] !== undefined) refuse(400, "session_format");
       const version = request.headers["mcp-protocol-version"];
-      if ((message.method !== "initialize" || version !== undefined) && !GATEWAY_PROTOCOL_VERSIONS.includes(version)) {
+      if (version !== undefined && !DUET_PROTOCOL_VERSIONS.includes(version)) {
         refuse(400, "protocol_version");
       }
       if (message.method === "initialize") {
         if (!Object.hasOwn(message, "id")) refuse(400, "initialize_state");
         const rejected = initializeRejection(message.params);
         if (rejected) return [rpcError(message, -32602, "Invalid params"), rejected];
-        if (!GATEWAY_PROTOCOL_VERSIONS.includes(message.params.protocolVersion) ||
+        if (!DUET_PROTOCOL_VERSIONS.includes(message.params.protocolVersion) ||
             (version && message.params.protocolVersion !== version)) refuse(400, "protocol_version");
       }
       if (message.method === "notifications/initialized") {
@@ -347,7 +349,8 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
         return [rpcError(message, -32601, "Method not found"), "method"];
       }
       let invoked = false;
-      const response = await duetTransport(message, version, SERVER_INFO, async () => {
+      const response = await duetTransport(message, version ?? (message.method === "initialize"
+        ? message.params.protocolVersion : DUET_DEFAULT_PROTOCOL_VERSION), SERVER_INFO, async () => {
         if (invoked || !["tools/list", "tools/call"].includes(message.method)) refuse(500, "internal");
         invoked = true;
         stillOn("off_during_call");

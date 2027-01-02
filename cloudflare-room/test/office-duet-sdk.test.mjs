@@ -1,4 +1,5 @@
 import test from "node:test";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import assert from "node:assert/strict";
 import { driver, HOST, LATEST } from "./contracts/mcp-events-integration-world.mjs";
 import { ROOM, setup } from "./contracts/room-seat-authority-cases.mjs";
@@ -53,23 +54,31 @@ async function fixture(t, limit = 60) {
         body: Buffer.from(await req.arrayBuffer()) });
       return new Response(a.body ?? null, { status: a.status, headers: a.headers });
     } } };
-  async function send(message, extra = {}) {
+  async function fetchMcp(input, options) {
+    const request = new Request(input, options);
+    if (request.method !== "POST") return worker.fetch(request, env);
+    const body = await request.text();
+    request.headers.set("content-length", String(Buffer.byteLength(body)));
+    return worker.fetch(new Request(request.url, { method: request.method, headers: request.headers, body }), env);
+  }
+  async function send(message, extra = {}, withVersion = true) {
     const body = JSON.stringify({ jsonrpc: "2.0", ...message });
-    const response = await worker.fetch(new Request("https://" + HOST + "/mcp", { method: "POST", body,
+    const response = await fetchMcp("https://" + HOST + "/mcp", { method: "POST", body,
       headers: { accept: "application/json, text/event-stream", "content-type": "application/json",
         "content-length": String(Buffer.byteLength(body)), authorization: "Bearer " + tokens.claude,
-        ...(message.method === "initialize" ? {} : { "mcp-protocol-version": LATEST }), ...extra } }), env);
+        ...(!withVersion || message.method === "initialize" ? {} : { "mcp-protocol-version": LATEST }), ...extra } });
     const text = await response.text();
     assert.ok(!Object.values(tokens).some(token => text.includes(token)));
     const sse = response.headers.get("content-type")?.startsWith("text/event-stream");
     const rpc = text && JSON.parse(sse ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
     return { status: response.status, headers: response.headers, sse, rpc };
   }
-  return { room, tokens, threads, send, gate };
+  return { room, tokens, threads, send, gate, fetchMcp };
 }
 
 test("Duet SDK: Worker, relay, OAuth Edge and real fictional seat gate through independent Core readback", async t => {
-  const { send, threads, tokens } = await fixture(t);
+  const { send: request, threads, tokens } = await fixture(t);
+  const send = message => request(message, {}, false);
   for (let i = 0; i < 4; i++) {
     const result = await send(init);
     assert.equal(result.sse, true);
@@ -97,7 +106,10 @@ test("Duet SDK: closed entry, wrong identity, revoked/expired, unknown tools, ba
   assert.equal((await send(read, { "mcp-protocol-version": "invalid" })).status, 400);
   assert.equal((await send(read, { "mcp-session-id": "foreign" })).status, 400);
   assert.equal((await send(write, { authorization: "Bearer " + tokens.grok })).status, 400);
-  assert.equal((await send(write, { origin: "https://evil.invalid" })).status, 403);
+  assert.equal((await send(write, { origin: "https://evil.invalid" }, false)).status, 403);
+  assert.equal((await send(write, { host: "evil.invalid" }, false)).status, 421);
+  assert.equal((await send(read, { "mcp-protocol-version": "" })).status, 400);
+  assert.equal((await send(read, { "mcp-protocol-version": "2026-07-28" })).status, 400);
   for (const name of ["unknown", "office_meeting_open", "constructor"]) {
     assert.equal((await send(call(name, {}))).rpc.error.code, -32602);
   }
@@ -105,7 +117,7 @@ test("Duet SDK: closed entry, wrong identity, revoked/expired, unknown tools, ba
   assert.equal((await send(call("office_meeting_contribute", { ...write.params.arguments, content: { text: "bad" } }))).rpc.result.isError, true);
   assert.equal((await threads.read(tokens.dot, { requestId })).version, 1);
   await room.operator.revoke({ seat: "claude" });
-  assert.equal((await send(write)).status, 401);
+  assert.equal((await send(write, {}, false)).status, 401);
   tokens.claude = (await room.operator.issue({ seat: "claude", ttlMs: 3600000 })).bearer;
   room.clock.value += 3600000;
   assert.equal((await send(read)).status, 401);
@@ -114,7 +126,7 @@ test("Duet SDK: closed entry, wrong identity, revoked/expired, unknown tools, ba
 test("Duet SDK: init consumes per-credential budget and other seats retain JSON sessions", async t => {
   const { send, tokens } = await fixture(t, 3);
   for (let i = 0; i < 3; i++) assert.equal((await send(init)).status, 200);
-  assert.equal((await send(init)).status, 429);
+  assert.equal((await send(read, {}, false)).status, 429);
   const legacy = await send(init, { authorization: "Bearer " + tokens.grok });
   assert.equal(legacy.sse, false);
   assert.ok(legacy.headers.has("mcp-session-id"));
@@ -135,4 +147,41 @@ test("Duet SDK: scope loss and an uncertain write preserve Core boundaries witho
   const lost = await send(write);
   assert.deepEqual([lost.status, lost.rpc, attempts], [504, { error: "Outcome unknown" }, 1]);
   assert.equal((await send({ ...init, params: { ...init.params, protocolVersion: "unsupported" } })).status, 400);
+});
+
+test("locked SDK client negotiates the three approved Streamable HTTP revisions and reads via legacy SSE", async t => {
+  const { fetchMcp, tokens, threads } = await fixture(t);
+  for (const version of ["2025-03-26", "2025-06-18", "2025-11-25"]) {
+    const initialize = [];
+    const client = new Client({ name: "fictional-sdk", version: "1" }, {
+      versionNegotiation: { mode: "legacy" }, supportedProtocolVersions: [version],
+    });
+    const transport = new StreamableHTTPClientTransport(new URL("https://" + HOST + "/mcp"), {
+      requestInit: { headers: { authorization: "Bearer " + tokens.claude } },
+      fetch: async (input, options) => {
+        const req = new Request(input, options);
+        const message = req.method === "POST" ? await req.clone().json() : null;
+        const answer = await fetchMcp(req);
+        if (message?.method === "initialize") {
+          initialize.push(message.params.protocolVersion);
+          assert.match(answer.headers.get("content-type"), /text\/event-stream/);
+          assert.equal(answer.headers.has("mcp-session-id"), false);
+        }
+        return answer;
+      },
+    });
+    try {
+      await client.connect(transport);
+      assert.deepEqual(initialize, [version]);
+      const { tools } = await client.listTools();
+      assert.ok(tools.find(tool => tool.name === "office_meeting_read")?.inputSchema.required.includes("requestId"));
+      const reply = await client.callTool(read.params);
+      assert.equal(JSON.parse(reply.content[0].text).version, version === "2025-03-26" ? 1 : 2);
+      const contribution = await client.callTool(write.params);
+      assert.equal(JSON.parse(contribution.content[0].text).replayed, version !== "2025-03-26");
+    } finally {
+      await client.close();
+    }
+  }
+  assert.equal((await threads.read(tokens.dot, { requestId })).version, 2);
 });
