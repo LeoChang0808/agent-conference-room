@@ -119,3 +119,20 @@ test("Duet SDK: init consumes per-credential budget and other seats retain JSON 
   assert.equal(legacy.sse, false);
   assert.ok(legacy.headers.has("mcp-session-id"));
 });
+
+test("Duet SDK: scope loss and an uncertain write preserve Core boundaries without automatic retry", async t => {
+  const { gate, send } = await fixture(t);
+  const inspect = gate.inspect;
+  gate.inspect = async bearer => ({ ...await inspect(bearer), scopes: ["office.task:read"] });
+  assert.equal((await send(write)).rpc.error.code, -32602);
+  assert.equal(value(await send(read)).version, 1);
+  gate.inspect = inspect;
+  let attempts = 0;
+  gate.meetingContribute = async () => {
+    attempts++;
+    throw Object.assign(new Error("fictional private detail"), { code: "E_GATE_TIMEOUT" });
+  };
+  const lost = await send(write);
+  assert.deepEqual([lost.status, lost.rpc, attempts], [504, { error: "Outcome unknown" }, 1]);
+  assert.equal((await send({ ...init, params: { ...init.params, protocolVersion: "unsupported" } })).status, 400);
+});
