@@ -63,7 +63,7 @@ export const CLAIM_LABEL = "ai-office.owner-claim-nonce";
 const TITLE = /^(?!-)[^\0-\x1f\x7f]{1,200}$/u;
 
 /** The docker argv for one command, or null for anything else. Pure, so it is tested without Docker. */
-export function composeArgs(argv, { composeFile = join(here, "compose.json"), random = randomBytes } = {}) {
+export function composeArgs(argv, { composeFile = join(here, "compose.json"), random = randomBytes, env = process.env } = {}) {
   let project = DEFAULT_PROJECT, args = [...argv];
   if (args[0] === "--project") {
     if (!PROJECT.test(args[1] ?? "")) return null;
@@ -71,7 +71,9 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
     args = args.slice(2);
   }
   const base = ["compose", "-f", composeFile, "-p", project];
-  const operator = rest => [[...base, "--profile", "operator", "run", "--rm", "-T", "operator", ...rest]];
+  const windowArgs = ["AI_OFFICE_TEST_WINDOW", "AI_OFFICE_TEST_CUTOFF_MS"]
+    .filter(name => env[name] !== undefined).flatMap(name => ["--env", name]);
+  const operator = rest => [[...base, "--profile", "operator", "run", "--rm", "-T", ...windowArgs, "operator", ...rest]];
   const [command, ...rest] = args;
   switch (command) {
     case "build": return rest.length ? null : [[...base, "--profile", "seat-test", "build", "postgres"]];

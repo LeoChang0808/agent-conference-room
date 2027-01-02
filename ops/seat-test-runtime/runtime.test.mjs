@@ -18,6 +18,7 @@ import { copyData } from "./copy-data.mjs";
 import { layout } from "./layout.mjs";
 import { listenOnSocket, socketTransport } from "./link.mjs";
 import { composeArgs, readClaimCopy, runSteps } from "./ops.mjs";
+import { runOperator } from "./operator.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -686,4 +687,28 @@ test("account service: off unless enabled and bound, scene mount read safely, co
   assert.throws(() => readScene(big), { code: "E_SCENE_UNSAFE" });
   chmodSync(join(root, "real.svg"), 0o644);
   assert.equal(readScene(join(root, "real.svg")), "<svg></svg>");
+});
+
+test("bounded Test host wrapper carries the cutoff to the operator and refuses late activation", async () => {
+  const dir = scratch();
+  const paths = { config: join(dir, "config.json"), control: join(dir, "control") };
+  await writeOwnerFile(paths.config, configText({ officeId: "office-test-fixture", roomId: "room-test-fixture" }));
+  await setKill(paths.control, true);
+  const cutoff = Date.parse("2027-01-03T04:00:00Z");
+  const env = { AI_OFFICE_TEST_WINDOW: "bounded", AI_OFFICE_TEST_CUTOFF_MS: String(cutoff) };
+  const issue = composeArgs(["seat", "issue", "dot", "1", "--out", join(dir, "unused")], { env });
+  assert.deepEqual(issue[0].slice(-9), ["--env", "AI_OFFICE_TEST_WINDOW", "--env",
+    "AI_OFFICE_TEST_CUTOFF_MS", "operator", "seat", "issue", "dot", "1"]);
+  const run = (args, now, configured = env) => runOperator(args, { paths, now, env: configured,
+    stdout: { write() {} }, stderr: { write() {} } });
+  assert.equal(await run(["kill", "off"], () => cutoff, { AI_OFFICE_TEST_WINDOW: "bounded" }), 1);
+  assert.equal(await run(["kill", "off"], () => cutoff), 1);
+  assert.equal(killSwitchAt(paths.control)(), true);
+  assert.equal(await run(["seat", "issue", "dot", "1"], () => cutoff), 1);
+  assert.equal(await run(["kill", "off"], () => cutoff - 1), 0);
+  assert.equal(killSwitchAt(paths.control)(), false);
+  assert.equal(await run(["kill", "on"], () => cutoff), 0);
+  let reads = 0;
+  assert.equal(await run(["kill", "off"], () => reads++ === 0 ? cutoff - 1 : cutoff), 1);
+  assert.equal(killSwitchAt(paths.control)(), true);
 });

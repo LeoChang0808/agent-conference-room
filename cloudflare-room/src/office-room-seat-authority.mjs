@@ -132,13 +132,14 @@ export function createSeatCheckpoint({ path, environment, officeId, roomId } = {
  * person removes it and runs reconcile().
  */
 export function createSeatOperator({ openStore, environment, officeId, roomId, now, checkpoint, lockPath,
-  lockWaitMs = 10000, enabled = false } = {}) {
+  lockWaitMs = 10000, enabled = false, cutoffAt } = {}) {
   checkRoom({ environment, officeId, roomId });
   if (typeof openStore !== "function" || typeof now !== "function" || typeof checkpoint?.read !== "function" ||
     typeof checkpoint.write !== "function" || typeof checkpoint.exists !== "function" ||
     typeof lockPath !== "string" || !lockPath.startsWith("/") || !integer(lockWaitMs, 0) || lockWaitMs > 60000) {
     throw new TypeError("A store, clock, checkpoint, absolute lock path and bounded lock wait are required");
   }
+  if (cutoffAt !== undefined && !integer(cutoffAt, 1)) throw new TypeError("Invalid Test cutoff");
   const store = openStore({ environment, officeId, roomId, enabled });
   const room = testSeatRecords({ officeId, roomId });
   const { schemas } = room;
@@ -180,13 +181,14 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
    * Steps 2 to 4 of the order above. If step 3 throws, for any reason, the
    * checkpoint stays pending and every seat stays quarantined until reconcile().
    */
-  async function advance(expected, intent, apply) {
+  async function advance(expected, intent, apply, beforeCommit) {
     const next = expected + 1;
     await checkpoint.write({ generation: next, state: "pending", intent });
     const result = await store.transaction(async tx => {
       if ((await room.generation(tx) ?? 0) !== expected) quarantined();
       const outcome = await apply(tx, next);
       await putGeneration(tx, next, intent);
+      beforeCommit?.();
       return outcome;
     });
     await checkpoint.write({ generation: next, state: "committed", intent: null });
@@ -197,6 +199,12 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
     const mark = await checkpoint.read();
     if (mark.state !== "committed" || (await generationNow()) !== mark.generation) quarantined();
     return mark.generation;
+  }
+
+  function issueTime() {
+    const at = now();
+    if (cutoffAt !== undefined && (!integer(at, 1) || at >= cutoffAt)) fail("E_TEST_WINDOW", 409);
+    return at;
   }
 
   return Object.freeze({
@@ -242,7 +250,9 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
       if (!AGENTS.includes(seat) || !integer(ttlMs, 1) || ttlMs > TEST_SEAT_MAX_TTL_MS) {
         throw new TypeError("A Dot, Claude or Grok seat and a lifetime of at most 24 hours are required");
       }
+      if (cutoffAt !== undefined) issueTime();
       const expected = await steady();
+      if (cutoffAt !== undefined) issueTime();
       const bearer = room.profile.bearerPrefix + randomBytes(32).toString("base64url");
       const digest = room.digestOf(bearer);
       const expiresAt = await advance(expected, intentOf("issue", seat), async (tx, next) => {
@@ -250,8 +260,9 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
         if (issued.length >= 64) fail("E_CREDENTIAL_LIMIT", 409);
         const previous = await room.active(tx, seat);
         if (previous) await revokeCredential(tx, previous.digest);
-        const at = now(), until = at + ttlMs, grantRef = `grant-seat-${seat}-g${next}`;
+        const grantRef = `grant-seat-${seat}-g${next}`;
         if (await tx.get("grant:" + grantRef)) fail("E_CREDENTIAL_CORRUPT", 500);
+        const at = issueTime(), until = Math.min(at + ttlMs, cutoffAt ?? Infinity);
         await tx.put("grant:" + grantRef, { kind: "agent", seat, expiresAt: until, revoked: false });
         const epoch = (previous?.epoch ?? 0) + 1;
         await tx.put("seat-credential:" + digest, room.stamp(schemas.credential, { seat, grantRef, scopes: [...SEAT_SCOPES],
@@ -259,7 +270,8 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
         await tx.put("seat-credential-active:" + seat, room.stamp(schemas.active, { seat, digest, epoch }));
         await tx.put("seat-credential-index", room.stamp(schemas.index, { digests: [...issued, digest] }));
         return until;
-      });
+      }, cutoffAt === undefined ? undefined : issueTime);
+      if (cutoffAt !== undefined) issueTime();
       return Object.freeze({ bearer, seat, expiresAt });
     }),
     /** Revokes the seat's active credential and its grant. */

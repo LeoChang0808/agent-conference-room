@@ -78,7 +78,10 @@ export function ingressSettings(env) {
   if (typeof host !== "string" || host.length > 253 || !HOST.test(host)) return null;
   if (env.INGRESS_OAUTH !== undefined && env.INGRESS_OAUTH !== "true") return null;
   if (typeof env.EDGE?.fetch !== "function") return null;
-  return Object.freeze({ host, routes: ingressRoutes(env.INGRESS_OAUTH === "true"), edge: env.EDGE });
+  const { AI_OFFICE_TEST_WINDOW: profile, AI_OFFICE_TEST_CUTOFF_MS: raw } = env;
+  const bounded = profile !== undefined || raw !== undefined;
+  if (bounded && (profile !== "bounded" || typeof raw !== "string" || !/^[1-9][0-9]{12}$/.test(raw))) return null;
+  return Object.freeze({ cutoffAt: bounded ? Number(raw) : null, host, routes: ingressRoutes(env.INGRESS_OAUTH === "true"), edge: env.EDGE });
 }
 
 function fixed(status, error, extra = {}) {
@@ -102,7 +105,12 @@ class Expired extends Error {}
 
 /** Throws once the deadline has passed: no read result, subrequest or response is used after that point. */
 function live(state) {
-  if (state.expired) throw new Expired("expired");
+  if (state.expired || windowClosed(state)) throw new Expired("expired");
+}
+
+function windowClosed(state) {
+  if (state.cutoffAt !== null && !(state.now() < state.cutoffAt)) state.windowExpired = true;
+  return state.windowExpired === true;
 }
 
 /** Releases a reader's lock if that is possible now; never throws, never waits. */
@@ -234,7 +242,7 @@ async function relay(settings, method, path, search, headers, body, state) {
     return failed();
   }
   // A late answer (after the deadline's 502): its body is dropped unread, never waited on.
-  if (state.expired) {
+  if (state.expired || windowClosed(state)) {
     drop(upstream?.body);
     live(state);
   }
@@ -317,8 +325,12 @@ async function run(request, settings, state) {
 export async function handleIngress(request, env, options = {}) {
   const settings = ingressSettings(env);
   if (!settings) return fixed(503, "unavailable");
-  const deadlineMs = options.deadlineMs ?? INGRESS_LIMITS.deadlineMs;
-  const state = { sent: false, expired: false, mutating: true, open: new Set(), controller: new AbortController() };
+  const now = options.now ?? Date.now;
+  const state = { sent: false, expired: false, mutating: true, open: new Set(), controller: new AbortController(),
+    cutoffAt: settings.cutoffAt, now };
+  if (windowClosed(state)) return fixed(503, "unavailable");
+  const deadlineMs = Math.min(options.deadlineMs ?? INGRESS_LIMITS.deadlineMs,
+    settings.cutoffAt === null ? Infinity : Math.max(0, settings.cutoffAt - now()));
   let timer;
   const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), deadlineMs); });
   let answer;
@@ -327,7 +339,8 @@ export async function handleIngress(request, env, options = {}) {
   } finally {
     clearTimeout(timer);
   }
-  if (answer instanceof Response) {
+  const ended = windowClosed(state);
+  if (answer instanceof Response && !ended) {
     if (env.INGRESS_HTTP_DIAGNOSTICS === "true" && (answer.status === 400 || answer.status === 429)) {
       const reason = state.sent ? "upstream" : state.reason;
       if (reason === "upstream" || (answer.status === 400 && ["url_shape", "url_parse", "https_required",
@@ -343,7 +356,7 @@ export async function handleIngress(request, env, options = {}) {
   try { state.controller.abort(); } catch {}
   for (const reader of state.open) drop(reader);
   state.open.clear();
-  if (!state.sent) return fixed(408, "request_timeout");
+  if (!state.sent) return ended ? fixed(503, "unavailable") : fixed(408, "request_timeout");
   return state.mutating ? fixed(502, "outcome_unknown") : fixed(502, "upstream_unavailable");
 }
 

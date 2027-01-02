@@ -9,6 +9,16 @@ const HOUR = 60 * 60 * 1000;
 const SEATS = ["dot", "claude", "grok"];
 const USAGE = "usage: init | status | issue <dot|claude|grok> <hours 1-24> | revoke <dot|claude|grok> | reconcile | reset-all";
 
+// Deployment values only. The Worker validates the same pair in its standalone entry point.
+export function testWindowCutoff(env) {
+  const { AI_OFFICE_TEST_WINDOW: profile, AI_OFFICE_TEST_CUTOFF_MS: raw } = env;
+  if (profile === undefined && raw === undefined) return undefined;
+  if (profile !== "bounded" || typeof raw !== "string" || !/^[1-9][0-9]{12}$/.test(raw)) {
+    throw Object.assign(new Error("Invalid Test window"), { code: "E_TEST_WINDOW" });
+  }
+  return Number(raw);
+}
+
 /** Returns the exit code: 0 done, 1 refused or failed, 2 usage. */
 export async function runSeatOperatorCommand(args, { operator, stdout, stderr }) {
   const [command, seat, hours, ...extra] = args;

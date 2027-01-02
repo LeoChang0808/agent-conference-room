@@ -49,7 +49,7 @@ import { lstat } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createPgRoomStoragePort } from "../../cloudflare-room/src/office-room-storage-pg.mjs";
 import { createSeatCheckpoint, createSeatOperator } from "../../cloudflare-room/src/office-room-seat-authority.mjs";
-import { runSeatOperatorCommand } from "../../cloudflare-room/src/office-room-seat-operator-cli.mjs";
+import { runSeatOperatorCommand, testWindowCutoff } from "../../cloudflare-room/src/office-room-seat-operator-cli.mjs";
 import { checkRoom, configText, killSwitchAt, newLinkKey, newPassword, ownerDirectory, readConfig, readOwnerFile, setKill,
   writeOwnerFile } from "./files.mjs";
 import { initCluster, socketQuery, startCluster } from "./pg-cluster.mjs";
@@ -115,14 +115,14 @@ async function init(room, { paths, bin, Pool, out }) {
   out(`initialized ${room.officeId} ${room.roomId}; kill switch on; no seat issued`);
 }
 
-function seatOperator(room, { paths, pool, now = Date.now }) {
+function seatOperator(room, { paths, pool, now, cutoffAt }) {
   return createSeatOperator({ openStore: scope => createPgRoomStoragePort({ pool, ...scope }), ...checkRoom(room), now,
     checkpoint: createSeatCheckpoint({ path: paths.checkpoint, ...checkRoom(room) }), lockPath: paths.lock, lockWaitMs: 10000,
-    enabled: true });
+    enabled: true, cutoffAt });
 }
 
 /** Returns the exit code: 0 done, 1 refused or failed, 2 usage. */
-export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/bin", Pool, db = DB_HOST, stdout, stderr, now }) {
+export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/bin", Pool, db = DB_HOST, stdout, stderr, now = Date.now, env = process.env }) {
   const out = line => stdout.write(line + "\n");
   const usage = () => { stderr.write(USAGE + "\n"); return 2; };
   try {
@@ -136,7 +136,14 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
     if (command === "kill") {
       if (rest.length !== 1 || !["on", "off", "status"].includes(rest[0])) return usage();
       await readConfig(paths.config);
-      if (rest[0] !== "status") await setKill(paths.control, rest[0] === "on");
+      if (rest[0] === "off") {
+        const cutoff = testWindowCutoff(env);
+        await setKill(paths.control, false, () => {
+          if (cutoff !== undefined && !(now() < cutoff)) {
+            throw Object.assign(new Error("Test window has ended"), { code: "E_TEST_WINDOW" });
+          }
+        });
+      } else if (rest[0] === "on") await setKill(paths.control, true);
       out("kill switch " + (killSwitchAt(paths.control)() ? "on" : "off"));
       return 0;
     }
@@ -258,12 +265,16 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
     const valid = (seatArgs[0] === "status" && seatArgs.length === 1 && command === "seat") || (seatArgs[0] === "issue" && seatArgs.length === 3) || (seatArgs[0] === "revoke" && seatArgs.length === 2) ||
       (["reconcile", "reset-all"].includes(seatArgs[0]) && seatArgs.length === 1 && command !== "seat");
     if (!valid || (command === "seat" && !["issue", "revoke", "status"].includes(seatArgs[0]))) return usage();
+    const cutoffAt = seatArgs[0] === "issue" ? testWindowCutoff(env) : undefined;
+    if (cutoffAt !== undefined && !(now() < cutoffAt)) {
+      throw Object.assign(new Error("Test window has ended"), { code: "E_TEST_WINDOW" });
+    }
     const room = await readConfig(paths.config);
     Pool ??= (await import("pg")).default.Pool;
     const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
     pool.on?.("error", () => {});
     try {
-      return await runSeatOperatorCommand(seatArgs, { operator: seatOperator(room, { paths, pool, now }), stdout, stderr });
+      return await runSeatOperatorCommand(seatArgs, { operator: seatOperator(room, { paths, pool, now, cutoffAt }), stdout, stderr });
     } finally {
       await pool.end();
     }

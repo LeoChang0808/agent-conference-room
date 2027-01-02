@@ -86,3 +86,47 @@ test("authority status respects the earlier grant expiry and refuses a damaged o
     intent: { op: "issue", seat: "dot", id: "a".repeat(32) } });
   await assert.rejects(room.operator.status(), { code: "E_QUARANTINED" });
 });
+
+test("bounded native Test issues only the remaining 25 minutes and cannot issue or rotate at cutoff", async t => {
+  const room = await setup(driver);
+  t.after(room.cleanup);
+  const cutoffAt = Date.parse("2027-01-03T04:00:00Z");
+  room.clock.value = Date.parse("2027-01-03T03:35:00Z");
+  const operator = room.operatorOf(room.openStore, { cutoffAt });
+  await operator.init();
+  const first = await operator.issue({ seat: "dot", ttlMs: 3600000 });
+  assert.equal(first.expiresAt - room.clock.value, 25 * 60000);
+  assert.equal((await room.gate.inspect(first.bearer)).expiresAt, cutoffAt);
+  const before = await room.records();
+  const checkpoint = await room.checkpoint.read();
+  for (const at of [cutoffAt, cutoffAt + 60 * 60000]) {
+    room.clock.value = at;
+    await assert.rejects(operator.issue({ seat: "dot", ttlMs: 3600000 }), { code: "E_TEST_WINDOW" });
+    await assert.rejects(operator.issue({ seat: "claude", ttlMs: 3600000 }), { code: "E_TEST_WINDOW" });
+    await assert.rejects(room.gate.inspect(first.bearer), { code: "E_UNAUTHENTICATED" });
+    assert.deepEqual(await room.records(), before);
+    assert.deepEqual(await room.checkpoint.read(), checkpoint);
+  }
+});
+
+test("a suspended bounded issue crossing cutoff during writes rolls back the transaction", async t => {
+  const room = await setup(driver);
+  t.after(room.cleanup);
+  await room.operator.init();
+  const cutoffAt = room.clock.value + 1000;
+  const stalledStore = scope => {
+    const port = room.openStore(scope);
+    return { transaction: work => port.transaction(tx => work({
+      ...tx,
+      put: async (key, value) => {
+        await tx.put(key, value);
+        if (key.startsWith("grant:")) room.clock.value = cutoffAt;
+      },
+    })) };
+  };
+  const operator = room.operatorOf(stalledStore, { cutoffAt });
+  const before = await room.records();
+  await assert.rejects(operator.issue({ seat: "dot", ttlMs: 3600000 }), { code: "E_TEST_WINDOW" });
+  assert.deepEqual(await room.records(), before);
+  assert.equal((await room.checkpoint.read()).state, "pending");
+});

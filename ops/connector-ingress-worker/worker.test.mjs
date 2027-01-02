@@ -530,3 +530,65 @@ test("Worker diagnostics are opt-in and distinguish admission from upstream with
   assert.deepEqual(lines, [[{ layer: "worker", status: 400, reason: "duplicate" }],
     [{ layer: "worker", status: 400, reason: "length" }], [{ layer: "worker", status: 429, reason: "upstream" }]]);
 });
+
+const cutoffAt = Date.parse("2027-01-03T04:00:00Z");
+const boundedTest = { AI_OFFICE_TEST_WINDOW: "bounded", AI_OFFICE_TEST_CUTOFF_MS: String(cutoffAt) };
+
+test("bounded Test Worker denies every route at and after cutoff without a running host or an upstream call", async t => {
+  const edge = fakeEdge();
+  const clock = t.mock.method(Date, "now", () => cutoffAt - 25 * 60000);
+  assert.equal((await worker.fetch(post("/mcp", INIT), env(edge, boundedTest))).status, 200);
+  assert.equal(edge.calls.length, 1);
+  for (const at of [cutoffAt, cutoffAt + 1, cutoffAt + 3600000]) {
+    clock.mock.mockImplementation(() => at);
+    for (const request of [post("/mcp", INIT), post("/authorize", "fixture"), post("/token", "fixture"),
+      new Request(ORIGIN + EDGE_PATHS.serverMetadata)]) {
+      const result = await worker.fetch(request, env(edge, boundedTest));
+      assert.equal(result.status, 503);
+      assert.deepEqual(await json(result), { error: "unavailable" });
+    }
+  }
+  assert.equal(edge.calls.length, 1);
+  assert.equal((await worker.fetch(post("/mcp", INIT), env(edge))).status, 200);
+  assert.equal(edge.calls.length, 2);
+});
+
+test("bounded Test Worker config fails closed for a missing, malformed or unpaired deadline", async () => {
+  const edge = fakeEdge();
+  for (const bad of [{ AI_OFFICE_TEST_WINDOW: "bounded" }, { AI_OFFICE_TEST_CUTOFF_MS: String(cutoffAt) },
+    { ...boundedTest, AI_OFFICE_TEST_WINDOW: "unknown" }, { ...boundedTest, AI_OFFICE_TEST_CUTOFF_MS: cutoffAt },
+    { ...boundedTest, AI_OFFICE_TEST_CUTOFF_MS: "2027-01-03T04:00:00Z" },
+    { ...boundedTest, AI_OFFICE_TEST_CUTOFF_MS: String(cutoffAt) + " " }]) {
+    assert.equal(ingressSettings(env(edge, bad)), null);
+    assert.equal((await handleIngress(post("/mcp", INIT), env(edge, bad), { now: () => cutoffAt - 25000 })).status, 503);
+  }
+  assert.equal(edge.calls.length, 0);
+});
+
+test("deadline reached during request body admission prevents any upstream call", async () => {
+  const edge = fakeEdge();
+  let now = cutoffAt - 25000;
+  const body = new ReadableStream({ pull(controller) {
+    now = cutoffAt;
+    controller.enqueue(new TextEncoder().encode(INIT));
+    controller.close();
+  } }, { highWaterMark: 0 });
+  const request = new Request(ORIGIN + "/mcp", { method: "POST", headers: {
+    "content-type": "application/json", "content-length": String(INIT.length),
+  }, body, duplex: "half" });
+  assert.equal((await handleIngress(request, env(edge, boundedTest), { now: () => now })).status, 503);
+  assert.equal(edge.calls.length, 0);
+});
+
+test("a response arriving after cutoff is discarded without retry or claimed success", async () => {
+  let now = cutoffAt - 25000, cancelled = false;
+  const edge = fakeEdge(() => {
+    now = cutoffAt;
+    return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+  });
+  const result = await handleIngress(post("/mcp", INIT), env(edge, boundedTest), { now: () => now });
+  assert.equal(result.status, 502);
+  assert.deepEqual(await json(result), { error: "outcome_unknown" });
+  assert.equal(edge.calls.length, 1);
+  assert.equal(cancelled, true);
+});

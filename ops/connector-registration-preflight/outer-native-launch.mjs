@@ -8,6 +8,7 @@ import {existsSync,lstatSync,realpathSync,readFileSync,writeFileSync,mkdirSync,o
 import {resolve,join,dirname} from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {isIP} from 'node:net';
+import {testWindowCutoff} from '../../cloudflare-room/src/office-room-seat-operator-cli.mjs';
 let SRC;
 let REV;
 const DOCKER='/Applications/Docker.app/Contents/Resources/bin/docker';
@@ -129,6 +130,11 @@ async function main(){
  const sdk=profile?.DUET_TEST,relayImage=sdk?.relay??RELAY;
  const runDir=join(c.scopeDir,'native-renewable-run');
  const livePath=join(c.scopeDir,'live.sock');
+ const cutoff=mode==='--stop'?undefined:testWindowCutoff(process.env);
+ if(cutoff!==undefined){
+  assert.ok(sdk&&c.mode==='test'&&c.approvedUntilMs===cutoff);
+  if(mode!=='--dry-run')assert.ok(Date.now()<cutoff);
+ }
  if(mode==='--check-live'){
   assert.ok(sdk&&c.mode==='test'&&c.liveProbe);
   const {requireNativeLiveGate}=await import('./native-live-gate.mjs');

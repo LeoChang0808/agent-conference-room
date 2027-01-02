@@ -142,7 +142,7 @@ export function killSwitchAt(directory) {
     }
   };
 }
-export async function setKill(directory, engaged) {
+export async function setKill(directory, engaged, beforeDisengage) {
   await ownerDirectory(directory);
   const path = directory + "/kill";
   if (engaged) {
@@ -150,7 +150,13 @@ export async function setKill(directory, engaged) {
     await file.sync();
     await file.close();
   } else {
+    beforeDisengage?.();
     await rm(path, { force: true });
+    try { beforeDisengage?.(); }
+    catch (error) {
+      await setKill(directory, true);
+      throw error;
+    }
   }
   const dir = await open(directory, "r");
   await dir.sync();

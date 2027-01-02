@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const launcher=join(dirname(fileURLToPath(import.meta.url)),'outer-native-launch.mjs');
-function run(mutator=()=>{},mode='--dry-run'){
+function run(mutator=()=>{},mode='--dry-run',env={},clock){
  const root=realpathSync(mkdtempSync(join(tmpdir(),'outer-native-fake-')));chmodSync(root,0o700);
  const scope=join(root,'scope');mkdirSync(scope,{mode:0o700});
  // No real host, Token, PKI, source checkout, official evidence or container.
@@ -14,7 +14,9 @@ function run(mutator=()=>{},mode='--dry-run'){
  const c={schema:'ai-office-native-outer.v1',mode:'synthetic',scopeDir:scope,sourceRoot:join(root,'nonexistent-source'),sourceRevision:'c'.repeat(40),publicHost:'office-test.invalid',edgeContainerId:'a'.repeat(64),edgeImage:'sha256:a602dfd4b1eda52b9737d7f6dca22e8df698dc1d3a8760fe1ce8b10846cec68c',edgeSocketVolume:'ai-office-fictional-edge-socket',edgeControlDir:join(root,'nonexistent-control'),pkiDir:join(root,'nonexistent-pki'),tokenFile:join(root,'nonexistent-token'),officialEvidenceFile:join(root,'nonexistent-evidence'),officialEvidenceSha:'b'.repeat(64),uidgid:process.getuid()+':'+process.getgid(),approvedUntilMs:Date.now()+360000,certificateNotAfterMs:Date.now()+480000,releaseApproval:'none',workerDisabledVerifiedAtMs:0};
  const config=join(root,'config.json');mutator(c);writeFileSync(config,JSON.stringify(c),{mode:0o600});
  try{
-  const child=spawnSync(process.execPath,[launcher,mode,config],{encoding:'utf8',timeout:3000,env:{PATH:'/nonexistent',HOME:'/nonexistent'}});
+  const clockArgs=clock===undefined?[]:['--import','data:text/javascript,'+encodeURIComponent('Date.now=()=>'+clock)];
+  const child=spawnSync(process.execPath,[...clockArgs,launcher,mode,config],{encoding:'utf8',timeout:3000,
+   env:{PATH:'/nonexistent',HOME:'/nonexistent',...env}});
   assert.equal(existsSync(join(scope,'native-renewable-run')),false);
   return {status:child.status,out:child.stdout.trim(),err:child.stderr.trim()};
  }finally{rmSync(root,{recursive:true,force:true});}
@@ -49,4 +51,22 @@ test('Duet Test pins accept an inert dry-run and require their exact profile, so
   assert.equal(run(c=>{duet(c);mutate(c);}).status,1);
  }
  assert.equal(run().status,0);
+});
+
+test('bounded Duet profile requires the same configured deadline and refuses an expired live gate',()=>{
+ const cutoff=Date.parse('2027-01-03T04:00:00Z');
+ const env={AI_OFFICE_TEST_WINDOW:'bounded',AI_OFFICE_TEST_CUTOFF_MS:String(cutoff)};
+ const profile=c=>{duet(c);Object.assign(c,{mode:'test',publicHost:'fictional-office.fictional-account.workers.dev',
+  releaseApproval:'explicit-fresh-approved-test',approvedUntilMs:cutoff,certificateNotAfterMs:cutoff+60000,
+  workerDisabledVerifiedAtMs:cutoff-25*60000,
+  officialEvidenceSha:"cd275cda3633796bd5322b736932cba935084e3965dd5c0fe5fd20951d551961",
+  liveProbe:{bearer:c.scopeDir+'/fictional-bearer',ca:c.scopeDir+'/fictional-ca',cert:c.scopeDir+'/fictional-cert',
+   key:c.scopeDir+'/fictional-key',requestId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}});};
+ assert.equal(run(profile,'--dry-run',env,cutoff-25*60000).status,0);
+ assert.equal(run(profile,'--dry-run',{AI_OFFICE_TEST_WINDOW:'bounded'},cutoff-25*60000).status,1);
+ assert.equal(run(c=>{profile(c);c.approvedUntilMs+=1;},'--dry-run',env,cutoff-25*60000).status,1);
+ for(const now of [cutoff,cutoff+1]){
+  assert.equal(run(profile,'--release',env,now).status,1);
+  assert.equal(run(profile,'--check-live',env,now).status,1);
+ }
 });

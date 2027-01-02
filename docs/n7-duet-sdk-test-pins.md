@@ -101,3 +101,38 @@ Healthy and runs the deployment. A refused check or a delay in deploying
 requires a new check. `started.json` is historical evidence only. Keep the
 Worker disabled when any condition fails and follow the existing stop and
 control-plane cleanup procedure. The health command does not deploy the Worker.
+
+## Fixed approved Test cutoff
+
+For a hard-cutoff run, use these two deployment values in **both** the existing
+Test Worker configuration and the local environment of the seat operator and
+outer launcher. Use the same UNIX millisecond integer for the launcher's JSON
+`approvedUntilMs`. For the approved 2027-01-03 12:00 Taipei cutoff (04:00 UTC):
+
+```sh
+export AI_OFFICE_TEST_WINDOW=bounded
+export AI_OFFICE_TEST_CUTOFF_MS=1798948800000
+```
+
+Worker variables are strings. Set them on the reviewed Test Worker only, and
+verify both variables and the matching launcher JSON before enabling it. A
+partial or invalid pair fails closed. A deployment with neither variable uses
+its existing behavior. Use an operator image containing the cutoff check and
+the updated host wrapper, which forwards the two variable names into the
+existing one-off operator container. Do not start the window with previously
+issued grants or use the legacy operator path to renew them.
+
+The existing `seat issue` hours argument is still a maximum. A one-hour issue
+at 11:35 Taipei expires at 12:00, and issuance or rotation begun at or after
+12:00 is refused. If the database transaction crosses cutoff, it rolls back
+when it detects the cutoff before commit and retains the existing pending
+checkpoint fence. A commit already in flight can contain only an already
+expired grant and the operator refuses delivery after cutoff.
+
+The launcher rejects a mismatched cutoff and the live gate refuses after it.
+The Worker returns 503 at cutoff without forwarding new requests, including
+authorization and token routes. A response arriving after cutoff is discarded;
+a mutating request forwarded before cutoff may have an unknown result. This
+Worker decision needs no host watchdog. The supervisor still cleans up when
+it can execute. Follow the existing kill, revoke, Worker disable and
+scope-cleanup steps, and verify cleanup separately.
