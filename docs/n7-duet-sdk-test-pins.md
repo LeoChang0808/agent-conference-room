@@ -64,3 +64,40 @@ running Edge and Core, and isolation before starting the transport. For rollback
 stop the Duet scope and verify cleanup per the outer runbook. Use a fresh approved
 scope with the ordinary config and original Edge pin. Omit `profile`,
 `coreContainerId` and `coreImage` from that config.
+
+## Live supervisor before Worker enable
+
+Use a dedicated owner Terminal for `--release`. Keep that command running
+independently of the orchestration turn. Use another terminal for `--check-live`
+and `--stop`. The watchdog is launched in its own process group and verifies
+the supervisor's PID and start time. The same approved deadline applies even if
+the turn ends. A signal to the supervisor triggers cleanup, and the surviving
+watchdog handles supervisor death. If the entire host or all supervising
+processes stop, the connector still expires without lease renewal. The owner
+must check exact resource cleanup before any later attempt.
+
+Add this owner-only config object to the Duet profile before release. Use
+canonical owner-only paths. Each probe file must be regular, single-link, 0600
+and reside in an owner-only 0700 directory. Use a fresh scope and a short path
+for the private Unix socket.
+
+```json
+"liveProbe": {
+  "bearer": "<Claude Test bearer file>",
+  "ca": "<approved relay server CA file>",
+  "cert": "<approved relay client certificate file>",
+  "key": "<approved relay client private key file>",
+  "requestId": "<current fictional meeting request UUID>"
+}
+```
+
+Run `node "$LAUNCHER" --check-live "$CONFIG"` immediately before Worker
+enable. This requires a response from the live supervisor and checks the
+connector, writer, holder, relay, lease and actual kernel guard. It uses the
+exact holder namespace to call Relay on loopback with mTLS and confirm anonymous
+401 followed by authenticated readback of the selected meeting. It exposes a
+fixed pass or refusal. The owner separately confirms the approved Tunnel is
+Healthy and runs the deployment. A refused check or a delay in deploying
+requires a new check. `started.json` is historical evidence only. Keep the
+Worker disabled when any condition fails and follow the existing stop and
+control-plane cleanup procedure. The health command does not deploy the Worker.
