@@ -27,18 +27,20 @@ async function page({ testSeat, answer }) {
   }
   const get = id => { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id); };
   const locales = [node({ locale: "en" }), node({ locale: "zh-TW" })];
-  let reply = answer, expiry;
+  let reply = answer, expiry, onVisibility;
+  const urls = [];
   runInNewContext(script, {
-    document: { getElementById: get, body: { dataset: testSeat ? { boardSource: "test-seat" } : {} }, documentElement: {},
+    document: { getElementById: get, body: { dataset: testSeat ? { boardSource: "test-seat" } : {} }, documentElement: {}, visibilityState: "visible",
+      addEventListener(type, callback) { if (type === "visibilitychange") onVisibility = callback; },
       querySelector: () => null, querySelectorAll: selector => selector === "[data-locale]" ? locales : [],
       createElement: () => node(), createElementNS: () => node() },
     window: { addEventListener() {} }, AbortSignal, setTimeout: callback => { expiry = callback; return 0; }, clearTimeout() {},
-    fetch: async () => ({ ok: reply !== null, json: async () => reply }),
+    fetch: async url => { urls.push(url); return { ok: reply !== null, json: async () => reply }; },
   });
   await new Promise(resolve => setImmediate(resolve));
   const sources = () => ({ chip: get("meeting-source").dataset.source, board: get("board-source").getAttribute("data-source"),
     seats: AGENTS.map(agent => get("conn-" + agent).getAttribute("data-source")) });
-  return { get, locales, sources, expire: () => expiry(), answer: value => { reply = value; }, refresh: () => get("refresh").click() };
+  return { get, locales, sources, urls, visible: () => onVisibility(), expire: () => expiry(), answer: value => { reply = value; }, refresh: () => get("refresh").click() };
 }
 
 test("synthetic page: a current read is simulated everywhere, never real; expiry makes it unknown", async () => {
@@ -82,4 +84,27 @@ test("page markup starts every source as unknown until a read settles", async ()
   }
   assert.match(html, /<span id="board-source" class="source-pill" data-source="unknown">/);
   assert.doesNotMatch(html, /data-source="real"[^\]]/, "no element starts as real");
+});
+
+test("owner activity shows committed task state without inventing grant, presence or native successes", async () => {
+  const actor = { kind: "agent", seat: "claude" };
+  const result = (state, type) => ({ available: true, checkedAt: "2030-01-01T01:00:00.000Z",
+    board: { ...REAL_BOARD, tasks: [{ ...REAL_BOARD.tasks[0], state }],
+      events: [{ type, actor, taskId: "task-a", attempt: 1, payload: {}, committedAt: "2030-01-01T00:00:00.000Z" }] } });
+  const view = await page({ testSeat: true, answer: result("acknowledged", "task.acknowledged") });
+  const text = () => view.get("seat-records-Claude").children.map(node => node.textContent).join(" ");
+  assert.match(text(), /未.*驗證紀錄|無可驗證紀錄/);
+  assert.match(text(), /已確認 × 1/);
+  assert.match(text(), /確認接單.*2030/);
+  assert.equal(view.get("state-Claude").textContent, "席位授權：未驗證");
+  assert.deepEqual(view.sources().seats, ["unknown", "unknown", "unknown"]);
+  view.answer(result("closed", "task.closed"));
+  view.visible();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(view.urls, ["/test-seat/board", "/test-seat/board"]);
+  assert.match(text(), /結案 × 1/);
+  view.answer(null);
+  await view.refresh();
+  assert.match(text(), /任務紀錄：未取得來源/);
+  assert.doesNotMatch(text(), /結案/);
 });

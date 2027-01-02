@@ -41,6 +41,13 @@ const catalog = {
     "preview.topic": "合成會議：不顯示議題或討論內容", "preview.refreshHint": "重新讀取這個合成預覽的快照",
     "preview.task": "任務與通知", "preview.quota": "合成額度讀數", "preview.accountLink": "帳號與登出",
     "preview.conn.simulated": "Agent 連線：模擬（合成會議，不是真實連線）", "preview.conn.unknown": "Agent 連線：未知（沒有在線資料）",
+    "preview.seat.grantUnknown": "席位授權：未驗證",
+    "preview.seat.mcpUnknown": "最近成功的原生 MCP 操作：無可驗證紀錄",
+    "preview.seat.boardUnknown": "任務紀錄：未取得來源",
+    "preview.seat.board": "看板任務：{states}",
+    "preview.seat.noTasks": "本次看板未列出任務",
+    "preview.seat.lastEvent": "看板最近事件：{event} · {time}",
+    "preview.seat.noEvents": "本次看板未列出此席事件",
     "board.source.real": "資料來源：真實座席紀錄（只讀，非在線證明）", "board.source.simulated": "資料來源：模擬（合成資料）",
     "board.source.unknown": "資料來源：未知（目前沒有有效讀取）",
     "preview.boundary": "真實 Agent 連線與額度未知。動畫只示意合成會議階段。",
@@ -99,6 +106,13 @@ const catalog = {
     "preview.topic": "Synthetic meeting: topic and discussion are not shown", "preview.refreshHint": "Read this synthetic preview's snapshot again",
     "preview.task": "Task and notification", "preview.quota": "Synthetic quota readings", "preview.accountLink": "Account and sign-out",
     "preview.conn.simulated": "Agent connection: simulated (synthetic meeting, not a real connection)", "preview.conn.unknown": "Agent connection: unknown (no presence data)",
+    "preview.seat.grantUnknown": "Seat grant: unverified",
+    "preview.seat.mcpUnknown": "Last successful native MCP operation: no verified record",
+    "preview.seat.boardUnknown": "Task records: source unavailable",
+    "preview.seat.board": "Board tasks: {states}",
+    "preview.seat.noTasks": "No tasks in this board read",
+    "preview.seat.lastEvent": "Latest board event: {event} · {time}",
+    "preview.seat.noEvents": "No seat events in this board read",
     "board.source.real": "Source: real-seat records (read-only, not proof of presence)", "board.source.simulated": "Source: simulated (synthetic data)",
     "board.source.unknown": "Source: unknown (no valid read right now)",
     "preview.boundary": "Real agent connections and quotas are unknown. Animation illustrates the synthetic meeting phase.",
@@ -278,6 +292,34 @@ function payloadText(value, depth = 0) {
   }
   return "  ".repeat(depth) + String(value);
 }
+function renderSeatRecords(agent, seat) {
+  const node = byId("seat-records-" + agent);
+  if (!testSeat || !node) return;
+  node.hidden = false;
+  const board = current?.board;
+  const mcp = el("div", tr("preview.seat.mcpUnknown"));
+  if (board?.available !== true) {
+    node.replaceChildren(mcp, el("div", tr("preview.seat.boardUnknown")));
+    return;
+  }
+  const counts = new Map();
+  for (const task of board.tasks) {
+    if (task?.assignee === seat) counts.set(task.state, (counts.get(task.state) ?? 0) + 1);
+  }
+  const tasks = counts.size
+    ? tr("preview.seat.board", { states: [...counts].map(([state, count]) => `${taskState(state)} × ${count}`).join(" · ") })
+    : tr("preview.seat.noTasks");
+  let latest;
+  for (const event of board.events) {
+    if (event?.actor?.kind !== "agent" || event.actor.seat !== seat || !Number.isFinite(Date.parse(event.committedAt))) continue;
+    if (!latest || Date.parse(event.committedAt) > Date.parse(latest.committedAt)) latest = event;
+  }
+  const activity = latest
+    ? tr("preview.seat.lastEvent", { event: tr("event." + latest.type), time: when(latest.committedAt) })
+    : tr("preview.seat.noEvents");
+  node.replaceChildren(mcp, el("div", tasks), el("div", activity));
+}
+
 function renderBoard() {
   const status = byId("board-status"), grid = byId("board-grid"), list = byId("board-list");
   const detail = byId("board-detail"), timeline = byId("board-timeline"), time = byId("board-time");
@@ -403,7 +445,8 @@ function render() {
     const state = room?.seats?.[seat] ?? "unknown";
     const row = byId("seat-" + agent);
     if (row.dataset) row.dataset.state = state;
-    byId("state-" + agent).textContent = tr(seatLabels[state] ?? "common.unknown");
+    byId("state-" + agent).textContent = tr(testSeat ? "preview.seat.grantUnknown" : seatLabels[state] ?? "common.unknown");
+    renderSeatRecords(agent, seat);
     // No source reports live presence, so a seat is never shown as really connected:
     // simulated only while a synthetic meeting read is current, otherwise unknown.
     const connection = room && !testSeat ? "simulated" : "unknown";
@@ -479,6 +522,9 @@ for (const button of all("[data-locale]")) {
 byId("office-lite").setAttribute("aria-pressed", String(lite));
 byId("office-lite").addEventListener("click", () => setLite(!lite));
 byId("refresh").addEventListener("click", refresh);
+if (testSeat) document.addEventListener?.("visibilitychange", () => {
+  if (document.visibilityState === "visible") void refresh();
+});
 window.addEventListener("pagehide", () => {
   generation++;
   checking = false;
