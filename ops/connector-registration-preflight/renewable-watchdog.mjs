@@ -167,6 +167,26 @@ function safeState(info){
  return {running:st.Running,exitCode:Number.isSafeInteger(st.ExitCode)?st.ExitCode:null,
     oomKilled:st.OOMKilled===true,dead:st.Dead===true,restarting:st.Restarting===true,hasError:typeof st.Error==='string'&&st.Error.length>0};
 }
+// Use the same exact readback rules as the independent watchdog. The
+// supervisor follows every lease transition, including during idle windows.
+export function createNativeLiveCheck(plan,{sessionRaw,firstRaw,adapter=docker,alive=processAlive,clock}){
+ const p=validateRenewableWatchdogPlan(plan);
+ assert.ok(p.volume);
+ assert.equal(sha(sessionRaw),p.sessionSha);
+ const lease=createRenewableLease(JSON.parse(sessionRaw),firstRaw,clock);
+ return {
+  refresh(reserve=5000){
+   assert.ok(alive(p.parentPid,p.parentStart)&&alive(p.producerPid,p.producerStart));
+   verifyScope(p,adapter,{started:true});
+   const raw=adapter.readVolume(p,'lease.json');
+   lease.renew(raw);
+   lease.status(reserve);
+   return JSON.parse(raw);
+  },
+  close:()=>lease.stop(),
+ };
+}
+
 export async function superviseRenewable(plan,{adapter=docker,alive=processAlive,sleep=ms=>new Promise(r=>setTimeout(r,ms)),
   readLease,readSession,clock}={}){
  const p=validateRenewableWatchdogPlan(plan),uid=process.getuid();

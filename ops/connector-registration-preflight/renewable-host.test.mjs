@@ -102,20 +102,20 @@ function watchdogFixture(f){
  listContainers:()=>[...cs.keys()],listNetworks:()=>n?[networkId]:[]};
  return{plan,adapter,removed,ids,cs};
 }
-for(const mode of ['producer-death','lease-expiry','overall-cap','authority-tamper','foreign-relay']){
+for(const mode of ['producer-death','parent-death','lease-expiry','overall-cap','authority-tamper','foreign-relay']){
  test('watchdog exact scoped cleanup: '+mode,async()=>{
   const real=Date.now;let now=real(),mono=0;Date.now=()=>now;const s=now;
   const f=await fixture(s,s+(mode==='overall-cap'?200000:600000));const w=watchdogFixture(f);let steps=0;
   try{
    if(mode==='foreign-relay')w.cs.get(w.plan.relayId).Config.Labels['ai-office.synthetic']='foreign';
    const run=superviseRenewable(w.plan,{adapter:w.adapter,clock:{wall:()=>now,mono:()=>mono},
-     alive:pid=>!(mode==='producer-death'&&steps>0&&pid===w.plan.producerPid),
+     alive:pid=>!(steps>0&&((mode==='producer-death'&&pid===w.plan.producerPid)||(mode==='parent-death'&&pid===w.plan.parentPid))),
      sleep:async()=>{steps++;if(mode==='lease-expiry'){now+=296000;mono+=296000;}else if(mode==='overall-cap'){now+=196000;mono+=196000;}
        else if(mode==='authority-tamper'){const e=JSON.parse(f.first);e.evidence.authority='foreign.invalid';await writeFile(join(f.leaseDir,'lease.json'),JSON.stringify(e));}}});
    if(mode==='foreign-relay'){await assert.rejects(run);assert.deepEqual(w.removed,[w.plan.connectorId]);assert.ok(w.cs.has(w.plan.relayId));}
    else{await run;assert.deepEqual(w.removed,[w.plan.connectorId,w.plan.relayId,w.plan.holderId,w.plan.networkId]);
     const result=JSON.parse(await readFile(w.plan.resultPath,'utf8'));assert.equal(result.cleaned,true);
-    if(mode==='producer-death')assert.equal(result.reason,'producer_death');}
+    if(mode.endsWith('-death'))assert.equal(result.reason,mode.replace('-','_'));}
   }finally{Date.now=real;await rm(f.root,{recursive:true,force:true});}
  });
 }
@@ -150,4 +150,20 @@ test('redacted post-start diagnosis retains exact owned component exit status be
   assert.deepEqual(result.componentStates.connector,{running:false,exitCode:1,oomKilled:false,dead:false,restarting:false,hasError:true});
   assert.doesNotMatch(JSON.stringify(result),/fictional-private-detail/);assert.equal(result.cleaned,true);
  }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('producer renews without workload for over ten virtual minutes and stops at the original cap',async()=>{
+ const original=Date.now;let now=original();Date.now=()=>now;
+ const start=now, f=await fixture(start,start+660000);
+ let observations=0;
+ try{
+  await assert.rejects(runProducer({leaseDir:f.leaseDir,evidenceDir:f.evidenceDir,sessionSha:sha(f.sessionRaw),
+   expectedInventorySha:'f'.repeat(64),inventoryCheck:()=> 'f'.repeat(64),
+   sleep:async ms=>{now+=ms;},
+   observe:()=>{observations++;const raws=syntheticRecords();return{raws,evidence:reviewObservation({raws,dns:dnsBase,authority,observedAt:now})};}}));
+  assert.ok(now-start>=600000&&now<=start+660000);
+  assert.ok(observations>=2);
+  const latest=JSON.parse(await readFile(join(f.leaseDir,'lease.json'),'utf8'));
+  assert.equal(JSON.parse(latest.manifest).dnsApproval.expiresAt,start+660000);
+ }finally{Date.now=original;await rm(f.root,{recursive:true,force:true});}
 });

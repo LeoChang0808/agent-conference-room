@@ -10,8 +10,9 @@ import {join,resolve,dirname} from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {fileURLToPath} from 'node:url';
 import {nativeLeaseVolumePlan} from './lease-volume-launch.mjs';
+import {openNativeLiveGate} from './native-live-gate.mjs';
 import {createRenewableLease} from './renewable-lease.mjs';
-import {validateRenewableWatchdogPlan} from './renewable-watchdog.mjs';
+import {createNativeLiveCheck,validateRenewableWatchdogPlan} from './renewable-watchdog.mjs';
 
 import {DUET_TEST} from './duet-test-profile.mjs';
 const ID=/^[a-f0-9]{64}$/,SHA=/^[a-f0-9]{64}$/,IMAGE=/^sha256:[a-f0-9]{64}$/;
@@ -87,7 +88,7 @@ function defaultAdapter(){
  const docker=args=>run('/Applications/Docker.app/Contents/Resources/bin/docker',args);
  return {docker,inspect:(kind,id)=>JSON.parse(docker([kind,'inspect',id]))[0],lstart:pid=>run('/bin/ps',['-p',String(pid),'-o','lstart=']),
   revision:root=>run('/usr/bin/git',['-C',root,'rev-parse','HEAD']),clean:root=>run('/usr/bin/git',['-C',root,'status','--porcelain'])==='',
-  spawn:(file,args,flag,log)=>{const fd=openSync(log,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{return spawn(process.execPath,[file,...args],{env:{...env,[flag]:'true'},stdio:['ignore',fd,fd]});}finally{closeSync(fd);}}};
+  spawn:(file,args,flag,log,{detached=false}={})=>{const fd=openSync(log,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{return spawn(process.execPath,[file,...args],{env:{...env,[flag]:'true'},detached,stdio:['ignore',fd,fd]});}finally{closeSync(fd);}}};
 }
 function owned(adapter,kind,id,label){const x=adapter.inspect(kind,id);assert.equal(kind==='volume'?x.Name:x.Id,id);assert.equal((kind==='container'?x.Config.Labels:x.Labels)?.[key],label);return x;}
 function scopeAbsent(adapter,ids,network,volume){
@@ -107,7 +108,7 @@ function cleanupExact(adapter,ids,network,volume,label,volumeCreated){
 // CLI; explicit enable is required by the trusted outer launcher, which owns
 // the user's current approval and must keep the public Worker disabled until
 // real authenticated readback. No automatic retry or cloud mutation.
-export async function runNativeScope(input,{enable=false,adapter,stopRequested=()=>false,onStarted=()=>{},wait=sleep}={}){
+export async function runNativeScope(input,{enable=false,adapter,stopRequested=()=>false,onStarted=()=>{},liveGate,wait=sleep}={}){
  const prepared=prepareNativeScope(input);
  if(enable!==true)return {state:'dry_run',writerNetwork:'none',connectorLease:'readonly_volume',deadline:prepared.deadline};
  // Only outer approved caller enters here.
@@ -124,7 +125,7 @@ export async function runNativeScope(input,{enable=false,adapter,stopRequested=(
   for(let i=0;i<100&&!existsSync(path);i++){assert.ok(children.every(alive)&&!stopRequested()&&remaining()>10000);await wait(100);}
   assert.equal(ownerFile(path),text);
  };
- let producer,watchdog,volumeCreated=false,stage='precreate',reason='launch_refused',cleaned=false;
+ let producer,watchdog,volumeCreated=false,stage='precreate',reason='launch_refused',cleaned=false,live,closeGate;
  try{
   assert.ok(!stopRequested()&&remaining()>15000);
   assert.equal(a.docker(['volume','ls','-q','--filter','name=^'+volume+'$']),'');
@@ -140,18 +141,33 @@ export async function runNativeScope(input,{enable=false,adapter,stopRequested=(
   writeExclusive(planPath,JSON.stringify(plan));
   await marker(join(p.watchDir,'writer-ready'),'writer-ready\n',producer);
   stage='watchdog_boot';
-  watchdog=a.spawn(join(p.sourceRoot,'ops/connector-registration-preflight/renewable-watchdog.mjs'),[planPath],'AI_OFFICE_RENEWABLE_WATCHDOG',join(p.runDir,'watchdog.log'));assert.ok(watchdog.pid);
+  watchdog=a.spawn(join(p.sourceRoot,'ops/connector-registration-preflight/renewable-watchdog.mjs'),[planPath],'AI_OFFICE_RENEWABLE_WATCHDOG',join(p.runDir,'watchdog.log'),{detached:Boolean(liveGate)});assert.ok(watchdog.pid);
   await marker(plan.readyPath,'renewable-watchdog-ready\n',producer,watchdog);
   writeExclusive(plan.startedPath,'start\n');await marker(join(p.watchDir,'armed'),'renewable-watchdog-armed\n',producer,watchdog);
   stage='connector_start';assert.ok(remaining()>10000&&!stopRequested());
   a.docker(['start',connectorId]);assert.equal(owned(a,'container',connectorId,p.label).State.Running,true);
+  if(liveGate){
+   live=createNativeLiveCheck(plan,{sessionRaw:p.sessionRaw,firstRaw:p.firstRaw});
+   closeGate=await openNativeLiveGate(liveGate.path,liveGate.configSha,()=>{
+    const check=()=>{assert.ok(alive(producer)&&alive(watchdog)&&!stopRequested()&&remaining()>15000);return live.refresh(15000);};
+    const envelope=check();
+    liveGate.probe(plan,envelope);
+    const after=check();
+    assert.deepEqual(after.pins,envelope.pins);
+    return true;
+   });
+  }
   const evidence={label:p.label,networkId:p.networkId,holderId:p.holderId,relayId:p.relayId,writerId,connectorId,deadline:prepared.deadline};
   writeExclusive(join(p.runDir,'started.json'),JSON.stringify(evidence));onStarted(evidence);
   stage='supervised';
-  while(!stopRequested()&&remaining()>5000&&alive(producer)&&alive(watchdog))await wait(250);
+  while(!stopRequested()&&remaining()>5000&&alive(producer)&&alive(watchdog)){
+   live?.refresh();
+   await wait(live?1000:250);
+  }
   reason=stopRequested()?'owner_stop':remaining()<=5000?'absolute_deadline':'scope_or_producer_stop';
  }catch{reason='launch_refused';}
  finally{
+  closeGate?.();live?.close();
   producer?.kill('SIGTERM');const result=join(p.watchDir,'result');
   if(watchdog){
    for(let i=0;i<100&&!existsSync(result)&&alive(watchdog);i++)await wait(100);

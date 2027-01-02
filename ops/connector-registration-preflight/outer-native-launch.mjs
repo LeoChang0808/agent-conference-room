@@ -39,7 +39,16 @@ async function configRead(p){
  const c=JSON.parse(ownerFile(p));
  const profile=Object.hasOwn(c,'profile')?await import('./duet-test-profile.mjs'):null;
  const sdk=profile?.DUET_TEST;
- assert.deepEqual(Object.keys(c).sort(),(sdk?[...fields,'profile','coreContainerId','coreImage']:[...fields]).sort());
+ const probe=Object.hasOwn(c,'liveProbe');
+ assert.ok(!probe||sdk);
+ assert.deepEqual(Object.keys(c).sort(),(sdk?[...fields,'profile','coreContainerId','coreImage',...(probe?['liveProbe']:[])]:[...fields]).sort());
+ if(probe){
+  const p=c.liveProbe;
+  assert.deepEqual(Object.keys(p).sort(),['bearer','ca','cert','key','requestId']);
+  for(const k of ['bearer','ca','cert','key']){path(p[k]);assert.ok(!p[k].includes(','));}
+  assert.equal(new Set([p.bearer,p.ca,p.cert,p.key,c.tokenFile]).size,5);
+  assert.match(p.requestId,/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+ }
  if(sdk){
   assert.equal(c.profile,sdk.name);assert.equal(c.sourceRevision,sdk.sourceRevision);
   assert.equal(c.coreImage,sdk.core);assert.match(c.coreContainerId,/^[a-f0-9]{64}$/);
@@ -116,13 +125,23 @@ function clean(ids,network,label){
 const aliveChild=p=>p?.exitCode===null&&p?.signalCode===null;
 const STOP='stop';
 async function main(){
- const args=process.argv.slice(2);assert.ok(args.length===2&&['--dry-run','--release','--stop'].includes(args[0]));const [mode,cfg]=args,{c,profile}=await configRead(cfg);SRC=c.sourceRoot;REV=c.sourceRevision;HOST=c.publicHost;
+ const args=process.argv.slice(2);assert.ok(args.length===2&&['--dry-run','--release','--stop','--check-live'].includes(args[0]));const [mode,cfg]=args,{c,profile}=await configRead(cfg);SRC=c.sourceRoot;REV=c.sourceRevision;HOST=c.publicHost;
  const sdk=profile?.DUET_TEST,relayImage=sdk?.relay??RELAY;
  const runDir=join(c.scopeDir,'native-renewable-run');
+ const livePath=join(c.scopeDir,'live.sock');
+ if(mode==='--check-live'){
+  assert.ok(sdk&&c.mode==='test'&&c.liveProbe);
+  const {requireNativeLiveGate}=await import('./native-live-gate.mjs');
+  await requireNativeLiveGate(livePath,digest(c));
+  console.log('native_live_verified');return;
+ }
  if(mode==='--stop'){ownerDir(runDir);writeExclusive(join(runDir,STOP),'stop\n');console.log('stop_requested');return;}
  // Dry run does not read sourceRoot, token, PKI, evidence, Docker or network.
  if(mode==='--dry-run'){console.log('native_outer_config_ok_default_inert');return;}
  assert.equal(c.mode,'test');assert.equal(c.releaseApproval,'explicit-fresh-approved-test');
+ // Run the SDK supervisor in the owner's dedicated terminal, independent of
+ // an agent turn. No installation, background restart or inherited approvals.
+ if(sdk)assert.ok(c.liveProbe&&Buffer.byteLength(livePath)<=100&&process.stdin.isTTY&&process.stdout.isTTY&&!existsSync(livePath));
  const now=Date.now();assert.ok(c.workerDisabledVerifiedAtMs<=now&&now-c.workerDisabledVerifiedAtMs<=120000);
  assert.ok(c.approvedUntilMs>now&&c.approvedUntilMs-now<=7200000);
  const git=command('/usr/bin/git',['-C',SRC,'rev-parse','HEAD']);assert.equal(git,REV);
@@ -134,7 +153,7 @@ async function main(){
  for(const dir of [leaseDir,evidenceDir,watchDir])mkdirSync(dir,{mode:0o700});
  const stopPath=join(runDir,STOP),label='ai-office-renewable-'+randomBytes(6).toString('hex'),ids=[];
  let net=null,stage='initial',reason='launch_failed',cleaned=false,handedOff=false;
- let requestedStop=false;const requestStop=()=>{requestedStop=true;};process.once('SIGTERM',requestStop);process.once('SIGINT',requestStop);
+ let requestedStop=false;const requestStop=()=>{requestedStop=true;};process.once('SIGTERM',requestStop);process.once('SIGINT',requestStop);process.once('SIGHUP',requestStop);
  const remaining=()=>Math.min(deadline-Date.now(),(deadline-start)-(performance.now()-mono));
  const common=['--pull','never','--label',labelKey+'='+label,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--restart','no','--user',user];
  try{
@@ -184,8 +203,31 @@ async function main(){
    :await import(SRC+'/ops/connector-registration-preflight/native-scope-launcher.mjs');
   const images=sdk?DUET_SCOPE_IMAGES:NATIVE_SCOPE_IMAGES;
   assert.deepEqual(images,{holder:HOLDER,connector:CONNECTOR,relay:relayImage,writer:WRITER});
+  let liveGate;
+  if(sdk){
+   const {reviewManifest,verifyKernel}=await import('./guard-validation.mjs');
+   const source=readFileSync(new URL('./native-relay-probe.mjs',import.meta.url),'utf8');
+   liveGate={path:livePath,configSha:digest(c),probe(plan,envelope){
+    // Inspect the live kernel only. The guard install path is never invoked here.
+    const review=reviewManifest(envelope.manifest,envelope.pins);
+    const table=d(['run','--rm','--pull','never','--network','container:'+plan.holderId,'--read-only',
+     '--cap-drop','ALL','--cap-add','NET_ADMIN','--user','0:0','--security-opt','no-new-privileges:true',
+     '--entrypoint','/usr/sbin/nft',GUARD,'-j','list','table','inet','ai_office_ingress'],{timeout:5000});
+    verifyKernel(JSON.parse(table),review,envelope.pins.kernel);
+    const mount=(key,file)=>{
+     const source=c.liveProbe[key],st=lstatSync(source);ownerDir(dirname(source));
+     assert.ok(st.isFile()&&!st.isSymbolicLink()&&st.uid===uid&&(st.mode&0o777)===0o600&&st.nlink===1);
+     return ['--mount','type=bind,src='+source+',dst=/probe/'+file+',readonly'];
+    };
+    const readback=d(['run','--rm','-i',...common,'--log-driver','none','--network','container:'+plan.holderId,
+     ...mount('bearer','bearer'),...mount('ca','ca.pem'),...mount('cert','client.pem'),...mount('key','client.key'),
+     '-e','NATIVE_HOST='+HOST,'-e','NATIVE_REQUEST_ID='+c.liveProbe.requestId,
+     '--entrypoint','node',HOLDER,'--input-type=module'],{input:source,timeout:9500});
+    assert.equal(readback,'native_relay_authenticated');
+   }};
+  }
   const result=await runNativeScope({label,user,networkId:net,holderId:h,relayId:r,inventory:{gateway,ip:holderIp,subnet},images,...(sdk?{profile:sdk.name}:{}),mounts:{resolv,token:c.tokenFile,relay:relayMounts},relayEntrypoint:['node'],relayCmd:['ops/connector-edge/https-relay.mjs'],sessionRaw,firstRaw:first,guardReadback:guarded,inventorySha,approvedUntilMs:deadline,runDir,leaseDir,evidenceDir,watchDir,sourceRoot:SRC,sourceRevision:REV},
-   {enable:true,stopRequested:()=>requestedStop||existsSync(stopPath),onStarted:()=>console.log('native_connector_started; root must verify real Cloudflare Healthy and authenticated readback before enabling Worker')});
+   {enable:true,liveGate,stopRequested:()=>requestedStop||existsSync(stopPath),onStarted:()=>console.log(sdk?'native_connector_started; use --check-live before enabling Worker':'native_connector_started; root must verify real Cloudflare Healthy and authenticated readback before enabling Worker')});
   handedOff=true;cleaned=result.cleaned===true;reason=result.reason;stage=result.stage;
  }catch(e){console.error('native_outer_launch_refused_stage='+stage+' code='+(e.code??e.name??'error'));}
  finally{
@@ -197,7 +239,7 @@ async function main(){
   // revokes the exact control-plane scope immediately; this script never does.
   writeExclusive(join(runDir,'summary.json'),JSON.stringify({reason,stage,cleaned,deadline}));
   console.log(JSON.stringify({event:'native_outer_scope_stopped',reason,cleaned}));
-  if(!cleaned||reason==='launch_failed')process.exitCode=1;
+  if(!cleaned||['launch_failed','launch_refused'].includes(reason))process.exitCode=1;
  }
 }
 try{await main();}catch{console.error('native_outer_launch_config_refused');process.exitCode=1;}
