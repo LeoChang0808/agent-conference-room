@@ -316,3 +316,24 @@ test("CLI local protocol diagnostics accept only fixed gateway -32602 classifica
     {layer:mark,status:200,reason:"tool_unavailable"}, null
   ]) assert.equal(protocolRejectionLine(entry),null);
 });
+
+test("HTTP refusals match complete tuples and never copy extra fields", async () => {
+  const { httpRefusalLine } = await import("./edge.mjs");
+  const { createRelayHandler } = await import("./https-relay.mjs");
+  const entry = { layer: "gateway", status: 429, reason: "session_limit", request: 42, detail: "PRIVATE" };
+  assert.deepEqual(JSON.parse(httpRefusalLine(entry)), { layer: "gateway", status: 429, reason: "session_limit" });
+  for (const change of [{ layer: "edge" }, { status: 400 }, { reason: "session_limit\nPRIVATE" },
+    { reason: "constructor" }, { layer: "edge", reason: "mcp" }, { status: "429" }]) {
+    assert.equal(httpRefusalLine({ ...entry, ...change }), null);
+  }
+  const lines = [];
+  const relay = createRelayHandler({ publicHost: "fixture.invalid", killSwitch: () => false,
+    forward: async () => ({ status: 429, body: Buffer.from("PRIVATE") }),
+    log: entry => lines.push(JSON.parse(httpRefusalLine({ layer: "relay", ...entry }))) });
+  const req = { method: "POST", path: "/mcp", rawHeaders: ["Host", "fixture.invalid", "Content-Length", "7"],
+    body: Buffer.from("PRIVATE") };
+  assert.equal((await relay.handle({ ...req, rawHeaders: [...req.rawHeaders, "Host", "PRIVATE"] })).status, 400);
+  assert.equal((await relay.handle(req)).status, 429);
+  assert.deepEqual(lines, [{ layer: "relay", status: 400, reason: "duplicate" },
+    { layer: "relay", status: 429, reason: "upstream" }]);
+});

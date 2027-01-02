@@ -35,7 +35,7 @@ import { createServer } from "node:https";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EDGE_PATHS } from "../../cloudflare-room/src/office-connector-edge.mjs";
-import { controlKillSwitch } from "./edge.mjs";
+import { controlKillSwitch, httpRefusalLine } from "./edge.mjs";
 
 export const RELAY_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxResponseBytes: 262144, maxHeaderCount: 32, maxHeaderBytes: 8192,
   bodyTimeoutMs: 5000, callTimeoutMs: 10000, maxInFlight: 16, maxConnections: 32, handshakeTimeoutMs: 5000, keepAliveTimeoutMs: 5000 });
@@ -433,6 +433,10 @@ export async function startRelay(config, { log = () => {}, uid = process.getuid?
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const config = loadRelayConfig(process.env);
   if (!config) process.exit(0);
-  const relay = await startRelay(config, { log: entry => process.stdout.write(JSON.stringify(entry) + "\n") });
+  const relay = await startRelay(config, { log: entry => {
+    const line = entry.status === 400 || entry.status === 429
+      ? httpRefusalLine({ layer: "relay", ...entry }) : JSON.stringify(entry) + "\n";
+    if (line) process.stdout.write(line);
+  } });
   for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => relay.close().then(() => process.exit(0)));
 }

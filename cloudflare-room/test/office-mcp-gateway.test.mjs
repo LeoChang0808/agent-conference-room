@@ -383,6 +383,7 @@ test("per-credential and failed-authentication rates are bounded", async () => {
   for (let i = 2; i < LIMITS.requestsPerMinute; i++) assert.equal((await a.call(rpc(i, "ping"))).status, 200, String(i));
   const limited = await a.call(rpc(99, "ping"));
   assert.equal(limited.status, 429);
+  assert.equal(w.logs.at(-1).reason, "rate");
   // Another credential is not affected, and a new minute starts over.
   const d = await open(w.gateway, BEARERS.dot);
   assert.equal((await d.call(rpc(2, "ping"))).status, 200);
@@ -396,6 +397,7 @@ test("per-credential and failed-authentication rates are bounded", async () => {
   const before = w.fake.calls.length;
   assert.equal((await w.gateway.handle(request(rpc(1, "ping"), { bearer: stranger(99) }))).status, 429);
   assert.equal((await w.gateway.handle(request(rpc(1, "initialize", initParams()), { bearer: BEARERS.grok }))).status, 429);
+  assert.equal(w.logs.at(-1).reason, "auth_rate");
   assert.equal(w.fake.calls.length, before);
   // A credential with a live session keeps working.
   assert.equal((await a.call(rpc(101, "ping"))).status, 200);
@@ -480,7 +482,9 @@ const rawHeaders = (body, extra = []) => [["Host", HOST], ["Authorization", "Bea
 
 test("the Node listener bounds the body, header count and duplicates, and never listens", async () => {
   const w = world();
-  const listener = createGatewayNodeListener(w.gateway, { maxBodyBytes: LIMITS.maxBodyBytes, bodyTimeoutMs: 50, maxHeaderCount: 16 });
+  const refusals = [];
+  const listener = createGatewayNodeListener(w.gateway, { maxBodyBytes: LIMITS.maxBodyBytes, bodyTimeoutMs: 50,
+    maxHeaderCount: 16, log: entry => refusals.push(entry) });
   const run = async options => {
     const res = fakeRes();
     await listener(fakeReq(options), res);
@@ -507,6 +511,7 @@ test("the Node listener bounds the body, header count and duplicates, and never 
     [{ url: "/mcp?debug=1", headers: rawHeaders(body), chunks: [body] }, 404],
   ];
   for (const [options, status] of cases) assert.equal((await run(options)).status, status, JSON.stringify(options.headers.at(-1)));
+  assert.deepEqual(refusals, ["body", "body", "body", "headers", "headers", "headers"].map(reason => ({ status: 400, reason })));
   for (const change of [{ maxBodyBytes: 0 }, { maxBodyBytes: GATEWAY_LIMIT_BOUNDS.maxBodyBytes + 1 }, { bodyTimeoutMs: 0 },
     { maxHeaderCount: 65 }]) {
     assert.throws(() => createGatewayNodeListener(w.gateway, { maxBodyBytes: 10, bodyTimeoutMs: 10, maxHeaderCount: 10, ...change }),

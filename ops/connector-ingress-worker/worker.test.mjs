@@ -192,13 +192,14 @@ test("lost answers: a throw, a timeout or an over-long body is a fixed 502; outc
 });
 
 test("end to end offline: the real connector edge and gateway behind the fake binding", async () => {
+  const logs = [];
   const NOW = Date.parse("2030-01-01T00:00:00Z");
   const gate = { inspect: async bearer => {
     if (bearer !== BEARER) throw Object.assign(new Error("denied"), { code: "E_UNAUTHENTICATED", status: 401 });
     return { seat: "grok", scopes: ["office.task:read", "office.task:write", "office.inbox:read", "office.inbox:ack"], expiresAt: NOW + 3600000 };
   } };
   for (const op of ["write", "readTask", "readEvent", "readInbox", "ackInbox"]) gate[op] = async () => ({ ok: true });
-  const gateway = createOfficeMcpGateway({ enabled: true, killSwitch: () => false, gate, allowedHost: HOST, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/,
+  const gateway = createOfficeMcpGateway({ enabled: true, log: entry => logs.push(entry), killSwitch: () => false, gate, allowedHost: HOST, bearerPattern: /^aot_[A-Za-z0-9_-]{43}$/,
     limits: { maxBodyBytes: 4096, requestsPerMinute: 30, failedAuthPerMinute: 5, maxSessions: 4, maxSessionsPerCredential: 2,
       maxPendingPerCredential: 3, sessionIdleMs: 600000, sessionMaxMs: 3600000, callTimeoutMs: 1000 },
     now: () => NOW, sleep: () => new Promise(() => {}) });
@@ -227,6 +228,22 @@ test("end to end offline: the real connector edge and gateway behind the fake bi
   assert.equal(init.status, 200);
   assert.ok(init.headers.get("mcp-session-id"), "the session header comes back");
   assert.equal((await json(init)).result.serverInfo.name, "ai-office-test-task-gateway");
+  const send = (message, headers = {}) => worker.fetch(post("/mcp", message, {
+    accept: "application/json, text/event-stream", authorization: `Bearer ${BEARER}`, ...headers
+  }), env(binding));
+  const call = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "office_meeting_read", arguments: {} } });
+  const session = { "mcp-session-id": init.headers.get("mcp-session-id") };
+  assert.equal((await send(INIT)).status, 200);
+  for (const [headers, reason] of [[{}, "session_missing"], [session, "protocol_version"],
+    [{ ...session, "mcp-protocol-version": "invalid" }, "protocol_version"]]) {
+    assert.equal((await send(call, headers)).status, 400);
+    assert.equal(logs.at(-1).reason, reason);
+  }
+  assert.equal((await send(INIT)).status, 429);
+  assert.equal(logs.at(-1).reason, "session_limit");
+  assert.equal((await send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    { ...session, "mcp-protocol-version": GATEWAY_PROTOCOL_VERSIONS.at(-1) })).status, 202);
   const spoofed = await handleIngress(new Request(ORIGIN + "/mcp", { method: "DELETE", headers: { host: "evil.example.invalid" } }), env(binding));
   assert.equal(spoofed.status, 421);
 });
@@ -236,7 +253,7 @@ test("the module imports nothing and has no deployment configuration beside it",
   const here = new URL(".", import.meta.url);
   const source = await readFile(new URL("worker.mjs", here), "utf8");
   assert.equal(/^\s*import\s/m.test(source), false);
-  assert.equal(/console\./.test(source), false, "no logging");
+  assert.deepEqual(source.match(/console\..*/g), ['console.log({ layer: "worker", status: answer.status, reason }); } catch {}']);
   assert.deepEqual((await readdir(here)).sort(), ["worker.mjs", "worker.test.mjs"]);
 });
 
@@ -496,4 +513,20 @@ test("route-specific CSRF evidence survives as sent; joined duplicates fail befo
     assert.equal((await handleIngress(new Request(ORIGIN+"/authorize",{method:"POST",headers:values,body:"{}"}),env(edge))).status,400);
   }
   assert.equal(edge.calls.length,before);
+});
+
+test("Worker diagnostics are opt-in and distinguish admission from upstream without request data", async t => {
+  const lines = [];
+  t.mock.method(console, "log", (...args) => lines.push(args));
+  const marker = "PRIVATE-FIXTURE";
+  const edge = fakeEdge(() => new Response(marker, { status: 429 }));
+  const enabled = env(edge, { INGRESS_HTTP_DIAGNOSTICS: "true" });
+  const duplicate = () => post("/mcp", marker, { authorization: marker + ",other" });
+  assert.equal((await worker.fetch(duplicate(), env(edge))).status, 400);
+  assert.equal((await worker.fetch(duplicate(), enabled)).status, 400);
+  assert.equal((await worker.fetch(post("/mcp", marker, { "content-length": "1" }), enabled)).status, 400);
+  assert.equal((await worker.fetch(post("/mcp", marker), enabled)).status, 429);
+  assert.equal(edge.calls.length, 1);
+  assert.deepEqual(lines, [[{ layer: "worker", status: 400, reason: "duplicate" }],
+    [{ layer: "worker", status: 400, reason: "length" }], [{ layer: "worker", status: 429, reason: "upstream" }]]);
 });

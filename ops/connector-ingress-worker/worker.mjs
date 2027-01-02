@@ -24,7 +24,7 @@
 // slashes before this code sees request.url, so the raw-path checks below only act where a runtime leaves the raw path
 // visible; they do not prove exact raw rejection. Whether Cloudflare normalizes before the Worker, and how, must be
 // confirmed live; the edge checks the exact path again behind the tunnel.
-// It holds no secret, reads no Authorization value (only passes it on), stores nothing, caches nothing and logs nothing.
+// It holds no secret, reads no Authorization value (only passes it on), stores nothing, caches nothing and logs nothing by default.
 // Identity, grants, seats and OAuth stay with the edge and core.
 
 export const INGRESS_LIMITS = Object.freeze({ maxBodyBytes: 16384, maxResponseBytes: 262144, deadlineMs: 15000,
@@ -149,24 +149,25 @@ async function readBounded(stream, limit, state) {
 
 /** The checks before anything leaves: [error response] or [null, path, search, headers, body]. */
 async function admit(request, settings, state) {
+  const bad = reason => [fixed(400, "bad_request"), reason];
   let url;
   if (typeof request?.url !== "string" || request.url.length > INGRESS_LIMITS.maxUrlLength || request.url.includes("#")) {
-    return [fixed(400, "bad_request")];
+    return bad("url_shape");
   }
-  try { url = new URL(request.url); } catch { return [fixed(400, "bad_request")]; }
-  if (url.protocol !== "https:") return [fixed(400, "https_required")];
-  if (HOP.some(name => request.headers.has(name))) return [fixed(400, "bad_request")];
+  try { url = new URL(request.url); } catch { return bad("url_parse"); }
+  if (url.protocol !== "https:") return [fixed(400, "https_required"), "https_required"];
+  if (HOP.some(name => request.headers.has(name))) return bad("hop");
   const connection = request.headers.get("connection");
   if (connection !== null && !connection.split(",").map(token => token.trim().toLowerCase()).every(token => CONNECTION.includes(token))) {
-    return [fixed(400, "bad_request")];
+    return bad("connection");
   }
   for (const name of SINGLE) {
     const value = request.headers.get(name);
-    if (value !== null && value.includes(",")) return [fixed(400, "bad_request")];
+    if (value !== null && value.includes(",")) return bad("duplicate");
   }
   const hostHeader = request.headers.get("host");
   if (url.host !== settings.host || (hostHeader !== null && hostHeader !== settings.host)) return [fixed(421, "misdirected")];
-  if (url.username || url.password) return [fixed(400, "bad_request")];
+  if (url.username || url.password) return bad("userinfo");
   const path = url.pathname;
   // The path exactly as sent, where the runtime leaves it visible: no dot segments, empty segments, encoding, trailing
   // slash or other characters, and the same as the parsed one.
@@ -193,7 +194,7 @@ async function admit(request, settings, state) {
     const value = request.headers.get(name);
     if (value === null) continue;
     if (value.length > INGRESS_LIMITS.maxHeaderValueLength) {
-      return [fixed(400, "bad_request")];
+      return bad("header_length");
     }
     headers.set(name, value);
   }
@@ -205,11 +206,11 @@ async function admit(request, settings, state) {
     if (length > INGRESS_LIMITS.maxBodyBytes) return [fixed(413, "body_too_large")];
     body = await readBounded(request.body, INGRESS_LIMITS.maxBodyBytes, state);
     if (body === null) return [fixed(413, "body_too_large")];
-    if (body.byteLength !== length) return [fixed(400, "bad_request")];
+    if (body.byteLength !== length) return bad("length");
   } else {
-    if (declared !== null && declared !== "0") return [fixed(400, "bad_request")];
+    if (declared !== null && declared !== "0") return bad("unexpected_length");
     const rest = await readBounded(request.body, 0, state);
-    if (rest === null) return [fixed(400, "bad_request")];
+    if (rest === null) return bad("unexpected_body");
     body = undefined;
     headers.delete("content-length");
   }
@@ -294,11 +295,16 @@ async function run(request, settings, state) {
     admitted = await admit(request, settings, state);
   } catch (error) {
     if (error instanceof Expired) throw error;
+    state.reason = "admission_error";
     return fixed(400, "bad_request");
   }
   live(state);
-  const [refusal, path, search, headers, body] = admitted;
-  if (refusal) return refusal;
+  const [refusal, reason] = admitted;
+  if (refusal) {
+    if (refusal.status === 400) state.reason = reason;
+    return refusal;
+  }
+  const [, path, search, headers, body] = admitted;
   state.mutating = mayChangeState(request.method, path);
   return relay(settings, request.method, path, search, headers, body, state);
 }
@@ -321,7 +327,17 @@ export async function handleIngress(request, env, options = {}) {
   } finally {
     clearTimeout(timer);
   }
-  if (answer instanceof Response) return answer;
+  if (answer instanceof Response) {
+    if (env.INGRESS_HTTP_DIAGNOSTICS === "true" && (answer.status === 400 || answer.status === 429)) {
+      const reason = state.sent ? "upstream" : state.reason;
+      if (reason === "upstream" || (answer.status === 400 && ["url_shape", "url_parse", "https_required",
+        "hop", "connection", "duplicate", "userinfo", "header_length", "length", "unexpected_length",
+        "unexpected_body", "admission_error"].includes(reason))) {
+        try { console.log({ layer: "worker", status: answer.status, reason }); } catch {}
+      }
+    }
+    return answer;
+  }
   // Irrevocable, and set before abort and cancel: anything they make settle sees it and stops (no late subrequest).
   state.expired = true;
   try { state.controller.abort(); } catch {}

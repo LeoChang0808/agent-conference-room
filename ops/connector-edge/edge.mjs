@@ -396,7 +396,9 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
       pairings: createFilePairingStore(config.dot.pairingPath), inspect: seatGate.inspect, limits: EDGE_OAUTH_LIMITS,
       room: { ...config.dot.room } } : undefined });
   const listen=async (edge, socketPath)=>{
-    const server=createServer({requestTimeout:15000,headersTimeout:5000,maxHeaderSize:8192},createGatewayNodeListener(edge,EDGE_LISTENER_LIMITS));
+    const server=createServer({requestTimeout:15000,headersTimeout:5000,maxHeaderSize:8192},createGatewayNodeListener(edge, {
+      ...EDGE_LISTENER_LIMITS, log: entry => log({ layer: "listener", ...entry })
+    }));
     const previous=process.umask(0o177);
     try{
       await new Promise((done,fail)=>server.once("error",fail).listen({path:socketPath,exclusive:true},done));
@@ -421,6 +423,24 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
 
 }
 
+// Match complete tuples. In particular, edge/mcp is a pass-through, not a second refusal.
+const HTTP_REFUSALS = [
+  ["listener", 400, ["headers", "body"]],
+  ["edge", 400, ["shape", "headers", "not_https", "client", "params", "form", "request_unknown",
+    "pairing_refused", "origin", "grant_type", "grant", "seat_refused"]],
+  ["edge", 429, ["rate", "pending_full"]],
+  ["gateway", 400, ["headers", "header_not_allowed", "body", "parse", "rpc_shape", "session_format",
+    "protocol_version", "session_missing", "initialize_state", "notification"]],
+  ["gateway", 429, ["auth_rate", "pending", "rate", "session_limit"]],
+  ["relay", 400, ["shape", "duplicate", "chunked", "upgrade", "connection", "body", "length", "ok"]],
+  ["relay", 429, ["ok"]],
+];
+
+export function httpRefusalLine({ layer, status, reason } = {}) {
+  if (!HTTP_REFUSALS.some(([l, s, reasons]) => layer === l && status === s && reasons.includes(reason))) return null;
+  return JSON.stringify({ layer, status, reason: reason === "ok" ? "upstream" : reason }) + "\n";
+}
+
 /** Local-only finite diagnostic, no untrusted text or request/seat identifier. */
 export function protocolRejectionLine(entry) {
   if (entry?.layer !== "gateway" || entry.status !== 200 || !GATEWAY_PROTOCOL_REJECTIONS.includes(entry.reason)) return null;
@@ -434,9 +454,10 @@ export async function main(env = process.env, { out = text => process.stdout.wri
     return null;
   }
   const running = await startConnectorEdge(config, { log: entry => {
-    const protocol = protocolRejectionLine(entry);
-    if (protocol !== null) out(protocol);
-    else if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`);
+    const line = httpRefusalLine(entry) ?? protocolRejectionLine(entry);
+    if (line !== null) {
+      try { out(line); } catch { /* Diagnostic output must not change the response. */ }
+    } else if (entry.status >= 500) out(`connector_edge_${entry.layer}_${entry.status}_${entry.reason}\n`);
   } });
   out(`connector_edge_listening oauth=${config.oauth ? "on" : "off"} dot=${config.dot ? "on" : "off"}${config.direct ? " direct=on" : ""}\n`);
   const stop = () => running.close().then(() => { out("connector_edge_stopped\n"); process.exit(0); });

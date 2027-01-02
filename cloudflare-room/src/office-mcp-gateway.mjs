@@ -547,7 +547,7 @@ function initializeRejection(params) {
  * bodyTimeoutMs, refuses chunked or duplicate-critical-header requests, and never
  * listens itself: whoever creates the server decides where it binds.
  */
-export function createGatewayNodeListener(gateway, { maxBodyBytes, bodyTimeoutMs, maxHeaderCount } = {}) {
+export function createGatewayNodeListener(gateway, { maxBodyBytes, bodyTimeoutMs, maxHeaderCount, log = () => {} } = {}) {
   if (typeof gateway?.handle !== "function" || !count(maxBodyBytes, 1) || maxBodyBytes > GATEWAY_LIMIT_BOUNDS.maxBodyBytes ||
     !count(bodyTimeoutMs, 1) || bodyTimeoutMs > 60000 || !count(maxHeaderCount, 1) || maxHeaderCount > 64) {
     throw new TypeError("A gateway and explicit body, time and header limits are required");
@@ -567,6 +567,7 @@ export function createGatewayNodeListener(gateway, { maxBodyBytes, bodyTimeoutMs
     if (names.length > maxHeaderCount || names.filter(name => single.has(name)).length !==
       new Set(names.filter(name => single.has(name))).size) {
       req.resume?.();
+      try { log({ status: 400, reason: "headers" }); } catch {}
       return send(res, refused(400));
     }
     const headers = {};
@@ -590,6 +591,7 @@ export function createGatewayNodeListener(gateway, { maxBodyBytes, bodyTimeoutMs
         body = await readBody(req, Number(declared), bodyTimeoutMs);
       } catch (error) {
         req.destroy?.();
+        if (error.code !== "E_BODY_TIMEOUT") { try { log({ status: 400, reason: "body" }); } catch {} }
         return send(res, refused(error.code === "E_BODY_TIMEOUT" ? 408 : 400));
       }
     } else {
