@@ -7,7 +7,7 @@
 
 const HOUR = 60 * 60 * 1000;
 const SEATS = ["dot", "claude", "grok"];
-const USAGE = "usage: init | issue <dot|claude|grok> <hours 1-24> | revoke <dot|claude|grok> | reconcile | reset-all";
+const USAGE = "usage: init | status | issue <dot|claude|grok> <hours 1-24> | revoke <dot|claude|grok> | reconcile | reset-all";
 
 /** Returns the exit code: 0 done, 1 refused or failed, 2 usage. */
 export async function runSeatOperatorCommand(args, { operator, stdout, stderr }) {
@@ -16,6 +16,7 @@ export async function runSeatOperatorCommand(args, { operator, stdout, stderr })
   const usage = () => { stderr.write(USAGE + "\n"); return 2; };
   try {
     if (command === "init" && args.length === 1) out(JSON.stringify(await operator.init()));
+    else if (command === "status" && args.length === 1) out(JSON.stringify(await operator.status()));
     else if (command === "issue" && SEATS.includes(seat) && /^(?:[1-9]|1[0-9]|2[0-4])$/.test(hours ?? "") && !extra.length) {
       const { bearer, expiresAt } = await operator.issue({ seat, ttlMs: Number(hours) * HOUR });
       out(`seat ${seat} expires ${new Date(expiresAt).toISOString()}`);

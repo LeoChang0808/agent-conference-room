@@ -200,6 +200,34 @@ export function createSeatOperator({ openStore, environment, officeId, roomId, n
   }
 
   return Object.freeze({
+    /** Operator-only authority read. No credentials or record identifiers leave this room transaction. */
+    status: () => serialized(async () => {
+      const expected = await steady();
+      const snapshot = await store.transaction(async tx => {
+        if (await room.generation(tx) !== expected) quarantined();
+        const seats = [];
+        for (const seat of AGENTS) {
+          const active = await room.active(tx, seat);
+          if (!active) { seats.push({ seat, grantState: "not_issued", expiresAt: null }); continue; }
+          const credential = await room.credential(tx, active.digest);
+          if (credential?.seat !== seat || credential.epoch !== active.epoch) quarantined();
+          const grant = await tx.get("grant:" + credential.grantRef);
+          if (!exact(grant, ["kind", "seat", "expiresAt", "revoked"]) || grant.kind !== "agent" ||
+            grant.seat !== seat || !integer(grant.expiresAt, 1) || typeof grant.revoked !== "boolean") quarantined();
+          seats.push({ seat, revoked: credential.revoked || grant.revoked, issuedAt: credential.issuedAt,
+            expiresAt: Math.min(credential.expiresAt, grant.expiresAt) });
+        }
+        return seats;
+      });
+      if (await steady() !== expected) quarantined();
+      const checkedAt = now();
+      if (!integer(checkedAt, 1)) quarantined();
+      return Object.freeze({ checkedAt, seats: Object.freeze(snapshot.map(entry => {
+        if (entry.issuedAt > checkedAt) quarantined();
+        const grantState = entry.grantState ?? (entry.revoked ? "revoked" : checkedAt >= entry.expiresAt ? "expired" : "valid");
+        return Object.freeze({ seat: entry.seat, grantState, expiresAt: entry.expiresAt });
+      })) });
+    }),
     /** First use of a room: no checkpoint file and no generation yet. */
     init: () => serialized(async () => {
       if (await checkpoint.exists() || (await generationNow()) !== undefined) fail("E_ALREADY_INITIALIZED", 409);

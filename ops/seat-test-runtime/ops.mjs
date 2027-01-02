@@ -6,7 +6,7 @@
 //
 //   node ops/seat-test-runtime/ops.mjs [--project <name>] <command>
 //     build | init --office office-test-<n> --room room-test-<n> | start | stop | restart | status
-//     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | reconcile | reset-all
+//     kill on|off|status | seat issue <seat> <hours> --out <new file> | seat revoke <seat> | seat status | reconcile | reset-all
 //     roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles
 //     account requests migrate | account triage migrate | account meeting migrate | account meeting-status migrate
 //     account start | account stop | account preview start | account preview stop
@@ -86,6 +86,7 @@ export function composeArgs(argv, { composeFile = join(here, "compose.json"), ra
       return rest.length === 4 && rest[0] === "--office" && rest[2] === "--room" ? operator(["init", ...rest]) : null;
     case "kill": return rest.length === 1 && ["on", "off", "status"].includes(rest[0]) ? operator(["kill", rest[0]]) : null;
     case "seat":
+      if (rest[0] === "status" && rest.length === 1) return operator(["seat", "status"]);
       if (rest[0] === "issue" && rest.length === 5 && ["dot", "claude", "grok"].includes(rest[1]) &&
         /^(?:[1-9]|1[0-9]|2[0-4])$/.test(rest[2]) && rest[3] === "--out" && isAbsolute(rest[4])) {
         return Object.assign(operator(["seat", ...rest.slice(0, 3)]), { out: rest[4] });
@@ -335,7 +336,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const steps = composeArgs(process.argv.slice(2));
   if (!steps) {
     process.stderr.write("usage: ops.mjs [--project <name>] build | init --office office-test-<n> --room room-test-<n> | start | stop | " +
-      "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | " +
+      "restart | status | kill on|off|status | seat issue <dot|claude|grok> <hours 1-24> --out <new file> | seat revoke <seat> | seat status | " +
       "reconcile | reset-all | roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
       "account requests migrate | account triage migrate | " +
       "account start | account stop | account preview start | account preview stop | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | " +

@@ -6,7 +6,7 @@
 //       the database cluster, the room and its external checkpoint. No seat is
 //       issued. Refused if anything from an earlier init is present.
 //   kill on | off | status
-//   seat issue <dot|claude|grok> <hours 1-24> | seat revoke <seat> | reconcile | reset-all
+//   seat issue <dot|claude|grok> <hours 1-24> | seat revoke <seat> | seat status | reconcile | reset-all
 //       The seat operator of the real-seat Test authority, with the running
 //       database. issue prints the bearer once; nothing stores it.
 //   roles migrate
@@ -70,7 +70,7 @@ async function rolePassword(path) {
 }
 
 const USAGE = "usage: init --office office-test-<name> --room room-test-<name> | kill on|off|status | " +
-  "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | reconcile | reset-all | " +
+  "seat issue <dot|claude|grok> <hours 1-24> | seat revoke <dot|claude|grok> | seat status | reconcile | reset-all | " +
   "roles migrate | account migrate | account bind --account-office <id> --account-room <id> | account roles | " +
   "account requests migrate | account triage migrate | account meeting migrate | account meeting-status migrate | owner migrate | owner bootstrap --account-office <id> --account-room <id> --title <text> | owner claim issue <hours 1-8> | " +
   "owner session revoke | events enable --tenant tenant-<name> --callback-host <name>.office-synthetic.net [--callback-host ...]";
@@ -255,9 +255,9 @@ export async function runOperator(args, { paths, bin = "/usr/lib/postgresql/17/b
       }
     }
     const seatArgs = command === "seat" ? rest : [command, ...rest];
-    const valid = (seatArgs[0] === "issue" && seatArgs.length === 3) || (seatArgs[0] === "revoke" && seatArgs.length === 2) ||
+    const valid = (seatArgs[0] === "status" && seatArgs.length === 1 && command === "seat") || (seatArgs[0] === "issue" && seatArgs.length === 3) || (seatArgs[0] === "revoke" && seatArgs.length === 2) ||
       (["reconcile", "reset-all"].includes(seatArgs[0]) && seatArgs.length === 1 && command !== "seat");
-    if (!valid || (command === "seat" && !["issue", "revoke"].includes(seatArgs[0]))) return usage();
+    if (!valid || (command === "seat" && !["issue", "revoke", "status"].includes(seatArgs[0]))) return usage();
     const room = await readConfig(paths.config);
     Pool ??= (await import("pg")).default.Pool;
     const pool = new Pool({ ...db, user: DB_USER, password: readOwnerFile(paths.dbSecret), database: DATABASE, max: 2 });
