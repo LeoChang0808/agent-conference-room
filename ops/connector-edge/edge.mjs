@@ -338,8 +338,9 @@ function restrictSeat(gate, allowed) {
  * injected (tests); otherwise the signed core client is built from the config.
  * Returns { server, socketPath, close() }.
  */
-export async function startConnectorEdge(config, { gate, events: injectedEvents, now = Date.now, log = () => {}, probe = probeSocket } = {}) {
+export async function startConnectorEdge(config, { gate, events: injectedEvents, duetTransport, now = Date.now, log = () => {}, probe = probeSocket } = {}) {
   if (config?.enabled !== true) throw usage("disabled");
+  if (duetTransport && (!config.oauth || !config.direct || !config.meeting)) throw usage("duet_transport");
   await prepareSocket(config.socketPath, probe);
   if (config.direct) {
     const directDir=dirname(config.direct.socketPath);
@@ -385,7 +386,7 @@ export async function startConnectorEdge(config, { gate, events: injectedEvents,
   const gatewayFor=(gate, local=false) => createOfficeMcpGateway({ enabled: true, killSwitch, gate, allowedHost: config.publicHost,
     bearerPattern: BEARER_PATTERN, limits: EDGE_GATEWAY_LIMITS, now, sleep, log: entry => log({ layer: "gateway", ...entry }),
     ...(events && (!config.direct || local) ? { events } : {}), triageTools: config.triage === true, meetingTools: config.meeting === true,
-    meetingDispatchTool: config.meetingDispatch === true });
+    duetTransport: local ? undefined : duetTransport, meetingDispatchTool: config.meetingDispatch === true });
   const gateway=gatewayFor(config.direct?restrictSeat(completeGate,["claude","grok"]):completeGate);
   const edge = createConnectorEdge({ enabled: true, killSwitch, publicHost: config.publicHost, gateway, now, sleep,
     log: entry => log({ layer: "edge", ...entry }),
@@ -447,13 +448,13 @@ export function protocolRejectionLine(entry) {
   return `connector_edge_protocol_rejection_${entry.reason}\n`;
 }
 
-export async function main(env = process.env, { out = text => process.stdout.write(text) } = {}) {
+export async function main(env = process.env, { duetTransport, out = text => process.stdout.write(text) } = {}) {
   const config = loadEdgeConfig(env);
   if (!config.enabled) {
     out("connector_edge_disabled\n");
     return null;
   }
-  const running = await startConnectorEdge(config, { log: entry => {
+  const running = await startConnectorEdge(config, { duetTransport, log: entry => {
     const line = httpRefusalLine(entry) ?? protocolRejectionLine(entry);
     if (line !== null) {
       try { out(line); } catch { /* Diagnostic output must not change the response. */ }

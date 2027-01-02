@@ -156,7 +156,8 @@ const stopped = code => Object.assign(new Error(code), { code });
  */
 export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allowedHost, bearerPattern, limits, now, sleep,
   log = () => {}, random = size => randomBytes(size), events, triageTools = false, meetingTools = false,
-  meetingDispatchTool = false } = {}) {
+  meetingDispatchTool = false, duetTransport } = {}) {
+  if (duetTransport !== undefined && typeof duetTransport !== "function") throw new TypeError("Invalid Duet transport");
   if (typeof killSwitch !== "function" || typeof now !== "function" || typeof sleep !== "function" ||
     typeof log !== "function" || typeof random !== "function") {
     throw new TypeError("A kill switch, clock, sleep, log and randomness are required");
@@ -324,6 +325,38 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       return [reply(204), "session_closed"];
     }
     const message = parse(request);
+    // Only the authenticated Claude seat in the opt-in Test entry point. No seat, token,
+    // headers or Core client crosses into the SDK. All admission budgets remain above dispatch.
+    if (duetTransport && seen.seat === "claude") {
+      if (request.headers["mcp-session-id"] !== undefined) refuse(400, "session_format");
+      const version = request.headers["mcp-protocol-version"];
+      if ((message.method !== "initialize" || version !== undefined) && !GATEWAY_PROTOCOL_VERSIONS.includes(version)) {
+        refuse(400, "protocol_version");
+      }
+      if (message.method === "initialize") {
+        if (!Object.hasOwn(message, "id")) refuse(400, "initialize_state");
+        const rejected = initializeRejection(message.params);
+        if (rejected) return [rpcError(message, -32602, "Invalid params"), rejected];
+        if (!GATEWAY_PROTOCOL_VERSIONS.includes(message.params.protocolVersion) ||
+            (version && message.params.protocolVersion !== version)) refuse(400, "protocol_version");
+      }
+      if (message.method === "notifications/initialized") {
+        if (Object.hasOwn(message, "id") || !keysWithin(message.params ?? {}, ["_meta"])) refuse(400, "notification");
+      } else if (!Object.hasOwn(message, "id")) refuse(400, "notification");
+      if (!["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"].includes(message.method)) {
+        return [rpcError(message, -32601, "Method not found"), "method"];
+      }
+      let invoked = false;
+      const response = await duetTransport(message, version, SERVER_INFO, async () => {
+        if (invoked || !["tools/list", "tools/call"].includes(message.method)) refuse(500, "internal");
+        invoked = true;
+        stillOn("off_during_call");
+        if (now() >= seen.expiresAt) refuse(401, "unauthenticated");
+        return dispatchTool(message, bearer, seen);
+      });
+      stillOn("off_during_call", { unknown: invoked });
+      return [{ ...response, headers: { ...HEADERS, ...response.headers } }, "duet_sdk"];
+    }
     const found = sessionFor(request, digest, at);
     const { method } = message;
     const notification = !Object.hasOwn(message, "id");
@@ -384,6 +417,11 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
     }
     if (method !== "tools/list" && method !== "tools/call") return [rpcError(message, -32601, "Method not found"), "method"];
     if (!session.initialized) return [rpcError(message, -32600, "Not initialized"), "not_initialized"];
+    return dispatchTool(message, bearer, seen, found);
+  }
+
+  async function dispatchTool(message, bearer, seen, found) {
+    const { method } = message;
     // This request's own inspection decides the scopes; a session never keeps a scope the credential lost.
     const scopes = SCOPES.filter(scope => seen.scopes.includes(scope));
     const tools = allTools.filter(tool => scopes.includes(tool.scope) && (!tool.dotOnly || seen.seat === "dot"));
@@ -413,7 +451,7 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
       if (error?.code === "E_GATE_TIMEOUT") refuse(504, "tool_timeout", { unknown: true });
       stillOn("off_during_call", { unknown: true });
       if (error?.code === "E_UNAUTHENTICATED") {
-        sessions.delete(found.key);
+        if (found) sessions.delete(found.key);
         refuse(401, "tool_unauthenticated");
       }
       return [result(message, toolError(error)), "tool_error:" + tool.name];
@@ -453,7 +491,8 @@ export function createOfficeMcpGateway({ enabled = false, killSwitch, gate, allo
         let seen;
         try {
           seen = await bounded(signal => gate.inspect(bearer, { signal }));
-          if (!object(seen) || typeof seen.seat !== "string" || !Array.isArray(seen.scopes)) throw stopped("E_UNAUTHENTICATED");
+          if (!object(seen) || typeof seen.seat !== "string" || !Array.isArray(seen.scopes) ||
+              (duetTransport && seen.seat === "claude" && (!Number.isSafeInteger(seen.expiresAt) || now() >= seen.expiresAt))) throw stopped("E_UNAUTHENTICATED");
         } catch (error) {
           release();
           if (error?.code === "E_GATE_TIMEOUT") refuse(504, "gate_timeout");
