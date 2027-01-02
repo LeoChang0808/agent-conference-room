@@ -34,3 +34,19 @@ test('no args: explicit config/mode required; default OFF',()=>{
  const r=spawnSync(process.execPath,[launcher],{encoding:'utf8',timeout:3000,env:{PATH:'/nonexistent',HOME:'/nonexistent'}});
  assert.equal(r.status,1);assert.equal(r.stderr.trim(),'native_outer_launch_config_refused');
 });
+
+function duet(c){
+ Object.assign(c,{profile:'duet-sdk-test',sourceRevision:'2e972f0920a19465969ed5bd276397546f8cea55',
+  edgeImage:'sha256:2babf93bb81c6dd8a2b6352e3daaef1bdbaf5a273847ecdb7070d4f27ddf9548',
+  coreImage:'sha256:e59dbca2b67e6619300b1d314f43178c7a6a7f62afa13d804626681836b872ad',coreContainerId:'d'.repeat(64)});
+}
+test('Duet Test pins accept an inert dry-run and require their exact profile, source and image set',()=>{
+ assert.equal(run(duet).status,0);
+ assert.equal(run(duet,'--release').status,1);
+ for(const mutate of [c=>delete c.profile,c=>c.profile='ordinary',c=>c.sourceRevision='e'.repeat(40),
+  c=>c.edgeImage='sha256:a602dfd4b1eda52b9737d7f6dca22e8df698dc1d3a8760fe1ce8b10846cec68c',
+  c=>c.coreImage=c.edgeImage,c=>c.coreContainerId=c.edgeContainerId,c=>c.relayImage=c.edgeImage]){
+  assert.equal(run(c=>{duet(c);mutate(c);}).status,1);
+ }
+ assert.equal(run().status,0);
+});

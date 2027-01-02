@@ -13,6 +13,7 @@ import {nativeLeaseVolumePlan} from './lease-volume-launch.mjs';
 import {createRenewableLease} from './renewable-lease.mjs';
 import {validateRenewableWatchdogPlan} from './renewable-watchdog.mjs';
 
+import {DUET_TEST} from './duet-test-profile.mjs';
 const ID=/^[a-f0-9]{64}$/,SHA=/^[a-f0-9]{64}$/,IMAGE=/^sha256:[a-f0-9]{64}$/;
 export const NATIVE_WRITER_IMAGE='sha256:85a9293a069756b5f8345349f8445e07c3e369c77fef3bcc302d67a86aef600c';
 // Exact locally reviewed image set for this Test integration only. Updating
@@ -23,6 +24,7 @@ export const NATIVE_SCOPE_IMAGES=Object.freeze({
  relay:'sha256:d758e082147070149f2e1071f2adf57bb62c0500e929d37d7b87605c2b5087c5',
  writer:NATIVE_WRITER_IMAGE
 });
+export const DUET_SCOPE_IMAGES=Object.freeze({...NATIVE_SCOPE_IMAGES,relay:DUET_TEST.relay});
 const key='ai-office.synthetic',sha=x=>createHash('sha256').update(x).digest('hex');
 const exact=(o,k)=>assert.deepEqual(Object.keys(o).sort(),[...k].sort());
 const canonicalPath=p=>assert.ok(typeof p==='string'&&p.startsWith('/')&&resolve(p)===p&&p!=='/'&&!p.endsWith('/docker.sock'));
@@ -35,12 +37,15 @@ const imageEntry=['node','/registration/ops/connector-registration-preflight/ren
 
 // Pure assembly: no reads of credentials/paths, Docker, DNS or provider calls.
 export function prepareNativeScope(input,{now=Date.now(),mono=()=>performance.now()}={}){
- exact(input,['label','user','networkId','holderId','relayId','inventory','images','mounts','relayEntrypoint','relayCmd','sessionRaw','firstRaw','guardReadback','inventorySha','approvedUntilMs','runDir','leaseDir','evidenceDir','watchDir','sourceRoot','sourceRevision']);
+ exact(input,['label','user','networkId','holderId','relayId','inventory','images','mounts','relayEntrypoint','relayCmd','sessionRaw','firstRaw','guardReadback','inventorySha','approvedUntilMs','runDir','leaseDir','evidenceDir','watchDir','sourceRoot','sourceRevision',...(Object.hasOwn(input,'profile')?['profile']:[])]);
  const p=input;assert.match(p.label,/^ai-office-renewable-[a-z0-9-]+$/);assert.match(p.user,/^[1-9][0-9]*:[0-9]+$/);
  for(const id of [p.networkId,p.holderId,p.relayId])assert.match(id,ID);
  assert.equal(new Set([p.networkId,p.holderId,p.relayId]).size,3);
  exact(p.inventory,['gateway','ip','subnet']);exact(p.images,['holder','connector','relay','writer']);
- for(const v of Object.values(p.images))assert.match(v,IMAGE);assert.deepEqual(p.images,NATIVE_SCOPE_IMAGES);
+ for(const v of Object.values(p.images))assert.match(v,IMAGE);if(Object.hasOwn(p,'profile')){
+  assert.equal(p.profile,DUET_TEST.name);assert.equal(p.sourceRevision,DUET_TEST.sourceRevision);
+  assert.deepEqual(p.images,DUET_SCOPE_IMAGES);
+ }else assert.deepEqual(p.images,NATIVE_SCOPE_IMAGES);
  exact(p.mounts,['resolv','token','relay']);for(const path of [p.mounts.resolv,p.mounts.token,p.runDir,p.leaseDir,p.evidenceDir,p.watchDir,p.sourceRoot])canonicalPath(path);
  assert.equal(dirname(p.leaseDir),p.runDir);assert.equal(dirname(p.evidenceDir),p.runDir);assert.equal(dirname(p.watchDir),p.runDir);
  assert.equal(new Set([p.runDir,p.leaseDir,p.evidenceDir,p.watchDir,p.mounts.resolv,p.mounts.token]).size,6);

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {DUET_TEST,verifyDuetTestContainers} from './duet-test-profile.mjs';
 import assert from 'node:assert/strict';
 import {fixture} from './lease-volume-synthetic-fixture.mjs';
 import {prepareNativeScope,runNativeScope,NATIVE_WRITER_IMAGE,NATIVE_SCOPE_IMAGES} from './native-scope-launcher.mjs';
@@ -72,14 +73,17 @@ function mockRun({badWriterMarker=false,volumeCollision=false}={}){
   spawn(file,args,flag){
    events.push(flag);const p={pid:flag==='AI_OFFICE_VOLUME_PRODUCER'?101:102,exitCode:null,signalCode:null,kill(){this.exitCode=0;}};
    if(flag==='AI_OFFICE_VOLUME_PRODUCER')marker('writer-ready',badWriterMarker?'wrong\n':'writer-ready\n');
-   else {const plan=JSON.parse(readFileSync(args[0],'utf8'));assert.equal(plan.volume.writerId,writerId);marker('ready','renewable-watchdog-ready\n');}
+   else {const plan=JSON.parse(readFileSync(args[0],'utf8'));assert.equal(plan.volume.writerId,writerId);assert.equal(plan.images.relay,i.images.relay);marker('ready','renewable-watchdog-ready\n');}
    return p;
   }};
  let stop=false;const wait=async()=>{if(existsSync(join(i.watchDir,'started'))&&!existsSync(join(i.watchDir,'armed')))marker('armed','renewable-watchdog-armed\n');};
  return {i,adapter,events,stopRequested:()=>stop,onStarted:()=>{stop=true;},wait,dispose:()=>rmSync(root,{recursive:true,force:true}),vol};
 }
-test('enabled orchestration with mock-only Docker: writer-ready -> watchdog -> armed -> connector, exact scoped cleanup',async()=>{
- const m=mockRun();try{
+for(const profile of ['ordinary',DUET_TEST.name])test(profile+' mock orchestration retains ready gates and exact scoped cleanup',async()=>{
+ const m=mockRun();
+ if(profile===DUET_TEST.name)Object.assign(m.i,{profile,sourceRevision:DUET_TEST.sourceRevision,
+  images:{...m.i.images,relay:DUET_TEST.relay}});
+ try{
   const r=await runNativeScope(m.i,{enable:true,adapter:m.adapter,stopRequested:m.stopRequested,onStarted:m.onStarted,wait:m.wait});
   assert.equal(r.reason,'owner_stop');assert.equal(r.cleaned,true);
   assert.ok(m.events.indexOf('AI_OFFICE_VOLUME_PRODUCER')<m.events.indexOf('AI_OFFICE_RENEWABLE_WATCHDOG'));
@@ -100,4 +104,44 @@ test('preexisting same-name volume is never reused or removed, no connector star
   assert.equal(r.reason,'launch_refused');assert.equal(r.cleaned,false);
   assert.ok(!m.events.some(x=>x.startsWith('start ')||x==='volume rm'));assert.equal(m.vol.size,1);
  }finally{m.dispose();}
+});
+
+test('Duet relay requires the explicit profile and exact source, with normal rollback pins still accepted',async()=>{
+ const i=input(),sdk={...i,profile:DUET_TEST.name,sourceRevision:DUET_TEST.sourceRevision,
+  images:{...i.images,relay:DUET_TEST.relay}};
+ assert.equal(prepareNativeScope(sdk).makeWatchdog({
+  writerId:id('1'),connectorId:id('2'),producerPid:10,parentPid:20,
+ }).images.relay,DUET_TEST.relay);
+ assert.throws(()=>prepareNativeScope({...sdk,sourceRevision:i.sourceRevision}));
+ assert.throws(()=>prepareNativeScope({...sdk,images:i.images}));
+ assert.throws(()=>prepareNativeScope({...i,images:sdk.images}));
+ assert.ok(prepareNativeScope(i));
+});
+
+test('Duet runtime checks require the actual SDK entry point, exact Core and disjoint socket volumes',async()=>{
+ const config={publicHost:'fixture.invalid',edgeControlDir:'/fictional/control',
+  edgeSocketVolume:'ai-office-fictional-edge-socket',coreContainerId:id('d')};
+ const edge={Image:DUET_TEST.edge,Path:'node',Args:['ops/connector-edge/duet-test.mjs'],Config:{Env:[
+  'CONNECTOR_EDGE_ENABLED=true','CONNECTOR_EDGE_PUBLIC_HOST=fixture.invalid',
+  'CONNECTOR_EDGE_SOCKET=/run/connector-edge/edge.sock','CONNECTOR_EDGE_CONTROL=/run/connector-edge-control',
+  'CONNECTOR_EDGE_CORE_SOCKET=/run/ai-office-edge-link/core.sock','CONNECTOR_EDGE_CORE_VOLUME=ai-office-edge-link-fictional',
+  'CONNECTOR_EDGE_DUET_OAUTH=true','CONNECTOR_EDGE_DOT_DIRECT=true',
+  'CONNECTOR_EDGE_MEETING=true','CONNECTOR_EDGE_DOT_DIRECT_SOCKET=/run/direct-dot/dot.sock',
+ ]},Mounts:[
+  {Destination:'/run/connector-edge-control',Source:'/host_mnt/fictional/control',Type:'bind',RW:false},
+  {Destination:'/run/direct-dot',Name:'fictional-direct',Type:'volume',RW:true},
+  {Destination:'/run/ai-office-edge-link',Name:'ai-office-edge-link-fictional',Type:'volume',RW:false},
+ ]};
+ const core={Id:config.coreContainerId,Image:DUET_TEST.core,State:{Running:true},
+  Path:'/usr/local/bin/node',Args:['/runner/ops/seat-test-runtime/role.mjs','core'],
+  Mounts:[{Destination:'/edge-link',Name:'ai-office-edge-link-fictional',Type:'volume',RW:true}]};
+ verifyDuetTestContainers(config,edge,core);
+ for(const mutate of [
+  (e)=>e.Args=['ops/connector-edge/edge.mjs'],(e)=>e.Mounts[1].Name=config.edgeSocketVolume,
+  (e)=>e.Mounts[0].Source='/fictional/other-control',(e)=>e.Config.Env.push('CONNECTOR_EDGE_DOT_DIRECT=false'),
+  (e,c)=>c.Image=image('e'),(e,c)=>c.State.Running=false,(e,c)=>c.Mounts[0].Name='ai-office-edge-link-other',
+ ]){
+  const a=structuredClone(edge),b=structuredClone(core);mutate(a,b);
+  assert.throws(()=>verifyDuetTestContainers(config,a,b));
+ }
 });

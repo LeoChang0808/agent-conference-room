@@ -35,9 +35,17 @@ function command(file,args,{input,timeout=12000}={}){return execFileSync(file,ar
 const d=(args,opts)=>command(DOCKER,args,opts);
 const inspect=(kind,id)=>JSON.parse(d([kind,'inspect',id]))[0];
 const knownImage=id=>assert.equal(inspect('image',id).Id,id);
-function configRead(p){
- const c=JSON.parse(ownerFile(p));assert.deepEqual(Object.keys(c).sort(),fields.sort());assert.equal(c.schema,'ai-office-native-outer.v1');assert.ok(['synthetic','test'].includes(c.mode));
- assert.equal(c.edgeImage,EDGE);assert.match(c.sourceRevision,/^[a-f0-9]{40}$/);assert.equal(c.uidgid,user);assert.ok(uid>0);assert.match(c.edgeContainerId,/^[a-f0-9]{64}$/);
+async function configRead(p){
+ const c=JSON.parse(ownerFile(p));
+ const profile=Object.hasOwn(c,'profile')?await import('./duet-test-profile.mjs'):null;
+ const sdk=profile?.DUET_TEST;
+ assert.deepEqual(Object.keys(c).sort(),(sdk?[...fields,'profile','coreContainerId','coreImage']:[...fields]).sort());
+ if(sdk){
+  assert.equal(c.profile,sdk.name);assert.equal(c.sourceRevision,sdk.sourceRevision);
+  assert.equal(c.coreImage,sdk.core);assert.match(c.coreContainerId,/^[a-f0-9]{64}$/);
+  assert.notEqual(c.coreContainerId,c.edgeContainerId);
+ }assert.equal(c.schema,'ai-office-native-outer.v1');assert.ok(['synthetic','test'].includes(c.mode));
+ assert.equal(c.edgeImage,sdk?.edge??EDGE);assert.match(c.sourceRevision,/^[a-f0-9]{40}$/);assert.equal(c.uidgid,user);assert.ok(uid>0);assert.match(c.edgeContainerId,/^[a-f0-9]{64}$/);
  assert.match(c.edgeSocketVolume,/^ai-office-[a-z0-9_-]+-edge-socket$/);assert.ok(!c.edgeSocketVolume.includes('direct'));
  if(c.mode==='synthetic'){assert.equal(c.publicHost,'office-test.invalid');assert.equal(c.releaseApproval,'none');assert.equal(c.workerDisabledVerifiedAtMs,0);}
  else{assert.match(c.publicHost,/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/);assert.equal(c.releaseApproval,'explicit-fresh-approved-test');assert.ok(Number.isSafeInteger(c.workerDisabledVerifiedAtMs)&&c.workerDisabledVerifiedAtMs>0);}
@@ -45,7 +53,7 @@ function configRead(p){
  assert.equal(new Set(['scopeDir','sourceRoot','edgeControlDir','pkiDir','tokenFile','officialEvidenceFile'].map(k=>c[k])).size,6);ownerDir(c.scopeDir);
  if(c.mode==='test')assert.equal(c.officialEvidenceSha,EVIDENCE_SHA);else assert.match(c.officialEvidenceSha,/^[a-f0-9]{64}$/);
  assert.ok(Number.isSafeInteger(c.approvedUntilMs)&&Number.isSafeInteger(c.certificateNotAfterMs)&&c.approvedUntilMs>0&&c.certificateNotAfterMs>0);
- return c;
+ return {c,profile};
 }
 const number=ip=>{assert.equal(isIP(ip),4);return ip.split('.').reduce((n,x)=>n*256+Number(x),0);};
 const dotted=x=>[24,16,8,0].map(s=>(x>>>s)&255).join('.');
@@ -108,7 +116,8 @@ function clean(ids,network,label){
 const aliveChild=p=>p?.exitCode===null&&p?.signalCode===null;
 const STOP='stop';
 async function main(){
- const args=process.argv.slice(2);assert.ok(args.length===2&&['--dry-run','--release','--stop'].includes(args[0]));const [mode,cfg]=args,c=configRead(cfg);SRC=c.sourceRoot;REV=c.sourceRevision;HOST=c.publicHost;
+ const args=process.argv.slice(2);assert.ok(args.length===2&&['--dry-run','--release','--stop'].includes(args[0]));const [mode,cfg]=args,{c,profile}=await configRead(cfg);SRC=c.sourceRoot;REV=c.sourceRevision;HOST=c.publicHost;
+ const sdk=profile?.DUET_TEST,relayImage=sdk?.relay??RELAY;
  const runDir=join(c.scopeDir,'native-renewable-run');
  if(mode==='--stop'){ownerDir(runDir);writeExclusive(join(runDir,STOP),'stop\n');console.log('stop_requested');return;}
  // Dry run does not read sourceRoot, token, PKI, evidence, Docker or network.
@@ -129,10 +138,11 @@ async function main(){
  const remaining=()=>Math.min(deadline-Date.now(),(deadline-start)-(performance.now()-mono));
  const common=['--pull','never','--label',labelKey+'='+label,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--restart','no','--user',user];
  try{
-  stage='local_review';for(const image of [HOLDER,GUARD,CONNECTOR,RELAY,WRITER,EDGE])knownImage(image);
+  stage='local_review';for(const image of [HOLDER,GUARD,CONNECTOR,relayImage,WRITER,c.edgeImage,...(sdk?[sdk.core]:[])])knownImage(image);
   assert.equal(inspect('volume',c.edgeSocketVolume).Name,c.edgeSocketVolume);
-  const edge=inspect('container',c.edgeContainerId);assert.equal(edge.Id,c.edgeContainerId);assert.equal(edge.Image,EDGE);assert.equal(edge.State.Running,true);assert.equal(edge.HostConfig.NetworkMode,'none');assert.deepEqual(edge.HostConfig.PortBindings??{},{});
+  const edge=inspect('container',c.edgeContainerId);assert.equal(edge.Id,c.edgeContainerId);assert.equal(edge.Image,c.edgeImage);assert.equal(edge.State.Running,true);assert.equal(edge.HostConfig.NetworkMode,'none');assert.deepEqual(edge.HostConfig.PortBindings??{},{});
   const edgeMounts=edge.Mounts.filter(m=>m.Destination==='/run/connector-edge');assert.equal(edgeMounts.length,1);assert.equal(edgeMounts[0].Type,'volume');assert.equal(edgeMounts[0].Name,c.edgeSocketVolume);assert.equal(edgeMounts[0].RW,true);
+  if(sdk)profile.verifyDuetTestContainers(c,edge,inspect('container',c.coreContainerId));
   ownerDir(c.edgeControlDir);ownerDir(c.pkiDir);
   const ready=lstatSync(join(c.edgeControlDir,'run'));assert.ok(ready.isFile()&&!ready.isSymbolicLink()&&ready.uid===uid&&(ready.mode&0o022)===0&&!existsSync(join(c.edgeControlDir,'kill')));
   const cert=command('/usr/bin/openssl',['x509','-in',join(c.pkiDir,'server.pem'),'-noout','-enddate','-text']);assert.ok(cert.includes('DNS:'+HOST));assert.equal(Date.parse(/notAfter=(.+)/.exec(cert)[1]),c.certificateNotAfterMs);
@@ -165,13 +175,16 @@ async function main(){
   assert.deepEqual(Object.keys(inspect('network',net).Containers??{}),[h]);assert.ok(Date.now()<expiresAt-90000);
   stage='relay';
   const r=d(['run','-d',...common,'--network','container:'+h,'--mount','type=volume,src='+c.edgeSocketVolume+',dst=/run/connector-edge,readonly','--mount','type=bind,src='+c.edgeControlDir+',dst=/run/connector-edge-control,readonly','--mount','type=bind,src='+c.pkiDir+',dst=/run/connector-relay-tls,readonly',
-   '-e','CONNECTOR_RELAY_ENABLED=true','-e','CONNECTOR_RELAY_LISTEN=127.0.0.1:8443','-e','CONNECTOR_RELAY_TLS_CERT=/run/connector-relay-tls/server.pem','-e','CONNECTOR_RELAY_TLS_KEY=/run/connector-relay-tls/server.key','-e','CONNECTOR_RELAY_CLIENT_CA=/run/connector-relay-tls/client-ca.pem','-e','CONNECTOR_RELAY_EDGE_SOCKET=/run/connector-edge/edge.sock','-e','CONNECTOR_RELAY_CONTROL=/run/connector-edge-control','-e','CONNECTOR_RELAY_PUBLIC_HOST='+HOST,'-e','CONNECTOR_RELAY_OAUTH=true','--entrypoint','node',RELAY,'ops/connector-edge/https-relay.mjs']);ids.push(r);
+   '-e','CONNECTOR_RELAY_ENABLED=true','-e','CONNECTOR_RELAY_LISTEN=127.0.0.1:8443','-e','CONNECTOR_RELAY_TLS_CERT=/run/connector-relay-tls/server.pem','-e','CONNECTOR_RELAY_TLS_KEY=/run/connector-relay-tls/server.key','-e','CONNECTOR_RELAY_CLIENT_CA=/run/connector-relay-tls/client-ca.pem','-e','CONNECTOR_RELAY_EDGE_SOCKET=/run/connector-edge/edge.sock','-e','CONNECTOR_RELAY_CONTROL=/run/connector-edge-control','-e','CONNECTOR_RELAY_PUBLIC_HOST='+HOST,'-e','CONNECTOR_RELAY_OAUTH=true','--entrypoint','node',relayImage,'ops/connector-edge/https-relay.mjs']);ids.push(r);
   await sleep(500);const relayReadback=inspect('container',r);assert.equal(relayReadback.State.Running,true);
   const relayMounts=pinRelayMounts(relayReadback.Mounts,[{type:'volume',source:c.edgeSocketVolume,destination:'/run/connector-edge'},{type:'bind',source:c.edgeControlDir,destination:'/run/connector-edge-control'},{type:'bind',source:c.pkiDir,destination:'/run/connector-relay-tls'}]);
   stage='native_integration';
-  const {runNativeScope,NATIVE_SCOPE_IMAGES}=await import(SRC+'/ops/connector-registration-preflight/native-scope-launcher.mjs');
-  assert.deepEqual(NATIVE_SCOPE_IMAGES,{holder:HOLDER,connector:CONNECTOR,relay:RELAY,writer:WRITER});
-  const result=await runNativeScope({label,user,networkId:net,holderId:h,relayId:r,inventory:{gateway,ip:holderIp,subnet},images:NATIVE_SCOPE_IMAGES,mounts:{resolv,token:c.tokenFile,relay:relayMounts},relayEntrypoint:['node'],relayCmd:['ops/connector-edge/https-relay.mjs'],sessionRaw,firstRaw:first,guardReadback:guarded,inventorySha,approvedUntilMs:deadline,runDir,leaseDir,evidenceDir,watchDir,sourceRoot:SRC,sourceRevision:REV},
+  const {runNativeScope,NATIVE_SCOPE_IMAGES,DUET_SCOPE_IMAGES}=sdk
+   ?await import('./native-scope-launcher.mjs')
+   :await import(SRC+'/ops/connector-registration-preflight/native-scope-launcher.mjs');
+  const images=sdk?DUET_SCOPE_IMAGES:NATIVE_SCOPE_IMAGES;
+  assert.deepEqual(images,{holder:HOLDER,connector:CONNECTOR,relay:relayImage,writer:WRITER});
+  const result=await runNativeScope({label,user,networkId:net,holderId:h,relayId:r,inventory:{gateway,ip:holderIp,subnet},images,...(sdk?{profile:sdk.name}:{}),mounts:{resolv,token:c.tokenFile,relay:relayMounts},relayEntrypoint:['node'],relayCmd:['ops/connector-edge/https-relay.mjs'],sessionRaw,firstRaw:first,guardReadback:guarded,inventorySha,approvedUntilMs:deadline,runDir,leaseDir,evidenceDir,watchDir,sourceRoot:SRC,sourceRevision:REV},
    {enable:true,stopRequested:()=>requestedStop||existsSync(stopPath),onStarted:()=>console.log('native_connector_started; root must verify real Cloudflare Healthy and authenticated readback before enabling Worker')});
   handedOff=true;cleaned=result.cleaned===true;reason=result.reason;stage=result.stage;
  }catch(e){console.error('native_outer_launch_refused_stage='+stage+' code='+(e.code??e.name??'error'));}

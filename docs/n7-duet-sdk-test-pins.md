@@ -10,8 +10,11 @@ Use this image set together for the Duet SDK Test candidate.
 | Relay | `sha256:ed6a3b5b0f7322338b27de0b564da5ac70dd23537f0909dbc344616faa282965` |
 
 The Edge image runs `ops/connector-edge/duet-test.mjs` and starts disabled.
-The existing native launcher validates its own pins. These candidate pins
-are for Dot's independent review before any launcher update or Test release.
+The native outer launcher selects these pins only for `profile: "duet-sdk-test"`.
+Use the approved launcher checkout containing the profile integration and a separate
+clean source checkout at the source revision above. The launcher loads the
+profile-aware native module from its own checkout and reads the producer,
+watchdog and guard sources from the exact source checkout.
 
 Builds used the local base images and network-none. Edge dependencies came
 from the existing npm lockfile and offline cache. Core reused the 13 locked
@@ -25,3 +28,39 @@ using legacy Streamable HTTP with the three approved revisions
 The no-header path defaults to `2025-03-26` for post-initialize requests
 and was exercised through Worker, Relay and Edge handlers against fictional
 meeting Core with independent readback.
+
+## Owner configuration and commands
+
+Start with the owner-only configuration keys and the approvals in the
+[outer launch runbook](n7-outer-native-test-runbook.md). For Duet Test, add
+`profile` with value `duet-sdk-test`, `coreContainerId` with the full running
+Core container ID, and `coreImage` with the Core pin from the table. Set
+`sourceRoot` to the clean source checkout at the exact `sourceRevision` above.
+Set `edgeContainerId` and `edgeImage` to the running SDK Test Edge and its pin.
+Relay is selected by the launcher. Keep the normal owner-only paths, time limits,
+Worker OFF check, mTLS and fresh release approval.
+
+The Edge container must run `node ops/connector-edge/duet-test.mjs` on
+network-none. Its public socket volume must be writable there and distinct from
+both the private Dot socket volume and the Core link volume. Use the Edge
+control directory already mounted read-only in Edge. The Core role must
+have the same link volume mounted writable at `/edge-link`. If the ordinary
+Edge compose configuration explicitly sets its command, use the SDK Test command
+above for the separately approved candidate Edge.
+
+From the reviewed launcher checkout, with `CONFIG` pointing to the new owner-only config:
+
+```sh
+LAUNCHER="$PWD/ops/connector-registration-preflight/outer-native-launch.mjs"
+/opt/homebrew/bin/node "$LAUNCHER" --dry-run "$CONFIG"
+# After fresh release approval and independent verification of Worker OFF:
+/opt/homebrew/bin/node "$LAUNCHER" --release "$CONFIG"
+# To request a stop from a separate terminal:
+/opt/homebrew/bin/node "$LAUNCHER" --stop "$CONFIG"
+```
+
+Dry-run checks the configuration only. Release verifies the source, local images,
+running Edge and Core, and isolation before starting the transport. For rollback,
+stop the Duet scope and verify cleanup per the outer runbook. Use a fresh approved
+scope with the ordinary config and original Edge pin. Omit `profile`,
+`coreContainerId` and `coreImage` from that config.
