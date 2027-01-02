@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { summarizeOwnerSeatActivity } from "../src/office-account-task-board.mjs";
 
 const AGENTS = ["GPT", "Claude", "Grok"];
 const REAL_BOARD = { namespace: "test-seat", tasks: [{ taskId: "task-a", title: "Fictional task", assignee: "claude", state: "acknowledged",
@@ -35,7 +36,11 @@ async function page({ testSeat, answer }) {
       querySelector: () => null, querySelectorAll: selector => selector === "[data-locale]" ? locales : [],
       createElement: () => node(), createElementNS: () => node() },
     window: { addEventListener() {} }, AbortSignal, setTimeout: callback => { expiry = callback; return 0; }, clearTimeout() {},
-    fetch: async url => { urls.push(url); return { ok: reply !== null, json: async () => reply }; },
+    fetch: async url => {
+      urls.push(url);
+      const captured = await reply;
+      return { ok: captured !== null, json: async () => captured };
+    },
   });
   await new Promise(resolve => setImmediate(resolve));
   const sources = () => ({ chip: get("meeting-source").dataset.source, board: get("board-source").getAttribute("data-source"),
@@ -88,9 +93,12 @@ test("page markup starts every source as unknown until a read settles", async ()
 
 test("owner activity shows committed task state without inventing grant, presence or native successes", async () => {
   const actor = { kind: "agent", seat: "claude" };
-  const result = (state, type) => ({ available: true, checkedAt: "2030-01-01T01:00:00.000Z",
-    board: { ...REAL_BOARD, tasks: [{ ...REAL_BOARD.tasks[0], state }],
-      events: [{ type, actor, taskId: "task-a", attempt: 1, payload: {}, committedAt: "2030-01-01T00:00:00.000Z" }] } });
+  const result = (state, type) => {
+    const tasks = [{ ...REAL_BOARD.tasks[0], state }];
+    const events = [{ type, actor, taskId: "task-a", attempt: 1, seq: 1, payload: {}, committedAt: "2030-01-01T00:00:00.000Z" }];
+    const seatActivity = summarizeOwnerSeatActivity({ tasks, events }, Date.parse("2030-01-01T01:00:00.000Z"));
+    return { available: true, checkedAt: "2030-01-01T01:00:00.000Z", board: { ...REAL_BOARD, tasks, events, seatActivity } };
+  };
   const view = await page({ testSeat: true, answer: result("acknowledged", "task.acknowledged") });
   const text = () => view.get("seat-records-Claude").children.map(node => node.textContent).join(" ");
   assert.match(text(), /未.*驗證紀錄|無可驗證紀錄/);
@@ -107,4 +115,15 @@ test("owner activity shows committed task state without inventing grant, presenc
   await view.refresh();
   assert.match(text(), /任務紀錄：未取得來源/);
   assert.doesNotMatch(text(), /結案/);
+  let finishOld;
+  view.answer(new Promise(resolve => { finishOld = resolve; }));
+  const old = view.refresh();
+  view.answer(null);
+  view.visible();
+  await new Promise(resolve => setImmediate(resolve));
+  finishOld(result("closed", "task.closed"));
+  await old;
+  assert.match(text(), /任務紀錄：未取得來源/);
+  assert.doesNotMatch(text(), /結案/);
+  assert.equal(view.get("state-Claude").textContent, "席位授權：未驗證");
 });

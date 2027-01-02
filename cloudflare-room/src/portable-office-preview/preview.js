@@ -296,28 +296,21 @@ function renderSeatRecords(agent, seat) {
   const node = byId("seat-records-" + agent);
   if (!testSeat || !node) return;
   node.hidden = false;
-  const board = current?.board;
+  const activity = current?.board?.seatActivity;
+  const row = activity?.source === "committed-room-task-records" ? activity.seats?.[seat] : null;
   const mcp = el("div", tr("preview.seat.mcpUnknown"));
-  if (board?.available !== true) {
+  if (!Array.isArray(row?.taskStates)) {
     node.replaceChildren(mcp, el("div", tr("preview.seat.boardUnknown")));
     return;
   }
-  const counts = new Map();
-  for (const task of board.tasks) {
-    if (task?.assignee === seat) counts.set(task.state, (counts.get(task.state) ?? 0) + 1);
-  }
-  const tasks = counts.size
-    ? tr("preview.seat.board", { states: [...counts].map(([state, count]) => `${taskState(state)} × ${count}`).join(" · ") })
+  const tasks = row.taskStates.length
+    ? tr("preview.seat.board", { states: row.taskStates.map(({ state, count }) => `${taskState(state)} × ${count}`).join(" · ") })
     : tr("preview.seat.noTasks");
-  let latest;
-  for (const event of board.events) {
-    if (event?.actor?.kind !== "agent" || event.actor.seat !== seat || !Number.isFinite(Date.parse(event.committedAt))) continue;
-    if (!latest || Date.parse(event.committedAt) > Date.parse(latest.committedAt)) latest = event;
-  }
-  const activity = latest
+  const latest = row.lastTaskEvent;
+  const event = latest
     ? tr("preview.seat.lastEvent", { event: tr("event." + latest.type), time: when(latest.committedAt) })
     : tr("preview.seat.noEvents");
-  node.replaceChildren(mcp, el("div", tasks), el("div", activity));
+  node.replaceChildren(mcp, el("div", tasks), el("div", event));
 }
 
 function renderBoard() {
@@ -490,7 +483,7 @@ async function refresh() {
         // The real-seat board carries no meeting, task card or quota; those stay unknown.
         current = testSeat ? { available: true, meeting: null, task: null, quota: [], instance: "test-seat", checkedAt: data.checkedAt,
           board: data.board?.namespace === "test-seat" && Array.isArray(data.board.tasks) && Array.isArray(data.board.events)
-            ? { available: true, tasks: data.board.tasks, events: data.board.events, truncated: data.board.truncated }
+            ? { available: true, tasks: data.board.tasks, events: data.board.events, truncated: data.board.truncated, seatActivity: data.board.seatActivity }
             : { available: false } } : data;
         lastReadAt = data.checkedAt;
         expiry = setTimeout(() => { current = null; expired = true; render(); }, 15000);
@@ -523,7 +516,11 @@ byId("office-lite").setAttribute("aria-pressed", String(lite));
 byId("office-lite").addEventListener("click", () => setLite(!lite));
 byId("refresh").addEventListener("click", refresh);
 if (testSeat) document.addEventListener?.("visibilitychange", () => {
-  if (document.visibilityState === "visible") void refresh();
+  if (document.visibilityState !== "visible") return;
+  // A read initiated before foreground return cannot replace this fresh one.
+  generation++;
+  checking = false;
+  void refresh();
 });
 window.addEventListener("pagehide", () => {
   generation++;
