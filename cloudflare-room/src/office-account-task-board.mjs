@@ -163,3 +163,31 @@ export function projectTaskBoard({ taskRows, eventRows, scope, meetingTasks = fa
     truncated: { tasks: tasksIn.length > TASK_BOARD_LIMITS.tasks, events: eventsIn.length > TASK_BOARD_LIMITS.events },
   };
 }
+
+// This projection consumes only the already authorized owner board. A task
+// actor and its commit time say nothing about transport or current authority.
+export function summarizeOwnerSeatActivity({ tasks, events }, checkedAt) {
+  const seats = Object.fromEntries(SEATS.map(seat => [seat, {
+    grantState: "unverified", lastNativeSuccessAt: null, taskStates: [], lastTaskEvent: null,
+  }]));
+  const counts = new Map(SEATS.map(seat => [seat, new Map()]));
+  const latest = new Map();
+  for (const { assignee, state } of tasks) {
+    const states = counts.get(assignee);
+    if (states && STATES.includes(state)) states.set(state, (states.get(state) ?? 0) + 1);
+  }
+  for (const { actor, type, committedAt, seq } of events) {
+    const seat = actor?.seat;
+    if (actor?.kind !== "agent" || !counts.has(seat) || !Object.hasOwn(PAYLOADS, type) || OBSERVED.includes(type)) continue;
+    const at = Date.parse(committedAt);
+    if (!Number.isFinite(at) || at > checkedAt) continue;
+    const previous = latest.get(seat);
+    if (previous && (previous.at > at || (previous.at === at && previous.seq >= seq))) continue;
+    latest.set(seat, { at, seq });
+    seats[seat].lastTaskEvent = { type, committedAt: new Date(at).toISOString() };
+  }
+  for (const [seat, states] of counts) {
+    seats[seat].taskStates = STATES.filter(state => states.has(state)).map(state => ({ state, count: states.get(state) }));
+  }
+  return { source: "committed-room-task-records", seats };
+}

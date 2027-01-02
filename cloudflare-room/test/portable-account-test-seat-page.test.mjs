@@ -22,7 +22,7 @@ const NAV = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch
 const TASK = { taskId: "ta1", attempt: 1, title: "Room A task", assignee: "claude", state: "acknowledged", acceptance: [],
   dependsOn: [], reportEventId: null, lastEventAt: "2030-01-01T00:00:00.000Z", version: 2 };
 const EVENT = { seq: 2, taskId: "ta1", attempt: 1, type: "task.acknowledged", actor: { kind: "agent", seat: "claude" },
-  committedAt: "2030-01-01T00:00:00.000Z", payload: {} };
+  committedAt: "2020-01-01T00:00:00.000Z", payload: {} };
 const BOARD = { environment: "test", namespace: "test-seat", tasks: [TASK], events: [EVENT], truncated: { tasks: false, events: false } };
 const reader = (calls = []) => ({ scope: { environment: "test", accountOfficeId: SCOPE.officeId, officeId: "office-test-a", roomId: "room-test-a" },
   async read(hash) { calls.push(hash); return hash === tokenHash("one") ? { available: true, board: BOARD } : { available: false }; } });
@@ -66,6 +66,12 @@ test("the board page is switched on only with the reader as its one data source"
     }
     const board = await call(origin, "/test-seat/board", { as: "one", headers: FETCH });
     assert.deepEqual([board.status, board.body.board.tasks[0].taskId], [200, "ta1"]);
+    assert.equal(board.body.board.seatActivity.source, "committed-room-task-records");
+    assert.deepEqual(board.body.board.seatActivity.seats.claude, {
+      grantState: "unverified", lastNativeSuccessAt: null, taskStates: [{ state: "acknowledged", count: 1 }],
+      lastTaskEvent: { type: "task.acknowledged", committedAt: EVENT.committedAt },
+    });
+    assert.equal(board.body.board.seatActivity.seats.grok.lastTaskEvent, null);
     assert.deepEqual((await call(origin, "/test-seat/board", { as: "other", headers: FETCH })).body, { available: false });
     assert.deepEqual(calls, [tokenHash("one"), tokenHash("other")]);
     assert.deepEqual(await driver.dump(), before, "Nothing is written by the page or the board");

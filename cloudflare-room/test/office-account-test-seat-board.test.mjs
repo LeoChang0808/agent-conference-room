@@ -3,6 +3,7 @@
 // -pg.integration file.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { summarizeOwnerSeatActivity } from "../src/office-account-task-board.mjs";
 import { createPgTestSeatBoardReader, projectTestSeatBoard } from "../src/office-account-test-seat-board.mjs";
 
 const NOW = Date.parse("2030-01-01T00:00:00Z");
@@ -75,4 +76,23 @@ test("the projection is the allowlisted board, named as the real-seat namespace"
   assert.equal("synthetic" in board, false);
   assert.throws(() => projectTestSeatBoard({ taskRows: JSON.stringify([task("t1")]), eventRows: "[]",
     scope: { ...ROOM, roomId: "room-test-b" } }), /unavailable/);
+});
+
+test("owner seat activity uses the latest committed room event without inferring authorization or transport", () => {
+  const makeEvent = (type, ms, seq, kind = "agent") => ({ type, committedAt: new Date(NOW + ms).toISOString(), seq,
+    actor: { kind, seat: "claude", unrelated: "hidden" }, payload: { text: "hidden" } });
+  const tasks = ["assigned", "acknowledged", "reported", "closed"].map(state => ({ state, assignee: "claude" }));
+  const events = [makeEvent("task.reported", 0, 5), makeEvent("task.closed", 0, 6),
+    makeEvent("task.acknowledged", -1000, 8), makeEvent("task.started", 1, 9),
+    makeEvent("task.verified", 0, 10, "operator"), makeEvent("handoff.observed", 0, 11),
+    makeEvent("health.probe", 0, 12), makeEvent("mcp.failed", 0, 13)];
+  const read = summarizeOwnerSeatActivity({ tasks, events }, NOW);
+  assert.deepEqual(Object.keys(read.seats).sort(), ["claude", "dot", "grok"]);
+  assert.deepEqual(read.seats.claude, {
+    grantState: "unverified", lastNativeSuccessAt: null,
+    taskStates: tasks.map(({ state }) => ({ state, count: 1 })),
+    lastTaskEvent: { type: "task.closed", committedAt: new Date(NOW).toISOString() },
+  });
+  assert.equal(read.seats.grok.lastTaskEvent, null);
+  assert.doesNotMatch(JSON.stringify(read), /hidden|health|handoff|mcp\.failed/);
 });

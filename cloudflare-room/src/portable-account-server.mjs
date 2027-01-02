@@ -15,6 +15,7 @@ import { CALLBACK_PATH } from "./office-account-oidc.mjs";
 import { withinDeadline } from "./office-account-refresh.mjs";
 import { scopeId } from "./office-account-read.mjs";
 import { TASK_REQUEST_LIMITS, taskRequestInput } from "./office-account-task-request.mjs";
+import { summarizeOwnerSeatActivity } from "./office-account-task-board.mjs";
 import { checkOwnerMeetingStatus } from "./office-meeting-status.mjs";
 import { readFileSync } from "node:fs";
 
@@ -358,9 +359,11 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         // Missing sessions, other roles, other offices or rooms and storage trouble all read the same.
         if (result?.available !== true || result.board?.namespace !== "test-seat") return reply(res, 401, { available: false });
         const { environment, namespace, tasks, events, truncated } = result.board;
+        const checkedAt = Date.now();
         return reply(res, 200, { available: true, board: { environment, namespace, tasks, events,
+          seatActivity: summarizeOwnerSeatActivity({ tasks, events }, checkedAt),
           truncated: { tasks: truncated?.tasks === true, events: truncated?.events === true } },
-          checkedAt: new Date().toISOString() });
+          checkedAt: new Date(checkedAt).toISOString() });
       } catch {
         return reply(res, 503, { available: false });
       }
