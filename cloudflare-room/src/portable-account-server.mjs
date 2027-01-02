@@ -361,7 +361,7 @@ export function createPortableAccountServer({ enabled = false, scope, reader, re
         const { environment, namespace, tasks, events, truncated } = result.board;
         const checkedAt = Date.now();
         return reply(res, 200, { available: true, board: { environment, namespace, tasks, events,
-          seatActivity: summarizeOwnerSeatActivity({ tasks, events }, checkedAt),
+          seatActivity: summarizeOwnerSeatActivity({ tasks, events }, checkedAt, result.seatStatus),
           truncated: { tasks: truncated?.tasks === true, events: truncated?.events === true } },
           checkedAt: new Date(checkedAt).toISOString() });
       } catch {

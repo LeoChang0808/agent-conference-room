@@ -166,9 +166,12 @@ export function projectTaskBoard({ taskRows, eventRows, scope, meetingTasks = fa
 
 // This projection consumes only the already authorized owner board. A task
 // actor and its commit time say nothing about transport or current authority.
-export function summarizeOwnerSeatActivity({ tasks, events }, checkedAt) {
+export function summarizeOwnerSeatActivity({ tasks, events }, checkedAt, status) {
   const seats = Object.fromEntries(SEATS.map(seat => [seat, {
-    grantState: "unverified", lastNativeSuccessAt: null, taskStates: [], lastTaskEvent: null,
+    grantState: status?.[seat]?.grantState ?? "unverified",
+    ...(status?.[seat]?.grantCheckedAt ? { grantCheckedAt: status[seat].grantCheckedAt } : {}),
+    lastNativeSuccessAt: status?.[seat]?.lastNativeSuccessAt ?? null,
+    taskStates: [], lastTaskEvent: null,
   }]));
   const counts = new Map(SEATS.map(seat => [seat, new Map()]));
   const latest = new Map();

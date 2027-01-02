@@ -18,6 +18,8 @@ import { memoryLogoutDriver } from "./support/account-logout-memory.mjs";
 import { memoryRefreshDriver } from "./support/account-refresh-memory.mjs";
 import { previewTestAssets } from "./support/office-preview-scenario.mjs";
 
+import { createPgTestSeatBoardReader } from "../src/office-account-test-seat-board.mjs";
+
 const NAV = { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
 const TASK = { taskId: "ta1", attempt: 1, title: "Room A task", assignee: "claude", state: "acknowledged", acceptance: [],
   dependsOn: [], reportEventId: null, lastEventAt: "2030-01-01T00:00:00.000Z", version: 2 };
@@ -182,4 +184,63 @@ test("a denied, damaged or failed read is unknown on the real-seat page", async 
   }
   const empty = await page({ available: true, board: { ...BOARD, tasks: [], events: [] }, checkedAt: "2030-01-01T00:00:00.000Z" });
   assert.equal(empty.get("board-status").textContent, "這間 Test 房間目前沒有任務。");
+});
+
+test("owner HTTP isolates status source scope, expiry, revocation and delayed snapshots", async () => {
+  const room = { environment: "test", accountOfficeId: SCOPE.officeId, officeId: "office-test-a", roomId: "room-test-a" };
+  const good = { standby: "false", account_id: "owner", live_account_id: "owner", expires_at: String(NOW + 60000),
+    idle_expires_at: String(NOW + 60000), account_revoked_at: null, session_revoked_at: null, bound_room_id: room.roomId,
+    seat_generation: "4", task_records: "[]", event_records: "[]" };
+  const state = (grantState, expiresAt = null, lastNativeSuccessAt = null) => ({ grantState, expiresAt, lastNativeSuccessAt });
+  const snapshot = { scope: room, generation: 4, observedAt: NOW, seats: {
+    dot: state("valid", NOW + 2000), claude: state("valid", NOW, NOW - 1), grok: state("revoked", NOW + 1000, NOW - 2),
+  } };
+  let response = snapshot, row = good, calls = 0, after;
+  const pool = { connect: async () => ({
+    query: async (sql, params) => {
+      if (!sql.includes("SELECT pg_catalog")) return {};
+      assert.match(sql, /g\.record='seat-generation'/);
+      assert.deepEqual(params.slice(2, 5), [room.accountOfficeId, room.officeId, room.roomId]);
+      return { rows: [params[1] === tokenHash("one") ? row : { ...row, bound_room_id: null }] };
+    }, release() {},
+  }) };
+  const statusSource = { async read(received) {
+    calls++;
+    assert.deepEqual(received, room);
+    if (after) row = after;
+    if (response instanceof Error) throw response;
+    return response;
+  } };
+  const testSeatBoard = createPgTestSeatBoardReader({ ...room, pool, statusSource, enabled: true, now: () => NOW });
+  const { server, origin } = await world({ uiPreview: true, officeShell: true, testSeatBoard });
+  const get = as => call(origin, "/test-seat/board", { as, headers: FETCH });
+  try {
+    assert.deepEqual((await get("other")).body, { available: false });
+    assert.equal(calls, 0);
+    const initial = (await get("one")).body.board.seatActivity.seats;
+    assert.equal(initial.dot.grantState, "valid");
+    assert.equal(initial.claude.grantState, "expired");
+    assert.equal(initial.grok.grantState, "revoked");
+    assert.equal(initial.grok.lastNativeSuccessAt, new Date(NOW - 2).toISOString());
+    for (const value of [{ ...snapshot, scope: { ...room, roomId: "room-test-foreign" } },
+      { ...snapshot, scope: { ...room, accountOfficeId: "foreign" } },
+      { ...snapshot, observedAt: NOW + 1 }, { ...snapshot, observedAt: NOW - 5001 },
+      { ...snapshot, generation: 3 }, { ...snapshot, secret: "reject extra fields" }, new Error("unavailable"),
+      { ...snapshot, seats: { ...snapshot.seats, dot: state("valid", NOW + 2, NOW + 1) } }]) {
+      response = value;
+      const reply = await get("one");
+      assert.equal(reply.status, 200);
+      assert.equal(reply.body.board.seatActivity.seats.dot.grantState, "unverified");
+      assert.doesNotMatch(JSON.stringify(reply.body), /foreign|reject extra fields|generation|accountOfficeId/);
+    }
+    response = snapshot;
+    after = { ...good, seat_generation: "5" };
+    assert.equal((await get("one")).body.board.seatActivity.seats.dot.grantState, "unverified");
+    row = good;
+    after = { ...good, session_revoked_at: String(NOW) };
+    assert.deepEqual((await get("one")).body, { available: false });
+    row = good;
+    after = { ...good, expires_at: String(NOW) };
+    assert.deepEqual((await get("one")).body, { available: false });
+  } finally { await server.close(); }
 });
